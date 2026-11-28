@@ -524,9 +524,7 @@ object CallSoundEffectsManager {
      * Play standard telecom busy tone ("tu-tu-tu...") when the callee is on another call.
      */
     fun playBusyTone(context: Context) {
-        stopConnectingTone()
-        stopRingbackTone()
-        stopHoldReminder()
+        resetAll()
 
         Thread {
             try {
@@ -558,8 +556,7 @@ object CallSoundEffectsManager {
     }
 
     fun playCallEndedTone(context: Context) {
-        stopRingbackTone()
-        stopHoldReminder()
+        resetAll()
 
         Thread {
             try {

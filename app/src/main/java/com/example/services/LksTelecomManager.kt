@@ -21,30 +21,38 @@ object LksTelecomManager {
     private const val TAG = "LksTelecomManager"
     private const val ACCOUNT_ID = "LksDialerVoipAccount"
 
+    @Volatile
+    private var isPhoneAccountRegistered = false
+
     fun getPhoneAccountHandle(context: Context): PhoneAccountHandle {
         val componentName = ComponentName(context, LksConnectionService::class.java)
         return PhoneAccountHandle(componentName, ACCOUNT_ID)
     }
 
     fun registerPhoneAccount(context: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        try {
-            val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return
-            val handle = getPhoneAccountHandle(context)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || isPhoneAccountRegistered) return
+        synchronized(this) {
+            if (isPhoneAccountRegistered) return
+            try {
+                val appContext = context.applicationContext ?: context
+                val telecomManager = appContext.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return
+                val handle = getPhoneAccountHandle(appContext)
 
-            val phoneAccount = PhoneAccount.builder(handle, "RB DIALER")
-                .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
-                .setIcon(android.graphics.drawable.Icon.createWithResource(context, com.example.R.mipmap.ic_launcher))
-                .setHighlightColor(0xFF00ADB5.toInt())
-                .setShortDescription("RB VoIP Calls")
-                .addSupportedUriScheme(PhoneAccount.SCHEME_SIP)
-                .addSupportedUriScheme(PhoneAccount.SCHEME_TEL)
-                .build()
+                val phoneAccount = PhoneAccount.builder(handle, "RB DIALER")
+                    .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
+                    .setIcon(android.graphics.drawable.Icon.createWithResource(appContext, com.example.R.mipmap.ic_launcher))
+                    .setHighlightColor(0xFF00ADB5.toInt())
+                    .setShortDescription("RB VoIP Calls")
+                    .addSupportedUriScheme(PhoneAccount.SCHEME_SIP)
+                    .addSupportedUriScheme(PhoneAccount.SCHEME_TEL)
+                    .build()
 
-            telecomManager.registerPhoneAccount(phoneAccount)
-            Log.d(TAG, "Self-managed PhoneAccount registered with TelecomManager successfully")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to register PhoneAccount", e)
+                telecomManager.registerPhoneAccount(phoneAccount)
+                isPhoneAccountRegistered = true
+                Log.d(TAG, "Self-managed PhoneAccount registered with TelecomManager successfully")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to register PhoneAccount", e)
+            }
         }
     }
 

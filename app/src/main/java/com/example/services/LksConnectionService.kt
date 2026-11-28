@@ -35,18 +35,19 @@ class LksConnectionService : ConnectionService() {
             }
         }
 
-        fun setAudioRoute(route: Int) {
-            activeConnection?.let {
-                if (it.state == android.telecom.Connection.STATE_RINGING || it.state == android.telecom.Connection.STATE_INITIALIZING) {
-                    Log.d(TAG, "🛡️ Suppressing setAudioRoute($route) while Connection is in STATE_RINGING/INITIALIZING")
-                    return
-                }
-                try {
-                    it.setAudioRoute(route)
-                    Log.d(TAG, "Telecom Connection setAudioRoute to: $route")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to set Telecom audio route: ${e.message}")
-                }
+        fun setAudioRoute(route: Int): Boolean {
+            val conn = activeConnection ?: return false
+            if (conn.state == android.telecom.Connection.STATE_RINGING || conn.state == android.telecom.Connection.STATE_INITIALIZING) {
+                Log.d(TAG, "🛡️ Suppressing setAudioRoute($route) while Connection is in STATE_RINGING/INITIALIZING")
+                return false
+            }
+            return try {
+                conn.setAudioRoute(route)
+                Log.d(TAG, "Telecom Connection setAudioRoute to: $route")
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to set Telecom audio route: ${e.message}")
+                false
             }
         }
 
@@ -201,9 +202,18 @@ class LksCallConnection(
 
     override fun onAnswer(videoState: Int) {
         Log.i("LksCallConnection", "🎯 Bluetooth Headset / System answered the call via Telecom! callId=$callId")
-        setActive()
+        try { com.example.util.LksIncomingRingtonePlayer.stop() } catch (_: Exception) {}
+        try { com.example.services.LksKeepAliveService.stopRingtone(context) } catch (_: Exception) {}
+        try {
+            val nm = context.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            nm?.cancel(1001)
+        } catch (_: Exception) {}
+        try { com.example.services.FloatingCallBubbleService.hide(context, callId.ifBlank { null }) } catch (_: Exception) {}
         val engine = WebRtcEngine.getInstanceIfCreated() ?: WebRtcEngine.getInstance(context)
         engine.answerIncomingCall(callId, peerName, peerNumber, callType.name)
+        if (state != STATE_ACTIVE) {
+            setActive()
+        }
     }
 
     override fun onReject() {

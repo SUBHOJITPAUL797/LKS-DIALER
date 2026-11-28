@@ -453,7 +453,8 @@ fun OutgoingCallScreen(
                                 isActive = state.selectedAudioDevice == com.example.webrtc.AudioDeviceType.SPEAKERPHONE || state.selectedAudioDevice == com.example.webrtc.AudioDeviceType.BLUETOOTH,
                                 onClick = {
                                     webRtcEngine.refreshAvailableAudioDevices()
-                                    if (state.availableAudioDevices.size > 2 || state.availableAudioDevices.any { it.type == com.example.webrtc.AudioDeviceType.BLUETOOTH } || state.selectedAudioDevice == com.example.webrtc.AudioDeviceType.BLUETOOTH) {
+                                    val freshState = webRtcEngine.state.value
+                                    if (freshState.availableAudioDevices.size > 2 || freshState.availableAudioDevices.any { it.type == com.example.webrtc.AudioDeviceType.BLUETOOTH } || freshState.selectedAudioDevice == com.example.webrtc.AudioDeviceType.BLUETOOTH) {
                                         showAudioDialog = true
                                     } else {
                                         webRtcEngine.toggleSpeaker()
@@ -1979,7 +1980,8 @@ fun ActiveAudioCallScreen(
                             isActive = state.selectedAudioDevice == com.example.webrtc.AudioDeviceType.SPEAKERPHONE || state.selectedAudioDevice == com.example.webrtc.AudioDeviceType.BLUETOOTH,
                             onClick = {
                                 webRtcEngine.refreshAvailableAudioDevices()
-                                if (state.availableAudioDevices.size > 2 || state.availableAudioDevices.any { it.type == com.example.webrtc.AudioDeviceType.BLUETOOTH } || state.selectedAudioDevice == com.example.webrtc.AudioDeviceType.BLUETOOTH) {
+                                val freshState = webRtcEngine.state.value
+                                if (freshState.availableAudioDevices.size > 2 || freshState.availableAudioDevices.any { it.type == com.example.webrtc.AudioDeviceType.BLUETOOTH } || freshState.selectedAudioDevice == com.example.webrtc.AudioDeviceType.BLUETOOTH) {
                                     showAudioDialog = true
                                 } else {
                                     webRtcEngine.toggleSpeaker()

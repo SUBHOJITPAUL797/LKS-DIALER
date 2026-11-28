@@ -59,6 +59,7 @@ class AudioRouteManager(
     private val delayedRefreshRunnable400 = Runnable { refreshAvailableAudioDevices() }
     private val delayedRefreshRunnable1000 = Runnable { refreshAvailableAudioDevices() }
     private val pendingBtRetries = java.util.concurrent.CopyOnWriteArrayList<Runnable>()
+    private val pendingSpeakerRetries = java.util.concurrent.CopyOnWriteArrayList<Runnable>()
 
     @Volatile
     var phase: AudioRoutePhase = AudioRoutePhase.Unconfigured()
@@ -83,6 +84,52 @@ class AudioRouteManager(
             mainHandler.removeCallbacks(r)
         }
         pendingBtRetries.clear()
+    }
+
+    private fun cancelPendingSpeakerRetries() {
+        for (r in pendingSpeakerRetries) {
+            mainHandler.removeCallbacks(r)
+        }
+        pendingSpeakerRetries.clear()
+    }
+
+    private fun requestVoipAudioFocus(forceRefresh: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val lastGrantedAt = activePhaseOrNull()?.focusGrantedAtMs ?: 0L
+        if (!forceRefresh && lastGrantedAt > 0L && (now - lastGrantedAt) < 250L &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || audioFocusRequest != null)
+        ) {
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { prior ->
+                try {
+                    audioManager.abandonAudioFocusRequest(prior)
+                } catch (_: Exception) {}
+            }
+            val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAcceptsDelayedFocusGain(true)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                .build()
+            audioFocusRequest = focusRequest
+            audioManager.requestAudioFocus(focusRequest)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                audioFocusChangeListener,
+                AudioManager.STREAM_VOICE_CALL,
+                AudioManager.AUDIOFOCUS_GAIN
+            )
+        }
+        val focusAt = System.currentTimeMillis()
+        updateActivePhase { it.copy(focusGrantedAtMs = focusAt) }
     }
 
     private fun triggerHardwareDeviceRefresh() {
@@ -155,29 +202,7 @@ class AudioRouteManager(
 
         registerAudioDeviceListeners()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAcceptsDelayedFocusGain(true)
-                .setOnAudioFocusChangeListener(audioFocusChangeListener)
-                .build()
-            audioFocusRequest = focusRequest
-            audioManager.requestAudioFocus(focusRequest)
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager.requestAudioFocus(
-                audioFocusChangeListener,
-                AudioManager.STREAM_VOICE_CALL,
-                AudioManager.AUDIOFOCUS_GAIN
-            )
-        }
-        val focusAt = System.currentTimeMillis()
-        updateActivePhase { it.copy(focusGrantedAtMs = focusAt) }
+        requestVoipAudioFocus(forceRefresh = true)
 
         // Ensure voice call volume is clear and un-ducked
         try {
@@ -188,7 +213,7 @@ class AudioRouteManager(
             }
         } catch (_: Exception) {}
 
-        refreshAvailableAudioDevices(defaultCallType = callType)
+        refreshAvailableAudioDevices(defaultCallType = callType, forceApply = true)
     }
 
     private fun registerAudioDeviceListeners() {
@@ -267,7 +292,7 @@ class AudioRouteManager(
     }
 
     @Synchronized
-    fun refreshAvailableAudioDevices(defaultCallType: CallType? = null) {
+    fun refreshAvailableAudioDevices(defaultCallType: CallType? = null, forceApply: Boolean = false) {
         val deviceList = mutableListOf<AudioDeviceOption>()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -483,9 +508,9 @@ class AudioRouteManager(
                 )
             }
             onRouteChanged(target, updatedList, target.type == AudioDeviceType.SPEAKERPHONE)
-            // Only re-assert audio routing if the target device type actually changed to prevent recursive Telecom loop
-            if (routeChanged) {
-                selectAudioDevice(target, updateDeviceList = false)
+            // Only re-assert audio routing if the target device type actually changed or initial config forced apply
+            if (routeChanged || forceApply) {
+                selectAudioDevice(target, updateDeviceList = false, forceApply = forceApply)
             }
             return
         }
@@ -499,8 +524,8 @@ class AudioRouteManager(
                 else -> earpieceOption ?: speakerOption ?: deviceList.first()
             }
             val routeChanged = currentSelectedDevice != targetDevice.type
-            if (routeChanged) {
-                selectAudioDevice(targetDevice, updateDeviceList = false)
+            if (routeChanged || forceApply) {
+                selectAudioDevice(targetDevice, updateDeviceList = false, forceApply = forceApply)
             }
         } else {
             targetDevice = when {
@@ -526,8 +551,8 @@ class AudioRouteManager(
                 }
             }
             val routeChanged = currentSelectedDevice != targetDevice.type
-            if (routeChanged) {
-                selectAudioDevice(targetDevice, updateDeviceList = false)
+            if (routeChanged || forceApply) {
+                selectAudioDevice(targetDevice, updateDeviceList = false, forceApply = forceApply)
             }
         }
 
@@ -543,7 +568,61 @@ class AudioRouteManager(
         onRouteChanged(targetDevice, updatedList, targetDevice.type == AudioDeviceType.SPEAKERPHONE)
     }
 
-    fun selectAudioDevice(device: AudioDeviceOption, updateDeviceList: Boolean = true) {
+    private fun applyLocalSpeakerRoute(rawDevice: AudioDeviceInfo? = null, scheduleRetries: Boolean = true) {
+        @Suppress("DEPRECATION")
+        try {
+            if (audioManager.isBluetoothScoOn) {
+                audioManager.isBluetoothScoOn = false
+                audioManager.stopBluetoothSco()
+            }
+        } catch (_: Exception) {}
+
+        cancelPendingSpeakerRetries()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val speaker = rawDevice
+                ?: audioManager.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
+            var setSuccess = false
+            if (speaker != null) {
+                // Set communication device BEFORE isSpeakerphoneOn so legacy flag cannot short-circuit API 31+ routing
+                setSuccess = audioManager.setCommunicationDevice(speaker)
+                Log.d(TAG, "setCommunicationDevice(SPEAKER): $setSuccess")
+            }
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = true
+
+            if (scheduleRetries && speaker != null) {
+                val retryDelays = if (!setSuccess) listOf(120L, 350L, 750L) else listOf(180L, 500L)
+                for (delayMs in retryDelays) {
+                    val retryRunnable = object : Runnable {
+                        override fun run() {
+                            pendingSpeakerRetries.remove(this)
+                            if (!isAudioConfigured || currentSelectedDevice != AudioDeviceType.SPEAKERPHONE) return
+                            val retrySpeaker = audioManager.availableCommunicationDevices.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            }
+                            if (retrySpeaker != null && audioManager.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                                val r = audioManager.setCommunicationDevice(retrySpeaker)
+                                Log.d(TAG, "Speaker retry (${delayMs}ms) setCommunicationDevice(SPEAKER): $r")
+                            }
+                            @Suppress("DEPRECATION")
+                            audioManager.isSpeakerphoneOn = true
+                        }
+                    }
+                    pendingSpeakerRetries.add(retryRunnable)
+                    mainHandler.postDelayed(retryRunnable, delayMs)
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = true
+        }
+        com.example.util.SamsungVoiceFocusManager.updateRoute(isSpeaker = true, context = context)
+    }
+
+    fun selectAudioDevice(device: AudioDeviceOption, updateDeviceList: Boolean = true, forceApply: Boolean = false) {
         val currentPhase = phase
         if (currentPhase is AudioRoutePhase.Unconfigured) {
             Log.d(TAG, "🛡️ selectAudioDevice: Audio not yet configured (call not active). Storing preferred device ${device.type} without modifying hardware audioManager.")
@@ -566,30 +645,10 @@ class AudioRouteManager(
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
 
-            // Guarantee audio focus
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAcceptsDelayedFocusGain(true)
-                    .setOnAudioFocusChangeListener(audioFocusChangeListener)
-                    .build()
-                audioFocusRequest = focusRequest
-                audioManager.requestAudioFocus(focusRequest)
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager.requestAudioFocus(
-                    audioFocusChangeListener,
-                    AudioManager.STREAM_VOICE_CALL,
-                    AudioManager.AUDIOFOCUS_GAIN
-                )
-            }
+            // Guarantee audio focus without leaking prior AudioFocusRequest
+            requestVoipAudioFocus(forceRefresh = false)
 
-            // Sync with Telecom Connection
+            // Sync with Telecom Connection; only cache lastTelecomRoute when dispatched on active connection
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
                     val telecomRoute = when (device.type) {
@@ -600,57 +659,26 @@ class AudioRouteManager(
                     }
                     val lastRoute = activePhaseOrNull()?.lastTelecomRoute
                     if (lastRoute != telecomRoute) {
-                        updateActivePhase { it.copy(lastTelecomRoute = telecomRoute) }
-                        com.example.services.LksConnectionService.setAudioRoute(telecomRoute)
+                        val dispatched = com.example.services.LksConnectionService.setAudioRoute(telecomRoute)
+                        if (dispatched) {
+                            updateActivePhase { it.copy(lastTelecomRoute = telecomRoute) }
+                        }
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to set Telecom audio route: ${e.message}")
                 }
             }
 
+            if (device.type != AudioDeviceType.SPEAKERPHONE) {
+                cancelPendingSpeakerRetries()
+            }
+            if (device.type != AudioDeviceType.BLUETOOTH) {
+                cancelPendingBtRetries()
+            }
+
             when (device.type) {
                 AudioDeviceType.SPEAKERPHONE -> {
-                    @Suppress("DEPRECATION")
-                    try {
-                        if (audioManager.isBluetoothScoOn) {
-                            audioManager.isBluetoothScoOn = false
-                            audioManager.stopBluetoothSco()
-                        }
-                    } catch (_: Exception) {}
-
-                    @Suppress("DEPRECATION")
-                    audioManager.isSpeakerphoneOn = true
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val speaker = (device.rawDevice as? AudioDeviceInfo)
-                            ?: audioManager.availableCommunicationDevices.firstOrNull {
-                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                            }
-                        if (speaker != null) {
-                            if (audioManager.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                                val res = audioManager.setCommunicationDevice(speaker)
-                                Log.d(TAG, "setCommunicationDevice(SPEAKER): $res")
-                                if (!res) {
-                                    mainHandler.postDelayed({
-                                        if (currentSelectedDevice == AudioDeviceType.SPEAKERPHONE) {
-                                            val retrySpeaker = audioManager.availableCommunicationDevices.firstOrNull {
-                                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                                            }
-                                            if (retrySpeaker != null && audioManager.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                                                val r2 = audioManager.setCommunicationDevice(retrySpeaker)
-                                                Log.d(TAG, "Retry setCommunicationDevice(SPEAKER): $r2")
-                                            }
-                                            @Suppress("DEPRECATION")
-                                            audioManager.isSpeakerphoneOn = true
-                                        }
-                                    }, 300L)
-                                }
-                            } else {
-                                Log.d(TAG, "setCommunicationDevice(SPEAKER): already active on hardware, skipping redundant binder call")
-                            }
-                        }
-                    }
-                    com.example.util.SamsungVoiceFocusManager.updateRoute(isSpeaker = true, context = context)
+                    applyLocalSpeakerRoute(rawDevice = device.rawDevice as? AudioDeviceInfo, scheduleRetries = true)
                 }
                 AudioDeviceType.EARPIECE -> {
                     @Suppress("DEPRECATION")
@@ -669,7 +697,7 @@ class AudioRouteManager(
                                 it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                             }
                         if (earpiece != null) {
-                            if (audioManager.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                            if (forceApply || audioManager.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
                                 val res = audioManager.setCommunicationDevice(earpiece)
                                 Log.d(TAG, "setCommunicationDevice(EARPIECE): $res")
                                 if (!res) {
@@ -862,9 +890,12 @@ class AudioRouteManager(
             Log.d(TAG, "🛡️ Ignoring Telecom transition to EARPIECE because call is locked on SPEAKERPHONE")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
-                    com.example.services.LksConnectionService.setAudioRoute(android.telecom.CallAudioState.ROUTE_SPEAKER)
+                    if (com.example.services.LksConnectionService.setAudioRoute(android.telecom.CallAudioState.ROUTE_SPEAKER)) {
+                        updateActivePhase { it.copy(lastTelecomRoute = android.telecom.CallAudioState.ROUTE_SPEAKER) }
+                    }
                 } catch (_: Exception) {}
             }
+            applyLocalSpeakerRoute(scheduleRetries = true)
             return
         }
 
@@ -917,6 +948,7 @@ class AudioRouteManager(
         com.example.util.SamsungVoiceFocusManager.stop()
 
         cancelPendingBtRetries()
+        cancelPendingSpeakerRetries()
         unregisterAudioDeviceListeners()
         mainHandler.removeCallbacksAndMessages(null)
         try {
@@ -958,25 +990,12 @@ class AudioRouteManager(
             return
         }
         mainHandler.post {
+            if (!isAudioConfigured) return@post
             val selected = currentSelectedDevice
             Log.d(TAG, "🔊 Re-asserting current audio route: $selected")
-            if (selected == AudioDeviceType.SPEAKERPHONE) {
-                @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = true
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val speaker = audioManager.availableCommunicationDevices.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                    }
-                    if (speaker != null) {
-                        val res = audioManager.setCommunicationDevice(speaker)
-                        Log.d(TAG, "🔊 reassertCurrentRoute setCommunicationDevice(SPEAKER): $res")
-                    }
-                }
-                com.example.util.SamsungVoiceFocusManager.updateRoute(isSpeaker = true, context = context)
-            }
             val target = currentAvailableDevices.firstOrNull { it.type == selected }
             if (target != null) {
-                selectAudioDevice(target, updateDeviceList = false)
+                selectAudioDevice(target, updateDeviceList = false, forceApply = true)
             } else {
                 selectAudioDeviceType(selected)
             }
