@@ -111,21 +111,62 @@ class GroupCallEngine(
     private var lastProcessedUnmuteAllTs: Long = 0L
     private val declinedOrLeftRoomIds = ConcurrentHashMap.newKeySet<String>()
 
-    private val iceServers = listOf(
-        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
-            .setUsername("openrelayproject")
-            .setPassword("openrelayproject")
-            .createIceServer(),
-        PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443?transport=tcp")
-            .setUsername("openrelayproject")
-            .setPassword("openrelayproject")
-            .createIceServer()
-    )
+    @Volatile
+    private var iceServers: List<PeerConnection.IceServer> = WebRtcEngine.buildDefaultGlobalIceServers()
+    @Volatile
+    private var iceCacheChecked = false
+    private val iceCacheLock = Any()
+
+    private fun ensureCachedIceServersLoaded() {
+        if (iceCacheChecked) return
+        synchronized(iceCacheLock) {
+            if (iceCacheChecked) return
+            WebRtcEngine.loadCachedIceServers(context)?.let { cached ->
+                iceServers = cached
+            }
+            iceCacheChecked = true
+        }
+    }
+
+    private fun buildRtcConfiguration(servers: List<PeerConnection.IceServer>): PeerConnection.RTCConfiguration {
+        return PeerConnection.RTCConfiguration(servers).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+            iceCandidatePoolSize = 3
+            pruneTurnPorts = true
+        }
+    }
+
+    private fun refreshIceServersAsync() {
+        engineScope.launch(Dispatchers.IO) {
+            val fresh = WebRtcEngine.fetchFreshIceServersFromWorker(context)
+            if (!fresh.isNullOrEmpty()) {
+                iceServers = fresh
+                withContext(Dispatchers.Main) {
+                    val config = buildRtcConfiguration(fresh)
+                    peerSessions.values.forEach { session ->
+                        if (session.stage != PeerLinkStage.DISPOSED) {
+                            try {
+                                val pc = session.peerConnection
+                                if (pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED) {
+                                    pc.setConfiguration(config)
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     init {
+        engineScope.launch(Dispatchers.IO) {
+            ensureCachedIceServersLoaded()
+        }
+        refreshIceServersAsync()
         engineScope.launch {
             filterManager.filterConfig.collect { cfg ->
                 _state.value = _state.value.copy(filterConfig = cfg)
@@ -255,6 +296,7 @@ class GroupCallEngine(
         waitingRoomEnabled: Boolean = false
     ) {
         val me = firebaseManager.currentUser.value ?: return
+        refreshIceServersAsync()
         val myNormPhone = ContactsHelper.normalizePhoneNumber(me.phoneNumber)
         val roomId = "grp_${UUID.randomUUID().toString().take(10)}"
         val now = System.currentTimeMillis()
@@ -375,6 +417,7 @@ class GroupCallEngine(
      */
     fun answerIncomingGroupInvite() {
         val invite = _state.value.incomingInviteRoom ?: return
+        refreshIceServersAsync()
         val me = firebaseManager.currentUser.value ?: return
         val myNormPhone = ContactsHelper.normalizePhoneNumber(me.phoneNumber)
         val normHostPhone = ContactsHelper.normalizePhoneNumber(invite.hostPhone)
@@ -638,14 +681,12 @@ class GroupCallEngine(
 
     private fun establishPeerLink(roomId: String, myPhone: String, remotePhone: String) {
         val factory = peerConnectionFactory ?: return
+        ensureCachedIceServersLoaded()
         val sorted = listOf(myPhone, remotePhone).sorted()
         val linkId = "${sorted[0]}_${sorted[1]}"
         val isInitiator = myPhone == sorted[0]
 
-        val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
-            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-        }
+        val rtcConfig = buildRtcConfiguration(iceServers)
 
         val linkRef = groupCallsCollection()
             .document(roomId)
