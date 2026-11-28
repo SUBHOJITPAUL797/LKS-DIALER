@@ -239,6 +239,9 @@ class FloatingCallBubbleService : Service() {
                 return
             }
             clearIncomingCallInfo(expectedCallId)
+            if (instance == null && !isShowingPill) {
+                return
+            }
             val intent = Intent(context, FloatingCallBubbleService::class.java).apply {
                 action = ACTION_HIDE
                 if (!expectedCallId.isNullOrBlank()) {
@@ -252,6 +255,8 @@ class FloatingCallBubbleService : Service() {
     }
 
     private var boundCallId: String = ""
+    @Volatile private var wasRinging: Boolean = false
+    @Volatile private var currentFgsType: Int = 0
 
     private var windowManager: WindowManager? = null
     private var floatingView: View? = null
@@ -396,6 +401,7 @@ class FloatingCallBubbleService : Service() {
         super.onDestroy()
         instance = null
         isShowingPill = false
+        currentFgsType = 0
         val currentStateCallId = _bubbleState.value.activeCallId
         if (currentStateCallId.isBlank() || currentStateCallId == boundCallId) {
             _bubbleState.value = FloatingBubbleState.Hidden
@@ -414,6 +420,7 @@ class FloatingCallBubbleService : Service() {
     }
 
     private fun startRinging(callerNumber: String) {
+        wasRinging = true
         com.example.util.LksIncomingRingtonePlayer.start(this, callerNumber, callId)
     }
 
@@ -433,6 +440,12 @@ class FloatingCallBubbleService : Service() {
     }
 
     private fun stopRinging() {
+        val hasActiveRingtone = wasRinging ||
+            com.example.util.LksIncomingRingtonePlayer.isRinging ||
+            com.example.util.LksIncomingRingtonePlayer.isSilenced ||
+            LksKeepAliveService.isRinging
+        if (!hasActiveRingtone) return
+        wasRinging = false
         try { com.example.util.LksIncomingRingtonePlayer.stop() } catch (_: Exception) {}
         try { LksKeepAliveService.stopRingtone(this) } catch (_: Exception) {}
         try {
@@ -450,12 +463,19 @@ class FloatingCallBubbleService : Service() {
             var hasSeenActiveCall = false
             engine.state.collectLatest { rtcState ->
                 when (rtcState.callStatus) {
-                    CallStatus.RINGING, CallStatus.CALLING -> {
+                    CallStatus.RINGING -> {
+                        hasSeenActiveCall = true
+                        if (!rtcState.isCaller) {
+                            wasRinging = true
+                        }
+                    }
+                    CallStatus.CALLING -> {
                         hasSeenActiveCall = true
                     }
                     CallStatus.ANSWERED -> {
                         hasSeenActiveCall = true
                         stopRinging()
+                        promoteForegroundToMicrophoneIfPermitted()
                         if (!com.example.MainActivity.isForeground && !com.example.MainActivity.isInPipMode) {
                             if (_bubbleState.value !is FloatingBubbleState.Active || floatingView == null) {
                                 showActiveCallPill()
@@ -556,6 +576,7 @@ class FloatingCallBubbleService : Service() {
                 startedAtMs = System.currentTimeMillis()
             )
             stopRinging()
+            promoteForegroundToMicrophoneIfPermitted()
             showActiveCallPill()
         }
 
@@ -859,6 +880,7 @@ class FloatingCallBubbleService : Service() {
     // ─────────────────────────────────────────────────────────────────────────────
     @SuppressLint("ClickableViewAccessibility")
     private fun showActiveCallPill() {
+        promoteForegroundToMicrophoneIfPermitted()
         if (com.example.MainActivity.isForeground || com.example.MainActivity.isInPipMode) {
             Log.d(TAG, "MainActivity is in foreground or PiP mode - checking again in 150ms")
             handler.postDelayed({
@@ -1330,7 +1352,25 @@ class FloatingCallBubbleService : Service() {
         }
     }
 
-    private fun startServiceForeground(text: String) {
+    private fun hasMicPermission(): Boolean {
+        return androidx.core.content.ContextCompat.checkSelfPermission(
+            this,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun promoteForegroundToMicrophoneIfPermitted() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!hasMicPermission()) {
+            Log.d(TAG, "Skipping MICROPHONE FGS promotion: RECORD_AUDIO permission not granted")
+            return
+        }
+        val desiredType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (currentFgsType == desiredType) return
+        startServiceForeground("Call in progress", forceActiveMic = true)
+    }
+
+    private fun startServiceForeground(text: String, forceActiveMic: Boolean = false) {
         val notificationIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
             this, 0, notificationIntent,
@@ -1344,23 +1384,44 @@ class FloatingCallBubbleService : Service() {
             .setContentIntent(pendingIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
-        
+
+        val isActiveCall = forceActiveMic || _bubbleState.value is FloatingBubbleState.Active
+        val canUseMicFgs = hasMicPermission()
+
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val fgsType = if (_bubbleState.value is FloatingBubbleState.Active) {
+                val fgsType = if (isActiveCall && canUseMicFgs) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 } else {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 }
                 startForeground(NOTIFICATION_ID, notification, fgsType)
+                currentFgsType = fgsType
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                val fgsType = if (canUseMicFgs) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    0
+                }
+                if (fgsType != 0) {
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+                currentFgsType = fgsType
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start foreground: ${e.message}")
-            try { startForeground(NOTIFICATION_ID, notification) } catch (_: Exception) {}
+            Log.e(TAG, "Failed to start foreground (isActive=$isActiveCall, mic=$canUseMicFgs): ${e.message}")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                try {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    currentFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } catch (_: Exception) {}
+            } else {
+                try { startForeground(NOTIFICATION_ID, notification) } catch (_: Exception) {}
+            }
         }
     }
 }

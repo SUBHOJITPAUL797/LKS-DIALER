@@ -142,6 +142,13 @@ class MainActivity : ComponentActivity() {
         @Volatile
         var lastUserInteractionAtMillis: Long = 0L
             private set
+
+        @Volatile
+        private var registeredIncomingListenerNumber: String? = null
+
+        private fun isIncomingCallLaunchIntent(intent: Intent?): Boolean {
+            return intent?.getBooleanExtra("incoming_call", false) == true
+        }
     }
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean {
@@ -469,7 +476,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         
         applyLockscreenFlags()
-        requestBatteryOptimizationExemption()
+        if (!isIncomingCallLaunchIntent(intent)) {
+            requestBatteryOptimizationExemption()
+        }
 
         // Start 24/7 keep-alive service for reliable FCM delivery
         try {
@@ -594,11 +603,29 @@ class MainActivity : ComponentActivity() {
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
-                ) { _ -> 
-                    firebaseManager.syncNativeContacts()
+                ) { _ ->
+                    if (androidx.core.content.ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.READ_CONTACTS
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) {
+                        firebaseManager.syncNativeContacts()
+                    }
                 }
 
                 LaunchedEffect(Unit) {
+                    val launchedForIncomingCall = isIncomingCallLaunchIntent(intent)
+                    if (launchedForIncomingCall) {
+                        val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        if (!hasMic) {
+                            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                        }
+                        return@LaunchedEffect
+                    }
+
                     permissionLauncher.launch(permissions.toTypedArray())
                     
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -730,7 +757,12 @@ class MainActivity : ComponentActivity() {
 
                 // 1-Tap Universal OEM Autostart Dialog for Xiaomi, Samsung, OnePlus, Oppo, Vivo, etc.
                 var showOemAutostartDialog by remember {
-                    mutableStateOf(currentUser != null && com.example.util.UniversalOemAutostartHelper.isAggressiveOem() && com.example.util.UniversalOemAutostartHelper.isPromptNeeded(context))
+                    mutableStateOf(
+                        !isIncomingCallLaunchIntent(intent) &&
+                            currentUser != null &&
+                            com.example.util.UniversalOemAutostartHelper.isAggressiveOem() &&
+                            com.example.util.UniversalOemAutostartHelper.isPromptNeeded(context)
+                    )
                 }
 
                 if (showOemAutostartDialog) {
@@ -743,8 +775,23 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(currentUser?.phoneNumber) {
-                    currentUser?.phoneNumber?.let {
-                        webRtcEngine.listenForIncomingCalls(it)
+                    val phone = currentUser?.phoneNumber?.trim().orEmpty()
+                    if (phone.isBlank()) {
+                        registeredIncomingListenerNumber = null
+                        return@LaunchedEffect
+                    }
+                    val normalized = com.example.util.ContactsHelper.normalizePhoneNumber(phone).ifBlank { phone }
+                    if (registeredIncomingListenerNumber != normalized) {
+                        val keepAlivePhone = com.example.util.ContactsHelper.normalizePhoneNumber(
+                            context.getSharedPreferences("dialer_prefs", Context.MODE_PRIVATE).getString("user_phone", "").orEmpty()
+                        )
+                        val alreadyListeningViaKeepAlive = com.example.services.LksKeepAliveService.instance != null &&
+                            com.example.webrtc.WebRtcEngine.getInstanceIfCreated() != null &&
+                            keepAlivePhone == normalized
+                        if (!alreadyListeningViaKeepAlive) {
+                            webRtcEngine.listenForIncomingCalls(phone)
+                        }
+                        registeredIncomingListenerNumber = normalized
                     }
                 }
 
@@ -764,23 +811,25 @@ class MainActivity : ComponentActivity() {
                 // BUG-03 FIX: Use a pending flag that persists until activeCall is populated
                 // (auto-answer from notification would race against Firestore listener on cold start)
                 val latestIntent by _incomingIntent
-                LaunchedEffect(latestIntent) {
+                LaunchedEffect(latestIntent, rtcState.activeCall?.callId) {
                     latestIntent?.let { incoming ->
                         val callId = incoming.getStringExtra("call_id")
                         val autoAnswer = incoming.getBooleanExtra("auto_answer", false)
                         val callerName = incoming.getStringExtra("caller_name")
                         val callerNumber = incoming.getStringExtra("caller_number")
                         val callType = incoming.getStringExtra("call_type")
-                        
-                        if (autoAnswer) {
+
+                        val hasMicPermission = androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        val waitingForActiveCall = autoAnswer && callId.isNullOrBlank() && rtcState.activeCall == null
+
+                        if (autoAnswer && hasMicPermission && !waitingForActiveCall) {
                             val notificationManager = context.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
                             notificationManager.cancel(1001) // NOTIFICATION_ID
                             com.example.util.LksIncomingRingtonePlayer.stop()
                             com.example.services.FloatingCallBubbleService.silenceRingtone(context)
+                            com.example.services.FloatingCallBubbleService.hide(context, callId)
                         }
-                        
-                        val hasMicPermission = androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                        
+
                         if (!callId.isNullOrBlank()) {
                             if (autoAnswer && hasMicPermission) {
                                 webRtcEngine.answerIncomingCall(
@@ -803,7 +852,13 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         } else if (autoAnswer && rtcState.activeCall != null && hasMicPermission) {
-                            webRtcEngine.answerCall()
+                            if (rtcState.callStatus != CallStatus.ANSWERED) {
+                                webRtcEngine.answerCall()
+                            }
+                        }
+
+                        if (waitingForActiveCall) {
+                            return@LaunchedEffect
                         }
 
                         val showUpdateDialog = incoming.getBooleanExtra("show_update_dialog", false)
@@ -1698,10 +1753,12 @@ class MainActivity : ComponentActivity() {
                     }
 
                     // Smooth RB DIALER Launch Splash Reveal Animation
-                    var showLaunchSplash by remember { mutableStateOf(true) }
+                    var showLaunchSplash by remember { mutableStateOf(!isIncomingCallLaunchIntent(intent)) }
                     LaunchedEffect(Unit) {
-                        kotlinx.coroutines.delay(1250L)
-                        showLaunchSplash = false
+                        if (showLaunchSplash) {
+                            kotlinx.coroutines.delay(1250L)
+                            showLaunchSplash = false
+                        }
                     }
                     com.example.ui.components.RbAppLaunchSplashOverlay(
                         visible = showLaunchSplash && !isCallActive

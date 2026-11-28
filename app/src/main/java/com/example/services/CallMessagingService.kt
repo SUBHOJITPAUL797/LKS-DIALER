@@ -5,9 +5,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.media.AudioAttributes
-import android.media.AudioManager
-import android.media.RingtoneManager
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -24,6 +21,9 @@ class CallMessagingService : FirebaseMessagingService() {
         const val CHANNEL_ID = "incoming_call_channel"
         const val MISSED_CALL_CHANNEL_ID = "missed_call_channel"
         const val NOTIFICATION_ID = 1001
+
+        // Bounded background scope so chat sync / update pushes never head-of-line block incoming calls on FCM thread
+        private val fcmAsyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         private fun decodePushSdp(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
@@ -58,6 +58,27 @@ class CallMessagingService : FirebaseMessagingService() {
         }
     }
 
+    private fun launchBoundedPushWork(
+        timeoutMs: Long,
+        wakeLock: android.os.PowerManager.WakeLock?,
+        label: String,
+        block: suspend () -> Unit
+    ) {
+        fcmAsyncScope.launch {
+            try {
+                withTimeoutOrNull(timeoutMs) {
+                    block()
+                }
+            } catch (e: Exception) {
+                Log.e("FCM", "Error handling $label push: ${e.message}", e)
+            } finally {
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
     override fun onNewToken(token: String) {
         Log.d("FCM", "New FCM token received - syncing to Firestore")
         FirebaseManager.getInstance(this).updateFcmToken(token)
@@ -87,58 +108,35 @@ class CallMessagingService : FirebaseMessagingService() {
             com.example.util.logging.LksLogger.breadcrumb("FCM", "Push received: type=$type, keys=${remoteMessage.data.keys}")
 
             if (type == "chat_message") {
-                Log.d("FCM", "Received chat_message push notification, handling via ChatRepository")
-                val isP2pOffer = remoteMessage.data["mediaType"] == "P2P_OFFER"
+                Log.d("FCM", "Received chat_message push notification, dispatching async via ChatRepository")
+                val pushData = HashMap(remoteMessage.data)
+                val appCtx = applicationContext
+                val isP2pOffer = pushData["mediaType"] == "P2P_OFFER"
                 val timeoutMs = if (isP2pOffer) 40000L else 15000L
-                try {
-                    kotlinx.coroutines.runBlocking {
-                        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                            com.example.data.repository.ChatRepository.getInstance(applicationContext)
-                                .handlePushMessageReceived(remoteMessage.data)
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e("FCM", "Error handling chat_message push: ${e.message}", e)
-                } finally {
-                    try {
-                        if (wakeLock?.isHeld == true) wakeLock.release()
-                    } catch (_: Exception) {}
+                launchBoundedPushWork(timeoutMs, wakeLock, "chat_message") {
+                    com.example.data.repository.ChatRepository.getInstance(appCtx)
+                        .handlePushMessageReceived(pushData)
                 }
                 return
             }
 
             if (type == "chat_receipt") {
-                Log.d("FCM", "Received chat_receipt push notification, handling via ChatRepository")
-                try {
-                    kotlinx.coroutines.runBlocking {
-                        kotlinx.coroutines.withTimeoutOrNull(10000L) {
-                            com.example.data.repository.ChatRepository.getInstance(applicationContext)
-                                .handlePushReceiptReceived(remoteMessage.data)
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e("FCM", "Error handling chat_receipt push: ${e.message}", e)
-                } finally {
-                    try {
-                        if (wakeLock?.isHeld == true) wakeLock.release()
-                    } catch (_: Exception) {}
+                Log.d("FCM", "Received chat_receipt push notification, dispatching async via ChatRepository")
+                val pushData = HashMap(remoteMessage.data)
+                val appCtx = applicationContext
+                launchBoundedPushWork(10000L, wakeLock, "chat_receipt") {
+                    com.example.data.repository.ChatRepository.getInstance(appCtx)
+                        .handlePushReceiptReceived(pushData)
                 }
                 return
             }
 
             if (type == "app_update" || type == "new_release" || remoteMessage.data["update_available"] == "true") {
                 Log.d("FCM", "Received app update push notification from FCM")
-                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                    try {
-                        val updater = com.example.util.GitHubUpdater(applicationContext)
-                        updater.checkForUpdates(force = false)
-                    } catch (e: Exception) {
-                        Log.w("FCM", "Failed to process app update push: ${e.message}")
-                    } finally {
-                        try {
-                            if (wakeLock?.isHeld == true) wakeLock.release()
-                        } catch (_: Exception) {}
-                    }
+                val appCtx = applicationContext
+                launchBoundedPushWork(30000L, wakeLock, "app_update") {
+                    val updater = com.example.util.GitHubUpdater(appCtx)
+                    updater.checkForUpdates(force = false)
                 }
                 return
             }
@@ -169,9 +167,10 @@ class CallMessagingService : FirebaseMessagingService() {
             if (type == "call_candidates") {
                 val candidatesStr = remoteMessage.data["candidates"]
                 Log.i("FCM", "Received call_candidates push for callId: $callId (candidates=${candidatesStr?.take(60)})")
-                if (!candidatesStr.isNullOrBlank()) {
+                if (!candidatesStr.isNullOrBlank() && !com.example.webrtc.WebRtcEngine.isCallTerminated(callId)) {
                     val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
-                    engine?.addCandidatesFromPush(candidatesStr)
+                        ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
+                    engine.addCandidatesFromPush(candidatesStr)
                 }
                 try {
                     if (wakeLock?.isHeld == true) wakeLock.release()
@@ -301,11 +300,20 @@ class CallMessagingService : FirebaseMessagingService() {
                     Log.d("FCM", "Call $callId already terminated locally. Skipping incoming push.")
                     return
                 }
+                val rawCallerNumber = com.example.data.model.CallIdentitySanitizer.cleanNumber(remoteMessage.data["callerNumber"])
+                val rawIncomingName = com.example.data.model.CallIdentitySanitizer.cleanName(remoteMessage.data["callerName"])
+                val callType = remoteMessage.data["callType"] ?: "AUDIO"
+                val callerProfilePic = remoteMessage.data["callerProfilePic"] ?: ""
+                val offerSdp = decodePushSdp(remoteMessage.data["offerSdp"])
+                val callerCandidates = remoteMessage.data["candidates"] ?: ""
+
                 val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
-                if (engine != null && engine.state.value.activeCall?.callId == callId &&
-                    (engine.state.value.callStatus == com.example.data.model.CallStatus.ENDED ||
-                     engine.state.value.callStatus == com.example.data.model.CallStatus.DECLINED ||
-                     engine.state.value.callStatus == com.example.data.model.CallStatus.MISSED)
+                    ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
+                val engineState = engine.state.value
+                if (engineState.activeCall?.callId == callId &&
+                    (engineState.callStatus == com.example.data.model.CallStatus.ENDED ||
+                     engineState.callStatus == com.example.data.model.CallStatus.DECLINED ||
+                     engineState.callStatus == com.example.data.model.CallStatus.MISSED)
                 ) {
                     Log.d("FCM", "Call $callId already finished locally. Skipping duplicate incoming push.")
                     return
@@ -313,34 +321,63 @@ class CallMessagingService : FirebaseMessagingService() {
 
                 // Call Collision / Call Waiting Guard:
                 // If user is already on an active or ringing/calling call with someone else, auto-reject with 'busy'
-                val activeCall = engine?.state?.value?.activeCall
-                val activeStatus = engine?.state?.value?.callStatus
+                val activeCall = engineState.activeCall
+                val activeStatus = engineState.callStatus
                 val isUserBusy = activeCall != null && activeCall.callId != callId &&
                     (activeStatus == com.example.data.model.CallStatus.ANSWERED ||
                      activeStatus == com.example.data.model.CallStatus.CALLING ||
                      activeStatus == com.example.data.model.CallStatus.RINGING)
 
+                if (!isUserBusy) {
+                    // Attach WebRtcEngine immediately at incoming_call entry BEFORE tune resolution,
+                    // Firestore RINGING update, Telecom registration, notification posting, or ringtone.
+                    engine.cacheIncomingCallMeta(
+                        callId = callId,
+                        callerNumber = rawCallerNumber,
+                        callerName = rawIncomingName.ifBlank { null },
+                        callType = callType,
+                        callerFcmToken = remoteMessage.data["callerFcmToken"],
+                        callerWebToken = remoteMessage.data["callerWebToken"]
+                    )
+                    if (offerSdp.isNotBlank()) {
+                        engine.cacheIncomingOffer(callId, offerSdp)
+                    }
+                    if (callerCandidates.isNotBlank()) {
+                        engine.addCandidatesFromPush(callerCandidates)
+                    }
+                    engine.attachToCall(
+                        callId = callId,
+                        autoAnswer = false,
+                        callerName = rawIncomingName.ifBlank { null },
+                        callerNumber = rawCallerNumber.ifBlank { null },
+                        callTypeStr = callType
+                    )
+                }
+
                 val fbMgrIncoming = com.example.data.repository.FirebaseManager.getInstance(this)
-                val callerNumber = com.example.data.model.CallIdentitySanitizer.cleanNumber(remoteMessage.data["callerNumber"])
-                val rawIncomingName = com.example.data.model.CallIdentitySanitizer.cleanName(remoteMessage.data["callerName"])
                 val resolvedIncomingName = rawIncomingName.ifBlank {
-                    if (callerNumber.isNotBlank()) {
-                        fbMgrIncoming.syncedContacts.value.find { com.example.util.ContactsHelper.numbersMatch(it.phoneNumber, callerNumber) }?.name
+                    if (rawCallerNumber.isNotBlank()) {
+                        fbMgrIncoming.syncedContacts.value.find { com.example.util.ContactsHelper.numbersMatch(it.phoneNumber, rawCallerNumber) }?.name
                             ?.let { com.example.data.model.CallIdentitySanitizer.cleanName(it) }
                             ?.ifBlank { null }
-                            ?: fbMgrIncoming.lookupUserByNumber(callerNumber)?.displayName
+                            ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.displayName
                                 ?.let { com.example.data.model.CallIdentitySanitizer.cleanName(it) }
                                 ?.ifBlank { null }
                     } else null
                 }
-                val callerName   = resolvedIncomingName ?: callerNumber.ifBlank { "Unknown Caller" }
-                val callType     = remoteMessage.data["callType"]     ?: "AUDIO"
-                val callerProfilePic = remoteMessage.data["callerProfilePic"] ?: ""
-                val offerSdp     = decodePushSdp(remoteMessage.data["offerSdp"])
+                val callerName = resolvedIncomingName ?: rawCallerNumber.ifBlank { "Unknown Caller" }
+                if (!isUserBusy && rawIncomingName.isBlank() && !resolvedIncomingName.isNullOrBlank()) {
+                    engine.cacheIncomingCallMeta(
+                        callId = callId,
+                        callerNumber = rawCallerNumber,
+                        callerName = resolvedIncomingName,
+                        callType = callType
+                    )
+                }
 
                 if (isUserBusy) {
                     val callTypeEnum = try { com.example.data.model.CallType.valueOf(callType) } catch (_: Exception) { com.example.data.model.CallType.AUDIO }
-                    Log.i("FCM", "🛡️ User is BUSY on call ${activeCall?.callId} ($activeStatus). Auto-rejecting incoming call $callId from $callerNumber with reason 'busy'.")
+                    Log.i("FCM", "🛡️ User is BUSY on call ${activeCall?.callId} ($activeStatus). Auto-rejecting incoming call $callId from $rawCallerNumber with reason 'busy'.")
 
                     // 1. Mark call terminated locally
                     com.example.webrtc.WebRtcEngine.markCallTerminated(callId)
@@ -361,22 +398,22 @@ class CallMessagingService : FirebaseMessagingService() {
                     }
 
                     // 3. Fast-Ack call_declined push back to Caller with reason: busy
-                    val fallbackFcm = com.example.webrtc.WebRtcEngine.pushTokenCache[callerNumber]?.first
-                        ?: com.example.data.repository.FirebaseManager.getInstance(applicationContext).lookupUserByNumber(callerNumber)?.fcmToken ?: ""
-                    val fallbackWeb = com.example.webrtc.WebRtcEngine.pushTokenCache[callerNumber]?.second
-                        ?: com.example.data.repository.FirebaseManager.getInstance(applicationContext).lookupUserByNumber(callerNumber)?.webToken ?: ""
+                    val fallbackFcm = com.example.webrtc.WebRtcEngine.pushTokenCache[rawCallerNumber]?.first
+                        ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.fcmToken ?: ""
+                    val fallbackWeb = com.example.webrtc.WebRtcEngine.pushTokenCache[rawCallerNumber]?.second
+                        ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.webToken ?: ""
                     val callerFcm = remoteMessage.data["callerFcmToken"]?.ifBlank { null } ?: fallbackFcm
                     val callerWeb = remoteMessage.data["callerWebToken"]?.ifBlank { null } ?: fallbackWeb
 
-                    if (callerNumber.isNotBlank() && engine != null) {
+                    if (rawCallerNumber.isNotBlank()) {
                         try {
                             engine.sendBusyAckPush(
-                                callerNumber = callerNumber,
+                                callerNumber = rawCallerNumber,
                                 callId = callId,
                                 callerFcmToken = callerFcm,
                                 callerWebToken = callerWeb
                             )
-                            Log.i("FCM", "⚡ Dispatched busy ack push to caller $callerNumber for call $callId")
+                            Log.i("FCM", "⚡ Dispatched busy ack push to caller $rawCallerNumber for call $callId")
                         } catch (e: Exception) {
                             Log.w("FCM", "Failed to dispatch busy ack push: ${e.message}")
                         }
@@ -387,9 +424,9 @@ class CallMessagingService : FirebaseMessagingService() {
 
                     // 5. Log missed call locally and post non-intrusive missed call notification
                     try {
-                        com.example.data.repository.FirebaseManager.getInstance(this).logCall(
+                        fbMgrIncoming.logCall(
                             direction = com.example.data.model.CallDirection.MISSED,
-                            otherPartyNumber = callerNumber,
+                            otherPartyNumber = rawCallerNumber,
                             otherPartyName = callerName,
                             callType = callTypeEnum,
                             status = com.example.data.model.CallStatus.MISSED,
@@ -399,8 +436,8 @@ class CallMessagingService : FirebaseMessagingService() {
                     } catch (e: Exception) {
                         Log.w("FCM", "Failed to log busy missed call: ${e.message}")
                     }
-                    com.example.data.repository.FirebaseManager.getInstance(this).showMissedCallNotification(
-                        callerNumber = callerNumber,
+                    fbMgrIncoming.showMissedCallNotification(
+                        callerNumber = rawCallerNumber,
                         callerName = callerName,
                         callType = callTypeEnum,
                         callId = callId
@@ -408,29 +445,9 @@ class CallMessagingService : FirebaseMessagingService() {
                     return
                 }
 
-                val rtcForMeta = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
-                    ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
-                rtcForMeta.cacheIncomingCallMeta(
-                    callId = callId,
-                    callerNumber = callerNumber,
-                    callerName = callerName,
-                    callType = callType,
-                    callerFcmToken = remoteMessage.data["callerFcmToken"],
-                    callerWebToken = remoteMessage.data["callerWebToken"]
-                )
-                if (offerSdp.isNotBlank()) {
-                    rtcForMeta.cacheIncomingOffer(callId, offerSdp)
-                }
-
-                val callerCandidates = remoteMessage.data["candidates"] ?: ""
-                if (callerCandidates.isNotBlank()) {
-                    rtcForMeta.addCandidatesFromPush(callerCandidates)
-                }
-
                 // Check Do Not Disturb (DND) and Blocklist
-                val firebaseMgr = com.example.data.repository.FirebaseManager.getInstance(this)
-                if (firebaseMgr.isDndEnabled() || firebaseMgr.isNumberBlocked(callerNumber)) {
-                    Log.i("FCM", "Incoming call auto-declined by DND or Blocklist: $callId from $callerNumber")
+                if (fbMgrIncoming.isDndEnabled() || fbMgrIncoming.isNumberBlocked(rawCallerNumber)) {
+                    Log.i("FCM", "Incoming call auto-declined by DND or Blocklist: $callId from $rawCallerNumber")
                     try {
                         com.example.webrtc.WebRtcEngine.markCallTerminated(callId)
                         val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
@@ -440,7 +457,9 @@ class CallMessagingService : FirebaseMessagingService() {
                     }
                     return
                 }
-                
+
+                val myTune = resolveMyTune(applicationContext)
+
                 // Immediately update Firestore status to RINGING + callee's caller tune so caller can play it
                 fun isCallAlreadyAnsweredOrDone(targetCallId: String): Boolean {
                     if (com.example.webrtc.WebRtcEngine.isCallTerminated(targetCallId)) return true
@@ -458,13 +477,11 @@ class CallMessagingService : FirebaseMessagingService() {
                     try {
                         val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
                         val docRef = db.collection("calls").document(callId)
-                        // Build update map with caller tune data (we are the callee — getMyCallerTune reads our own prefs)
-                        val myTune = resolveMyTune(applicationContext)
                         val myPhoneForDoc = com.example.data.model.CallIdentitySanitizer.cleanNumber(
-                            com.example.data.repository.FirebaseManager.getInstance(applicationContext).currentUser.value?.phoneNumber
+                            fbMgrIncoming.currentUser.value?.phoneNumber
                         )
                         val ringUpdates = mutableMapOf<String, Any>("status" to "RINGING")
-                        if (callerNumber.isNotBlank()) ringUpdates["callerNumber"] = callerNumber
+                        if (rawCallerNumber.isNotBlank()) ringUpdates["callerNumber"] = rawCallerNumber
                         if (!com.example.data.model.CallIdentitySanitizer.isPlaceholderName(callerName)) ringUpdates["callerName"] = callerName
                         if (myPhoneForDoc.isNotBlank()) ringUpdates["calleeNumber"] = myPhoneForDoc
                         if (myTune.isConfigured) {
@@ -494,20 +511,17 @@ class CallMessagingService : FirebaseMessagingService() {
                 }
                 
                 // ⚡ Direct Fast-Ack: Send high-priority 'call_ringing' push back to Caller so Caller screen updates to RINGING instantly
-                val fallbackFcm = com.example.webrtc.WebRtcEngine.pushTokenCache[callerNumber]?.first
-                    ?: com.example.data.repository.FirebaseManager.getInstance(applicationContext).lookupUserByNumber(callerNumber)?.fcmToken ?: ""
-                val fallbackWeb = com.example.webrtc.WebRtcEngine.pushTokenCache[callerNumber]?.second
-                    ?: com.example.data.repository.FirebaseManager.getInstance(applicationContext).lookupUserByNumber(callerNumber)?.webToken ?: ""
+                val fallbackFcm = com.example.webrtc.WebRtcEngine.pushTokenCache[rawCallerNumber]?.first
+                    ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.fcmToken ?: ""
+                val fallbackWeb = com.example.webrtc.WebRtcEngine.pushTokenCache[rawCallerNumber]?.second
+                    ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.webToken ?: ""
                 val callerFcm = remoteMessage.data["callerFcmToken"]?.ifBlank { null } ?: fallbackFcm
                 val callerWeb = remoteMessage.data["callerWebToken"]?.ifBlank { null } ?: fallbackWeb
 
-                if (callerNumber.isNotBlank() && (callerFcm.isNotBlank() || callerWeb.isNotBlank())) {
+                if (rawCallerNumber.isNotBlank() && (callerFcm.isNotBlank() || callerWeb.isNotBlank())) {
                     try {
-                        val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated() 
-                            ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
-                        val myTune = resolveMyTune(applicationContext)
                         engine.sendRingingAckPush(
-                            callerNumber = callerNumber,
+                            callerNumber = rawCallerNumber,
                             callId = callId,
                             callerFcmToken = callerFcm,
                             callerWebToken = callerWeb,
@@ -515,13 +529,13 @@ class CallMessagingService : FirebaseMessagingService() {
                             callerTuneUrl = if (myTune.isConfigured && myTune.audioUrl.isNotBlank()) myTune.audioUrl else null,
                             callerTuneStartMs = if (myTune.isConfigured) myTune.startMs else 0L
                         )
-                        Log.i("FCM", "⚡ Dispatched call_ringing push ack to caller $callerNumber (tune=${myTune.title})")
+                        Log.i("FCM", "⚡ Dispatched call_ringing push ack to caller $rawCallerNumber (tune=${myTune.title})")
                     } catch (e: Exception) {
                         Log.w("FCM", "Failed to dispatch call_ringing push ack: ${e.message}")
                     }
                 }
 
-                showIncomingCallNotification(callerName, callerNumber, callType, callId, callerProfilePic)
+                showIncomingCallNotification(callerName, rawCallerNumber, callType, callId, callerProfilePic)
             }
         }
     }
@@ -584,15 +598,6 @@ class CallMessagingService : FirebaseMessagingService() {
             } catch (e: Exception) {
                 Log.w("FCM", "Failed to forward incoming call intent: ${e.message}")
             }
-        }
-
-        // Pre-attach WebRtcEngine to incoming call so SDP offer and ICE candidates are primed in background
-        try {
-            val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated() 
-                ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
-            engine.attachToCall(callId, autoAnswer = false, callerName, callerNumber, callType)
-        } catch (e: Exception) {
-            Log.w("FCM", "Failed to pre-attach WebRtcEngine: ${e.message}")
         }
 
         val notificationManager =
@@ -674,23 +679,14 @@ class CallMessagingService : FirebaseMessagingService() {
 
         val needsFullScreen = !isInteractive || isLocked
 
-        // Resolve system-safe ringtone URI for bulletproof OS-level notification channel playback
-        // (App-private file:// URIs must NEVER be passed to NotificationChannel as system_server lacks permission)
-        val ringtoneUri = try {
-            com.example.util.LksRingtoneManager.getSystemSafeRingtoneUri(this)
-        } catch (_: Exception) {
-            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-        }
-        val vibrationPattern = longArrayOf(0, 1000, 500, 1000, 500, 1000)
-
-        // Fresh high-importance channel WITH real system ringtone & vibration
-        // Crucial: Must have real ringtone sound and IMPORTANCE_HIGH so Android displays native heads-up banner & rings!
-        val targetChannelId = "lks_incoming_call_v12"
+        // Keep the incoming call notification channel at IMPORTANCE_HIGH for heads-up / CallStyle / fullScreenIntent,
+        // but silence notification STREAM_RING sound & vibration so it does not play concurrently with LksIncomingRingtonePlayer.
+        val targetChannelId = "lks_incoming_call_v13"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             // Delete legacy channels only ONCE across app lifecycle, not on every incoming call
             val channelPrefs = getSharedPreferences("lks_channel_cleanup", Context.MODE_PRIVATE)
-            if (!channelPrefs.getBoolean("cleaned_v12", false)) {
+            if (!channelPrefs.getBoolean("cleaned_v13", false)) {
                 val oldChannels = listOf(
                     "incoming_call_channel",
                     "incoming_call_silent_channel",
@@ -704,19 +700,14 @@ class CallMessagingService : FirebaseMessagingService() {
                     "lks_incoming_call_v8",
                     "lks_incoming_call_v9",
                     "lks_incoming_call_v10",
-                    "lks_incoming_call_v11"
+                    "lks_incoming_call_v11",
+                    "lks_incoming_call_v12"
                 )
                 for (oldChannel in oldChannels) {
                     try { notificationManager.deleteNotificationChannel(oldChannel) } catch (_: Exception) {}
                 }
-                channelPrefs.edit().putBoolean("cleaned_v12", true).apply()
+                channelPrefs.edit().putBoolean("cleaned_v13", true).apply()
             }
-
-            val audioAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .setLegacyStreamType(AudioManager.STREAM_RING)
-                .build()
 
             val highChannel = NotificationChannel(
                 targetChannelId,
@@ -724,9 +715,8 @@ class CallMessagingService : FirebaseMessagingService() {
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Incoming VoIP call alerts"
-                setSound(ringtoneUri, audioAttributes)
-                enableVibration(true)
-                this.vibrationPattern = vibrationPattern
+                setSound(null, null)
+                enableVibration(false)
                 lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
                 setBypassDnd(true)
             }
@@ -756,8 +746,8 @@ class CallMessagingService : FirebaseMessagingService() {
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setOngoing(true)
                 .setAutoCancel(false)
-                .setSound(ringtoneUri, AudioManager.STREAM_RING)
-                .setVibrate(vibrationPattern)
+                .setSound(null)
+                .setVibrate(null)
                 .setContentIntent(fullScreenPendingIntent)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
 

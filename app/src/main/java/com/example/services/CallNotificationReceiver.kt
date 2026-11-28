@@ -55,6 +55,7 @@ class CallNotificationReceiver : BroadcastReceiver() {
                 val isInteractive = powerManager?.isInteractive == true
 
                 if (callType == com.example.data.model.CallType.VIDEO || isLocked || !isInteractive) {
+                    FloatingCallBubbleService.hide(context, callId)
                     val launchIntent = Intent(context, MainActivity::class.java).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                         putExtra("incoming_call", true)
