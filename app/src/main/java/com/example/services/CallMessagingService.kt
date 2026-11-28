@@ -143,12 +143,18 @@ class CallMessagingService : FirebaseMessagingService() {
 
             val callId = remoteMessage.data["callId"] ?: return
 
-            // Cache peer tokens immediately into WebRtcEngine in-memory cache for 0ms lookup on answer/hangup
+            // Cache peer tokens immediately into WebRtcEngine in-memory cache across all number formats for 0ms lookup on answer/hangup
             val callerNumber = remoteMessage.data["callerNumber"] ?: ""
             val callerFcm = remoteMessage.data["callerFcmToken"] ?: ""
             val callerWeb = remoteMessage.data["callerWebToken"] ?: ""
             if (callerNumber.isNotBlank() && (callerFcm.isNotBlank() || callerWeb.isNotBlank())) {
-                com.example.webrtc.WebRtcEngine.pushTokenCache[callerNumber] = Pair(callerFcm, callerWeb)
+                val tokenPair = Pair(callerFcm, callerWeb)
+                com.example.webrtc.WebRtcEngine.pushTokenCache[callerNumber] = tokenPair
+                for (variation in com.example.util.ContactsHelper.generateNumberVariations(callerNumber)) {
+                    if (variation.isNotBlank()) {
+                        com.example.webrtc.WebRtcEngine.pushTokenCache[variation] = tokenPair
+                    }
+                }
             }
 
             if (type == "call_answered") {
@@ -194,10 +200,16 @@ class CallMessagingService : FirebaseMessagingService() {
                 )
                 if (offerSdp.isNotBlank()) {
                     rtc.cacheIncomingOffer(callId, offerSdp)
-                    if (callerCandidates.isNotBlank()) {
-                        rtc.addCandidatesFromPush(callerCandidates)
-                    }
                 }
+                if (callerCandidates.isNotBlank()) {
+                    rtc.addCandidatesFromPush(callerCandidates)
+                }
+                rtc.resendAnsweredAckIfActive(
+                    callId = callId,
+                    callerNumber = callerNumber,
+                    callerFcmToken = callerFcm,
+                    callerWebToken = callerWeb
+                )
                 try {
                     if (wakeLock?.isHeld == true) wakeLock.release()
                 } catch (_: Exception) {}
@@ -298,6 +310,9 @@ class CallMessagingService : FirebaseMessagingService() {
             if (type == "incoming_call") {
                 if (com.example.webrtc.WebRtcEngine.isCallTerminated(callId)) {
                     Log.d("FCM", "Call $callId already terminated locally. Skipping incoming push.")
+                    try {
+                        if (wakeLock?.isHeld == true) wakeLock.release()
+                    } catch (_: Exception) {}
                     return
                 }
                 val rawCallerNumber = com.example.data.model.CallIdentitySanitizer.cleanNumber(remoteMessage.data["callerNumber"])
@@ -309,13 +324,36 @@ class CallMessagingService : FirebaseMessagingService() {
 
                 val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
                     ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
+                if (offerSdp.isNotBlank()) {
+                    engine.cacheIncomingOffer(callId, offerSdp)
+                }
+                if (callerCandidates.isNotBlank()) {
+                    engine.addCandidatesFromPush(callerCandidates)
+                }
+                if (engine.resendAnsweredAckIfActive(
+                        callId = callId,
+                        callerNumber = rawCallerNumber,
+                        callerFcmToken = remoteMessage.data["callerFcmToken"],
+                        callerWebToken = remoteMessage.data["callerWebToken"]
+                    )
+                ) {
+                    Log.i("FCM", "🛡️ Call $callId already answered/finished locally — re-acknowledged call_answered and skipping duplicate incoming_call")
+                    try {
+                        if (wakeLock?.isHeld == true) wakeLock.release()
+                    } catch (_: Exception) {}
+                    return
+                }
                 val engineState = engine.state.value
                 if (engineState.activeCall?.callId == callId &&
-                    (engineState.callStatus == com.example.data.model.CallStatus.ENDED ||
+                    (engineState.callStatus == com.example.data.model.CallStatus.ANSWERED ||
+                     engineState.callStatus == com.example.data.model.CallStatus.ENDED ||
                      engineState.callStatus == com.example.data.model.CallStatus.DECLINED ||
                      engineState.callStatus == com.example.data.model.CallStatus.MISSED)
                 ) {
-                    Log.d("FCM", "Call $callId already finished locally. Skipping duplicate incoming push.")
+                    Log.d("FCM", "Call $callId already answered/finished locally. Skipping duplicate incoming push.")
+                    try {
+                        if (wakeLock?.isHeld == true) wakeLock.release()
+                    } catch (_: Exception) {}
                     return
                 }
 
@@ -518,7 +556,7 @@ class CallMessagingService : FirebaseMessagingService() {
                 val callerFcm = remoteMessage.data["callerFcmToken"]?.ifBlank { null } ?: fallbackFcm
                 val callerWeb = remoteMessage.data["callerWebToken"]?.ifBlank { null } ?: fallbackWeb
 
-                if (rawCallerNumber.isNotBlank() && (callerFcm.isNotBlank() || callerWeb.isNotBlank())) {
+                if (!isCallAlreadyAnsweredOrDone(callId) && rawCallerNumber.isNotBlank() && (callerFcm.isNotBlank() || callerWeb.isNotBlank())) {
                     try {
                         engine.sendRingingAckPush(
                             callerNumber = rawCallerNumber,
@@ -535,7 +573,9 @@ class CallMessagingService : FirebaseMessagingService() {
                     }
                 }
 
-                showIncomingCallNotification(callerName, rawCallerNumber, callType, callId, callerProfilePic)
+                if (!isCallAlreadyAnsweredOrDone(callId)) {
+                    showIncomingCallNotification(callerName, rawCallerNumber, callType, callId, callerProfilePic)
+                }
             }
         }
     }

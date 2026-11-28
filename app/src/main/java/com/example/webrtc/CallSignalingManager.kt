@@ -67,7 +67,15 @@ class CallSignalingManager(
             .collection("candidates")
             .whereEqualTo("type", targetType)
             .addSnapshotListener { snapshot, e ->
-                if (e != null || snapshot == null) return@addSnapshotListener
+                if (e != null) {
+                    if (activeCandidateCallId == callId) {
+                        iceCandidateListener = null
+                        activeCandidateCallId = null
+                        activeCandidateType = null
+                    }
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) return@addSnapshotListener
                 for (change in snapshot.documentChanges) {
                     if (change.type == DocumentChange.Type.ADDED) {
                         val dto = change.document.toObject(IceCandidateDto::class.java)

@@ -992,6 +992,21 @@ class AudioRouteManager(
         mainHandler.post {
             if (!isAudioConfigured) return@post
             val selected = currentSelectedDevice
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                val activeCommType = try { audioManager.communicationDevice?.type } catch (_: Exception) { null }
+                val alreadyActiveOnHardware = when (selected) {
+                    AudioDeviceType.EARPIECE -> activeCommType == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                    AudioDeviceType.SPEAKERPHONE -> activeCommType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    AudioDeviceType.WIRED_HEADSET -> activeCommType == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        activeCommType == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        activeCommType == AudioDeviceInfo.TYPE_USB_HEADSET
+                    AudioDeviceType.BLUETOOTH -> activeCommType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        activeCommType == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+                if (alreadyActiveOnHardware) {
+                    return@post
+                }
+            }
             Log.d(TAG, "🔊 Re-asserting current audio route: $selected")
             val target = currentAvailableDevices.firstOrNull { it.type == selected }
             if (target != null) {
