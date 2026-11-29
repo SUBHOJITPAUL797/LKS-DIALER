@@ -1,0 +1,139 @@
+package com.example.webrtc
+
+import com.example.data.model.CallDto
+import com.example.data.model.CallStatus
+import com.example.data.model.CallType
+import org.webrtc.IceCandidate
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.VideoTrack
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+enum class CallHoldPhase {
+    ACTIVE,
+    LOCAL_HOLD,
+    CELLULAR_HOLD,
+    REMOTE_HOLD
+}
+
+enum class VideoUpgradePhase {
+    NONE,
+    OUTGOING_REQUESTED,
+    INCOMING_REQUESTED,
+    ACCEPTED,
+    DECLINED
+}
+
+data class WebRtcState(
+    val activeCall: CallDto? = null,
+    val callStatus: CallStatus = CallStatus.IDLE,
+    val callType: CallType = CallType.AUDIO,
+    val isMuted: Boolean = false,
+    val isSpeakerOn: Boolean = false,
+    val selectedAudioDevice: AudioDeviceType = AudioDeviceType.EARPIECE,
+    val activeAudioDeviceName: String = "Earpiece",
+    val availableAudioDevices: List<AudioDeviceOption> = emptyList(),
+    val isCameraOn: Boolean = true,
+    val isFrontCamera: Boolean = true,
+    val callDurationSeconds: Int = 0,
+    val callStartedAtMillis: Long = 0L,
+    val networkQualityBars: Int = 5,
+    val callQualityBadge: String = "Connecting...",
+    val roundTripTimeMs: Int = 0,
+    val packetLossPercent: Int = 0,
+    val connectionStatusText: String = "Idle",
+    val localVideoTrack: VideoTrack? = null,
+    val remoteVideoTrack: VideoTrack? = null,
+    val videoUpgradePhase: VideoUpgradePhase = VideoUpgradePhase.NONE,
+    val holdPhase: CallHoldPhase = CallHoldPhase.ACTIVE,
+    val isCaller: Boolean = false,
+    val activeCallerTuneTitle: String? = null
+) {
+    val isVideoUpgradeRequested: Boolean
+        get() = videoUpgradePhase == VideoUpgradePhase.INCOMING_REQUESTED
+
+    val didIRequestVideoUpgrade: Boolean
+        get() = videoUpgradePhase == VideoUpgradePhase.OUTGOING_REQUESTED
+
+    val isOnHold: Boolean
+        get() = holdPhase != CallHoldPhase.ACTIVE
+
+    val isHeldLocally: Boolean
+        get() = holdPhase == CallHoldPhase.LOCAL_HOLD || holdPhase == CallHoldPhase.CELLULAR_HOLD
+}
+
+internal enum class OfferPushPhase {
+    IDLE,
+    FALLBACK_SENT,
+    OFFER_SENT
+}
+
+internal enum class CameraSwitchPhase {
+    IDLE,
+    SWITCHING
+}
+
+internal data class IncomingCallerMeta(
+    val callerNumber: String = "",
+    val callerName: String = "",
+    val callType: String = "AUDIO",
+    val callerFcmToken: String = "",
+    val callerWebToken: String = ""
+)
+
+/**
+ * Explicit cohesive per-call signaling, SDP, and ICE candidate state container.
+ * Replacing/resetting `callSession` atomically clears all per-call transient state.
+ */
+internal class ActiveCallSessionContext(
+    @Volatile var sessionId: String? = null
+) {
+    @Volatile var hasProcessedOffer: Boolean = false
+    @Volatile var hasProcessedAnswer: Boolean = false
+    @Volatile var isDirectVideoCall: Boolean = false
+    @Volatile var lastProcessedIceRestartTimestamp: Long = 0L
+    @Volatile var prebuiltAnswerSdp: String? = null
+    @Volatile var prebuiltCallId: String? = null
+    @Volatile var preWarmedCallId: String? = null
+    @Volatile var preWarmDone: Boolean = false
+    @Volatile var cachedIncomingOfferSdp: String? = null
+    @Volatile var lastLocalHoldToggleTime: Long = 0L
+    @Volatile var lastStatsPacketsReceived: Long = 0L
+    @Volatile var lastStatsPacketsLost: Long = 0L
+    @Volatile var consecutiveZeroInboundWindows: Int = 0
+    val sentIceCandidateHashes = ConcurrentHashMap.newKeySet<String>()
+    val processedCandidateStrings = ConcurrentHashMap.newKeySet<String>()
+    val localGatheredCandidates = CopyOnWriteArrayList<String>()
+    val queuedRemoteIceCandidates = mutableListOf<IceCandidate>()
+
+    fun reset(newSessionId: String? = null) {
+        sessionId = newSessionId
+        hasProcessedOffer = false
+        hasProcessedAnswer = false
+        isDirectVideoCall = false
+        lastProcessedIceRestartTimestamp = 0L
+        prebuiltAnswerSdp = null
+        prebuiltCallId = null
+        preWarmedCallId = null
+        preWarmDone = false
+        cachedIncomingOfferSdp = null
+        lastLocalHoldToggleTime = 0L
+        lastStatsPacketsReceived = 0L
+        lastStatsPacketsLost = 0L
+        consecutiveZeroInboundWindows = 0
+        sentIceCandidateHashes.clear()
+        processedCandidateStrings.clear()
+        localGatheredCandidates.clear()
+        synchronized(queuedRemoteIceCandidates) {
+            queuedRemoteIceCandidates.clear()
+        }
+    }
+}
+
+internal open class SimpleSdpObserver : SdpObserver {
+    override fun onCreateSuccess(desc: SessionDescription?) {}
+    override fun onSetSuccess() {}
+    override fun onCreateFailure(p0: String?) {}
+    override fun onSetFailure(p0: String?) {}
+}

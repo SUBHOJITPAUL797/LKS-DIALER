@@ -59,10 +59,10 @@ export default {
     const pushType = type || (isCancel ? "cancel_call" : "incoming_call");
     const requestId = crypto.randomUUID().slice(0, 8);
 
-    // Rate limiting: max 120 chat messages or 15 call pushes per IP per minute
+    // Rate limiting: max 120 chat messages or 40 call/candidate pushes per IP per minute
     const isChat = pushType === "chat_message" || pushType === "chat_receipt";
     const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-    const rateLimitResult = await checkRateLimit(env, `rate:${ip}:${isChat ? "chat" : "call"}`, isChat ? 120 : 15);
+    const rateLimitResult = await checkRateLimit(env, `rate:${ip}:${isChat ? "chat" : "call"}`, isChat ? 120 : 40);
     if (!rateLimitResult.allowed) {
       console.warn(`[${requestId}] Rate limit exceeded for IP ${ip} (type=${pushType})`);
       return new Response(
@@ -71,10 +71,10 @@ export default {
       );
     }
 
-    // Call control pushes: 10s TTL. Incoming call pushes: 60s TTL. Chat messages: 4 weeks (2419200s, max FCM allowed)
-    const isCallControl = pushType === "cancel_call" || pushType === "call_answered" || pushType === "call_declined" || pushType === "call_ended";
-    const ttlSeconds = isCallControl ? "10s" : (isChat ? "2419200s" : "60s");
-    const webTtl = isCallControl ? "10" : (isChat ? "2419200" : "60");
+    // Call control pushes: 15s TTL. Incoming call pushes: 60s TTL. Chat messages: 4 weeks (2419200s, max FCM allowed)
+    const isCallControl = pushType === "cancel_call" || pushType === "call_answered" || pushType === "call_declined" || pushType === "call_ended" || pushType === "call_candidates" || pushType === "call_offer" || pushType === "call_ringing";
+    const ttlSeconds = isCallControl ? "15s" : (isChat ? "2419200s" : "60s");
+    const webTtl = isCallControl ? "15" : (isChat ? "2419200" : "60");
 
     try {
       // Re-use cached Google OAuth2 access token to eliminate 200-400ms latency per push
@@ -165,9 +165,33 @@ export default {
   },
 };
 
-// In-memory Cloudflare TURN credential cache (12-hour TTL to eliminate API latency on call setup)
+// In-memory Cloudflare TURN credential cache (2-hour TTL to keep rotating credentials fresh across networks)
 let cachedCfTurnServers = null;
 let cachedCfTurnExpiry = 0;
+
+// Enrich Cloudflare Realtime TURN entries with firewall-piercing ports 80 and 443 (UDP, TCP, TLS)
+function enrichCloudflareTurnUrls(servers) {
+  const cfExtras = [
+    "turn:turn.cloudflare.com:3478?transport=udp",
+    "turn:turn.cloudflare.com:80?transport=udp",
+    "turn:turn.cloudflare.com:3478?transport=tcp",
+    "turn:turn.cloudflare.com:80?transport=tcp",
+    "turns:turn.cloudflare.com:5349?transport=tcp",
+    "turns:turn.cloudflare.com:443?transport=tcp",
+  ];
+  return servers.map((server) => {
+    const rawUrls = Array.isArray(server.urls) ? [...server.urls] : (server.urls ? [server.urls] : []);
+    const isCfTurn = server.username && server.credential && rawUrls.some((u) => String(u).toLowerCase().includes("turn.cloudflare.com"));
+    if (isCfTurn) {
+      for (const extra of cfExtras) {
+        if (!rawUrls.some((u) => String(u).toLowerCase() === extra.toLowerCase())) {
+          rawUrls.push(extra);
+        }
+      }
+    }
+    return { ...server, urls: rawUrls };
+  });
+}
 
 // TURN Credential Generation
 // Generates official Cloudflare Anycast TURN relay credentials via Cloudflare Calls API
@@ -199,9 +223,9 @@ async function handleTurnCredentials(env, corsHeaders) {
           if (cfTurnRes.ok) {
             const cfData = await cfTurnRes.json();
             if (Array.isArray(cfData.iceServers) && cfData.iceServers.length > 0) {
-              cfIceServers = cfData.iceServers;
+              cfIceServers = enrichCloudflareTurnUrls(cfData.iceServers);
               cachedCfTurnServers = cfIceServers;
-              cachedCfTurnExpiry = now + 43200; // Cache for 12 hours
+              cachedCfTurnExpiry = now + 7200; // Cache for 2 hours
             }
           } else {
             console.warn(`Cloudflare TURN API returned ${cfTurnRes.status}: ${await cfTurnRes.text()}`);
@@ -214,7 +238,7 @@ async function handleTurnCredentials(env, corsHeaders) {
 
     // High-availability ICE server pool:
     // 1. Google STUN pool — 5 globally distributed endpoints
-    // 2. Cloudflare Calls Official Anycast TURN Relays (UDP & TCP across 3478, 80, 443, 5349)
+    // 2. Cloudflare Calls Official Anycast TURN Relays (UDP, TCP & TLS across 3478, 80, 443, 5349)
     const iceServers = [
       {
         urls: [
@@ -258,7 +282,7 @@ async function handleTurnCredentials(env, corsHeaders) {
     }
 
     return new Response(
-      JSON.stringify({ iceServers, expiresAt: now + 43200 }),
+      JSON.stringify({ iceServers, expiresAt: now + 7200 }),
       { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } }
     );
   } catch (err) {

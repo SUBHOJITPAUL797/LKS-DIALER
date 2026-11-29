@@ -163,7 +163,8 @@ class CallMessagingService : FirebaseMessagingService() {
                 Log.i("FCM", "Received call_answered push notification for callId: $callId (hasPushAnswer=${answerSdp.isNotBlank()})")
                 com.example.util.CallSoundEffectsManager.stopRingbackTone()
                 val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
-                engine?.onCallAnsweredFromPush(callId, answerSdp.ifBlank { null }, calleeCandidates)
+                    ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
+                engine.onCallAnsweredFromPush(callId, answerSdp.ifBlank { null }, calleeCandidates)
                 try {
                     if (wakeLock?.isHeld == true) wakeLock.release()
                 } catch (_: Exception) {}
@@ -222,7 +223,8 @@ class CallMessagingService : FirebaseMessagingService() {
                 val callerTuneStartMs = remoteMessage.data["callerTuneStartMs"]?.toLongOrNull() ?: 0L
                 Log.d("FCM", "Received call_ringing push for callId: $callId (tune: $callerTuneTitle)")
                 val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
-                engine?.onCallRingingFromPush(callId, callerTuneTitle, callerTuneUrl, callerTuneStartMs)
+                    ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
+                engine.onCallRingingFromPush(callId, callerTuneTitle, callerTuneUrl, callerTuneStartMs)
                 try {
                     if (wakeLock?.isHeld == true) wakeLock.release()
                 } catch (_: Exception) {}

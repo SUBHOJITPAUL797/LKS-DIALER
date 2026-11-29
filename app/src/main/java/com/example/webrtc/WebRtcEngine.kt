@@ -24,475 +24,46 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.UUID
 
-enum class CallHoldPhase {
-    ACTIVE,
-    LOCAL_HOLD,
-    CELLULAR_HOLD,
-    REMOTE_HOLD
-}
-
-enum class VideoUpgradePhase {
-    NONE,
-    OUTGOING_REQUESTED,
-    INCOMING_REQUESTED,
-    ACCEPTED,
-    DECLINED
-}
-
-data class WebRtcState(
-    val activeCall: CallDto? = null,
-    val callStatus: CallStatus = CallStatus.IDLE,
-    val callType: CallType = CallType.AUDIO,
-    val isMuted: Boolean = false,
-    val isSpeakerOn: Boolean = false,
-    val selectedAudioDevice: AudioDeviceType = AudioDeviceType.EARPIECE,
-    val activeAudioDeviceName: String = "Earpiece",
-    val availableAudioDevices: List<AudioDeviceOption> = emptyList(),
-    val isCameraOn: Boolean = true,
-    val isFrontCamera: Boolean = true,
-    val callDurationSeconds: Int = 0,
-    val callStartedAtMillis: Long = 0L,
-    val networkQualityBars: Int = 5,
-    val callQualityBadge: String = "Connecting...",
-    val roundTripTimeMs: Int = 0,
-    val packetLossPercent: Int = 0,
-    val connectionStatusText: String = "Idle",
-    val localVideoTrack: VideoTrack? = null,
-    val remoteVideoTrack: VideoTrack? = null,
-    val videoUpgradePhase: VideoUpgradePhase = VideoUpgradePhase.NONE,
-    val holdPhase: CallHoldPhase = CallHoldPhase.ACTIVE,
-    val isCaller: Boolean = false,
-    val activeCallerTuneTitle: String? = null
-) {
-    val isVideoUpgradeRequested: Boolean
-        get() = videoUpgradePhase == VideoUpgradePhase.INCOMING_REQUESTED
-
-    val didIRequestVideoUpgrade: Boolean
-        get() = videoUpgradePhase == VideoUpgradePhase.OUTGOING_REQUESTED
-
-    val isOnHold: Boolean
-        get() = holdPhase != CallHoldPhase.ACTIVE
-
-    val isHeldLocally: Boolean
-        get() = holdPhase == CallHoldPhase.LOCAL_HOLD || holdPhase == CallHoldPhase.CELLULAR_HOLD
-}
-
 class WebRtcEngine private constructor(private val context: Context) {
-    // ⚡ Dedicated HTTP/2 client for Cloudflare Worker push notifications (high concurrency, fast fail/retry)
-    private val pushHttpClient = okhttp3.OkHttpClient.Builder()
-        .dispatcher(okhttp3.Dispatcher().apply {
-            maxRequests = 32
-            maxRequestsPerHost = 12
-        })
-        .connectionPool(okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
-        .connectTimeout(3500, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .readTimeout(4500, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .writeTimeout(3500, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    private val callSession = ActiveCallSessionContext()
 
-    // ⚡ Separate HTTP/2 client exclusively for Firestore REST reads/patches so push storms never stall signaling
-    private val firestoreRestHttpClient = okhttp3.OkHttpClient.Builder()
-        .dispatcher(okhttp3.Dispatcher().apply {
-            maxRequests = 32
-            maxRequestsPerHost = 16
-        })
-        .connectionPool(okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
-        .connectTimeout(2200, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .readTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .writeTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
-
-    private fun encodePushSdp(sdp: String?): String? {
-        if (sdp.isNullOrBlank()) return null
-        if (sdp.length < 3400) return sdp
-        return try {
-            val bos = java.io.ByteArrayOutputStream()
-            java.util.zip.GZIPOutputStream(bos).use { it.write(sdp.toByteArray(Charsets.UTF_8)) }
-            val encoded = "GZ:" + android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP)
-            if (encoded.length < 3300) encoded else null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun parseCallDtoFromRestBody(callId: String, body: String): CallDto? {
-        val fields = org.json.JSONObject(body).optJSONObject("fields") ?: return null
-        fun str(k: String) = fields.optJSONObject(k)?.optString("stringValue")?.takeIf { it.isNotBlank() }
-        fun num(k: String) = fields.optJSONObject(k)?.optString("integerValue")?.toLongOrNull() ?: 0L
-        fun boolVal(k: String) = fields.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
-        fun strList(k: String): List<String> {
-            val vals = fields.optJSONObject(k)?.optJSONObject("arrayValue")?.optJSONArray("values") ?: return emptyList()
-            return (0 until vals.length()).mapNotNull { i -> vals.optJSONObject(i)?.optString("stringValue")?.takeIf { it.isNotBlank() } }
-        }
-        val st = try { CallStatus.valueOf(str("status") ?: "IDLE") } catch (_: Exception) { CallStatus.IDLE }
-        val ct = try { CallType.valueOf(str("callType") ?: "AUDIO") } catch (_: Exception) { CallType.AUDIO }
-        val vUpgradeStatus = str("videoUpgradeStatus")?.let {
-            try { com.example.data.model.VideoUpgradeStatus.valueOf(it) } catch (_: Exception) { null }
-        }
-        val dto = CallDto(
-            callId = str("callId") ?: callId,
-            callerNumber = str("callerNumber") ?: "",
-            calleeNumber = str("calleeNumber") ?: "",
-            callerName = str("callerName") ?: "",
-            calleeName = str("calleeName") ?: "",
-            callType = ct,
-            status = st,
-            offerSdp = str("offerSdp"),
-            answerSdp = str("answerSdp"),
-            videoUpgradeStatus = vUpgradeStatus,
-            videoUpgradeRequestedBy = str("videoUpgradeRequestedBy"),
-            isOnHold = boolVal("isOnHold") || boolVal("onHold"),
-            heldBy = str("heldBy"),
-            callerCandidates = strList("callerCandidates"),
-            calleeCandidates = strList("calleeCandidates"),
-            callerTuneTitle = str("callerTuneTitle"),
-            callerTuneAudioBase64 = str("callerTuneAudioBase64"),
-            callerTuneUrl = str("callerTuneUrl"),
-            callerTuneStartMs = num("callerTuneStartMs"),
-            callerTuneEndMs = num("callerTuneEndMs"),
-            callerFcmToken = str("callerFcmToken") ?: "",
-            callerWebToken = str("callerWebToken") ?: "",
-            calleeFcmToken = str("calleeFcmToken") ?: "",
-            calleeWebToken = str("calleeWebToken") ?: "",
-            reason = str("reason"),
-            iceRestartRequested = num("iceRestartRequested")
+    private val restClient: CallFirestoreRestClient by lazy {
+        CallFirestoreRestClient(
+            firestore = firestore,
+            scope = scope,
+            onCallerMetaDiscovered = { callId, callerNum, callerNm, callType, fcm, web ->
+                cacheIncomingCallMeta(callId, callerNum, callerNm, callType, fcm, web)
+            }
         )
-        if (dto.callerNumber.isNotBlank()) {
-            cacheIncomingCallMeta(
-                callId = dto.callId,
-                callerNumber = dto.callerNumber,
-                callerName = dto.callerName,
-                callType = dto.callType.name,
-                callerFcmToken = dto.callerFcmToken,
-                callerWebToken = dto.callerWebToken
-            )
-        }
-        return dto
     }
 
-    private fun fetchCallDocViaRest(callId: String): CallDto? {
-        return try {
-            val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId"
-            val req = okhttp3.Request.Builder().url(url).get().build()
-            firestoreRestHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val body = resp.body?.string() ?: return null
-                parseCallDtoFromRestBody(callId, body)
-            }
-        } catch (_: Exception) {
-            null
-        }
+    private val pushSender: CallPushSender by lazy {
+        CallPushSender(
+            context = context,
+            firestore = firestore,
+            scope = scope,
+            pushTokenCache = pushTokenCache
+        )
     }
 
-    /**
-     * Non-blocking, immediately-cancellable async OkHttp REST read for `calls/{callId}`.
-     * When the race coroutine is cancelled or times out, `call.cancel()` immediately aborts
-     * the underlying socket in 0ms instead of blocking `coroutineScope` for readTimeout.
-     */
-    private suspend fun fetchCallDocViaRestSuspend(callId: String): CallDto? =
-        kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-            val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId"
-            val req = okhttp3.Request.Builder().url(url).get().build()
-            val call = firestoreRestHttpClient.newCall(req)
-            cont.invokeOnCancellation {
-                try { call.cancel() } catch (_: Exception) {}
-            }
-            call.enqueue(object : okhttp3.Callback {
-                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                    if (cont.isActive) cont.resume(null) {}
-                }
-                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
-                    val dto = try {
-                        response.use { resp ->
-                            if (!resp.isSuccessful) null
-                            else resp.body?.string()?.let { parseCallDtoFromRestBody(callId, it) }
-                        }
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (cont.isActive) cont.resume(dto) {}
-                }
-            })
-        }
-
-    private val restPatchMutex = Mutex()
-    private val latestCandidatePatchMap = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
-
-    private fun mergeAndPrioritizeCandidateLists(a: List<String>?, b: List<String>): List<String> {
-        if (a.isNullOrEmpty()) return b
-        return (a + b).distinct()
-            .sortedBy { c ->
-                when {
-                    c.contains("typ relay") -> 0
-                    c.contains("typ srflx") -> 1
-                    else -> 2
-                }
-            }
-            .take(15)
-    }
-
-    /**
-     * Direct HTTPS REST PATCH to Firestore `calls/{callId}` with serialized execution
-     * and union-based candidate-array coalescing so older/smaller candidate snapshots never overwrite newer relay candidates.
-     */
     private fun patchCallDocViaRest(
         callId: String,
         stringFields: Map<String, String> = emptyMap(),
         longFields: Map<String, Long> = emptyMap(),
         listFields: Map<String, List<String>> = emptyMap()
-    ) {
-        if (callId.isBlank() || (stringFields.isEmpty() && longFields.isEmpty() && listFields.isEmpty())) return
-        val isCandidateOnlyPatch = stringFields.isEmpty() && longFields.isEmpty() &&
-            listFields.keys.all { it == "callerCandidates" || it == "calleeCandidates" }
-        val snapshotLists = listFields.mapValues { it.value.toList() }
-        if (snapshotLists.isNotEmpty()) {
-            if (latestCandidatePatchMap.size > 100) latestCandidatePatchMap.clear()
-            for ((k, list) in snapshotLists) {
-                if (k == "callerCandidates" || k == "calleeCandidates") {
-                    val mapKey = "$callId:$k"
-                    latestCandidatePatchMap.compute(mapKey) { _, prev ->
-                        mergeAndPrioritizeCandidateLists(prev, list)
-                    }
-                }
-            }
-        }
-        scope.launch(Dispatchers.IO) {
-            restPatchMutex.withLock {
-                try {
-                    val effectiveListFields = mutableMapOf<String, List<String>>()
-                    for ((k, list) in snapshotLists) {
-                        if (k == "callerCandidates" || k == "calleeCandidates") {
-                            val latest = latestCandidatePatchMap["$callId:$k"] ?: list
-                            // If this was a candidate-only patch and a newer superset was already patched, skip redundant patch
-                            effectiveListFields[k] = latest
-                        } else {
-                            effectiveListFields[k] = list
-                        }
-                    }
-                    if (isCandidateOnlyPatch && effectiveListFields.isEmpty()) return@withLock
+    ) = restClient.patchCallDocViaRest(callId, stringFields, longFields, listFields)
 
-                    val allKeys = mutableListOf<String>()
-                    val fieldsObj = org.json.JSONObject()
-                    for ((k, v) in stringFields) {
-                        allKeys.add(k)
-                        fieldsObj.put(k, org.json.JSONObject().put("stringValue", v))
-                    }
-                    for ((k, v) in longFields) {
-                        allKeys.add(k)
-                        fieldsObj.put(k, org.json.JSONObject().put("integerValue", v.toString()))
-                    }
-                    for ((k, list) in effectiveListFields) {
-                        allKeys.add(k)
-                        val arr = org.json.JSONArray()
-                        for (item in list) {
-                            arr.put(org.json.JSONObject().put("stringValue", item))
-                        }
-                        fieldsObj.put(k, org.json.JSONObject().put("arrayValue", org.json.JSONObject().put("values", arr)))
-                    }
-                    val maskQuery = allKeys.joinToString("&") { "updateMask.fieldPaths=${java.net.URLEncoder.encode(it, "UTF-8")}" }
-                    val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId?$maskQuery"
-                    val bodyJson = org.json.JSONObject().put("fields", fieldsObj).toString()
-                    val req = okhttp3.Request.Builder()
-                        .url(url)
-                        .patch(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                        .build()
-                    firestoreRestHttpClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            Log.d("WebRtcEngine", "⚡ REST PATCH succeeded for call $callId (fields=${allKeys.joinToString(",")})")
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.d("WebRtcEngine", "REST PATCH fallback non-fatal error for $callId: ${e.message}")
-                }
-            }
-        }
-    }
-
-    /**
-     * Races Firestore `Source.SERVER` against direct HTTPS REST (`fetchCallDocViaRestSuspend`)
-     * on attempt 1, skipping stale local cache so SDP/status updates are never stalled.
-     * Both branches are non-blocking and cancel immediately in 0ms when the winner finishes.
-     */
     private suspend fun fetchCallDocRaceServerAndRest(
         callId: String,
         timeoutMs: Long = 1400L,
         isDesired: (CallDto) -> Boolean = { true }
-    ): Pair<CallDto?, com.google.firebase.firestore.DocumentSnapshot?> = coroutineScope {
-        val serverDeferred = async(Dispatchers.IO) {
-            try {
-                withTimeoutOrNull(timeoutMs) {
-                    kotlinx.coroutines.suspendCancellableCoroutine<Pair<CallDto?, com.google.firebase.firestore.DocumentSnapshot?>?> { cont ->
-                        firestore.collection("calls").document(callId)
-                            .get(com.google.firebase.firestore.Source.SERVER)
-                            .addOnSuccessListener { snap ->
-                                if (cont.isActive) {
-                                    val dto = if (snap != null && snap.exists()) {
-                                        snap.toObject(CallDto::class.java)?.let {
-                                            if (it.callId.isBlank()) it.copy(callId = snap.id.ifBlank { callId }) else it
-                                        }
-                                    } else null
-                                    cont.resume(dto to snap) {}
-                                }
-                            }
-                            .addOnFailureListener {
-                                if (cont.isActive) cont.resume(null) {}
-                            }
-                    }
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                null
-            }
-        }
-        val restDeferred = async(Dispatchers.IO) {
-            try {
-                withTimeoutOrNull(timeoutMs) {
-                    fetchCallDocViaRestSuspend(callId)
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                null
-            }
-        }
+    ) = restClient.fetchCallDocRaceServerAndRest(callId, timeoutMs, isDesired)
 
-        select {
-            serverDeferred.onAwait { serverRes ->
-                val serverDto = serverRes?.first
-                if (serverDto != null && isDesired(serverDto)) {
-                    restDeferred.cancel()
-                    serverRes
-                } else {
-                    val restDto = restDeferred.await()
-                    if (restDto != null && isDesired(restDto)) {
-                        restDto to serverRes?.second
-                    } else {
-                        (serverDto ?: restDto) to serverRes?.second
-                    }
-                }
-            }
-            restDeferred.onAwait { restDto ->
-                if (restDto != null && isDesired(restDto)) {
-                    serverDeferred.cancel()
-                    restDto to null
-                } else {
-                    val serverRes = serverDeferred.await()
-                    val serverDto = serverRes?.first
-                    if (serverDto != null && isDesired(serverDto)) {
-                        serverRes
-                    } else {
-                        (restDto ?: serverDto) to serverRes?.second
-                    }
-                }
-            }
-        }
-    }
+    private fun fetchUserTuneViaRest(calleeNumber: String) =
+        restClient.fetchUserTuneViaRest(calleeNumber)
 
-    private fun fetchUserTuneViaRest(calleeNumber: String): com.example.util.CallerTuneInfo? {
-        for (variant in com.example.util.ContactsHelper.generateNumberVariations(calleeNumber)) {
-            try {
-                val encodedId = java.net.URLEncoder.encode(variant, "UTF-8")
-                val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/users/$encodedId"
-                val req = okhttp3.Request.Builder().url(url).get().build()
-                firestoreRestHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val body = resp.body?.string() ?: return@use
-                    val fields = org.json.JSONObject(body).optJSONObject("fields") ?: return@use
-                    fun str(k: String) = fields.optJSONObject(k)?.optString("stringValue") ?: ""
-                    fun num(k: String) = fields.optJSONObject(k)?.optString("integerValue")?.toLongOrNull() ?: 0L
-                    val title = str("callerTuneTitle")
-                    val b64 = str("callerTuneAudioBase64")
-                    val aUrl = str("callerTuneUrl")
-                    if (title.isNotBlank() && (b64.isNotBlank() || aUrl.isNotBlank())) {
-                        return com.example.util.CallerTuneInfo(
-                            title = title,
-                            artist = str("callerTuneArtist"),
-                            audioUrl = aUrl,
-                            audioBase64 = b64,
-                            source = str("callerTuneSource").ifBlank { "LIBRARY" },
-                            startMs = num("callerTuneStartMs"),
-                            endMs = num("callerTuneEndMs")
-                        )
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        return null
-    }
-
-    fun prewarmPushSocket() {
-        scope.launch(Dispatchers.IO) {
-            try {
-                val workerUrl = getEffectiveWorkerUrl()
-                val req = okhttp3.Request.Builder()
-                    .url(workerUrl)
-                    .head()
-                    .build()
-                pushHttpClient.newCall(req).execute().close()
-                Log.d("WebRtcEngine", "⚡ Pre-warmed push HTTP/2 socket to Cloudflare Worker")
-            } catch (_: Exception) {}
-        }
-    }
-
-
-    private enum class OfferPushPhase {
-        IDLE,
-        FALLBACK_SENT,
-        OFFER_SENT
-    }
-
-    private enum class CameraSwitchPhase {
-        IDLE,
-        SWITCHING
-    }
-
-    /**
-     * Explicit cohesive per-call signaling, SDP, and ICE candidate state container.
-     * Replacing/resetting `callSession` atomically clears all per-call transient state.
-     */
-    private class ActiveCallSessionContext(
-        @Volatile var sessionId: String? = null
-    ) {
-        @Volatile var hasProcessedOffer: Boolean = false
-        @Volatile var hasProcessedAnswer: Boolean = false
-        @Volatile var isDirectVideoCall: Boolean = false
-        @Volatile var lastProcessedIceRestartTimestamp: Long = 0L
-        @Volatile var prebuiltAnswerSdp: String? = null
-        @Volatile var prebuiltCallId: String? = null
-        @Volatile var preWarmedCallId: String? = null
-        @Volatile var preWarmDone: Boolean = false
-        @Volatile var cachedIncomingOfferSdp: String? = null
-        @Volatile var lastLocalHoldToggleTime: Long = 0L
-        val sentIceCandidateHashes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-        val processedCandidateStrings = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-        val localGatheredCandidates = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val queuedRemoteIceCandidates = mutableListOf<IceCandidate>()
-
-        fun reset(newSessionId: String? = null) {
-            sessionId = newSessionId
-            hasProcessedOffer = false
-            hasProcessedAnswer = false
-            isDirectVideoCall = false
-            lastProcessedIceRestartTimestamp = 0L
-            prebuiltAnswerSdp = null
-            prebuiltCallId = null
-            preWarmedCallId = null
-            preWarmDone = false
-            cachedIncomingOfferSdp = null
-            lastLocalHoldToggleTime = 0L
-            sentIceCandidateHashes.clear()
-            processedCandidateStrings.clear()
-            localGatheredCandidates.clear()
-            synchronized(queuedRemoteIceCandidates) {
-                queuedRemoteIceCandidates.clear()
-            }
-        }
-    }
-
-    private val callSession = ActiveCallSessionContext()
+    fun prewarmPushSocket() =
+        pushSender.prewarmPushSocket(getEffectiveWorkerUrl())
 
     private inline var hasProcessedOffer: Boolean
         get() = callSession.hasProcessedOffer
@@ -601,14 +172,6 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
     }
     
-    private data class IncomingCallerMeta(
-        val callerNumber: String = "",
-        val callerName: String = "",
-        val callType: String = "AUDIO",
-        val callerFcmToken: String = "",
-        val callerWebToken: String = ""
-    )
-
     private val incomingCallerMetaCache = java.util.concurrent.ConcurrentHashMap<String, IncomingCallerMeta>()
     private val answeredOrFinishedCallIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -923,17 +486,8 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
     }
 
-    private fun buildRtcConfiguration(servers: List<PeerConnection.IceServer>): PeerConnection.RTCConfiguration {
-        return PeerConnection.RTCConfiguration(servers).apply {
-            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
-            iceCandidatePoolSize = 3
-            pruneTurnPorts = true
-        }
-    }
+    private fun buildRtcConfiguration(servers: List<PeerConnection.IceServer>): PeerConnection.RTCConfiguration =
+        IceTurnConfigManager.buildRtcConfiguration(servers)
 
     fun getIceServers(): List<PeerConnection.IceServer> = iceServers
 
@@ -950,6 +504,9 @@ class WebRtcEngine private constructor(private val context: Context) {
      * the active TURN relay ports that were already sent to the remote peer.
      */
     suspend fun getFreshIceServers(): List<PeerConnection.IceServer> = withContext(Dispatchers.IO) {
+        val hadCloudflareTurnBefore = iceServers.any { server ->
+            server.urls.any { it.contains("turn.cloudflare.com", ignoreCase = true) }
+        }
         val parsed = Companion.fetchFreshIceServersFromWorker(context)
         if (!parsed.isNullOrEmpty()) {
             iceServers = parsed
@@ -963,13 +520,17 @@ class WebRtcEngine private constructor(private val context: Context) {
                 try {
                     val pc = peerConnection
                     val st = _state.value.callStatus
+                    val isActiveCall = (st == CallStatus.CALLING || st == CallStatus.RINGING || st == CallStatus.ANSWERED)
+                    // Only call pc.setConfiguration during an active call if the PeerConnection was started WITHOUT Cloudflare TURN
+                    // (e.g., first launch before cache existed) and hasn't gathered relay allocations yet.
+                    // Otherwise, keep the active PeerConnection's existing TURN credentials intact so its TURN port allocations never reset!
                     val hasActiveRelayAllocations = localGatheredCandidates.any { it.contains("typ relay") }
-                    val isMidCallNegotiating = (st == CallStatus.CALLING || st == CallStatus.RINGING || st == CallStatus.ANSWERED) && hasActiveRelayAllocations
-                    if (pc != null && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED && !isMidCallNegotiating) {
+                    val shouldApplyToActivePc = !isActiveCall || (!hadCloudflareTurnBefore && !hasActiveRelayAllocations)
+                    if (pc != null && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED && shouldApplyToActivePc) {
                         val updated = pc.setConfiguration(buildRtcConfiguration(parsed))
                         Log.i("WebRtcEngine", "⚡ Applied refreshed Cloudflare ICE servers (${parsed.size}) to PeerConnection: $updated")
-                    } else if (isMidCallNegotiating) {
-                        Log.d("WebRtcEngine", "🛡️ Cached refreshed Cloudflare ICE servers (${parsed.size}) for next call; preserved active mid-call TURN relay allocations")
+                    } else if (isActiveCall) {
+                        Log.d("WebRtcEngine", "🛡️ Cached refreshed Cloudflare ICE servers (${parsed.size}) for next call; preserved active mid-call TURN port allocations")
                     }
                 } catch (e: Exception) {
                     Log.w("WebRtcEngine", "Non-fatal setConfiguration error: ${e.message}")
@@ -1049,6 +610,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         val audioDeviceModule: JavaAudioDeviceModule = JavaAudioDeviceModule.builder(context)
             .setUseHardwareAcousticEchoCanceler(isAecSupported) // Uses HW DSP when supported, falls back to WebRTC software AEC3 cleanly
             .setUseHardwareNoiseSuppressor(isNsSupported)      // Uses HW DSP when supported, falls back to WebRTC software NS cleanly
+            .setUseLowLatency(true)                             // Hardware low-latency FastMixer playout path on Android
             .setAudioSource(android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION)
             .setUseStereoInput(false)
             .setAudioAttributes(
@@ -1129,13 +691,38 @@ class WebRtcEngine private constructor(private val context: Context) {
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression2", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googAudioMirroring", "false"))
-            mandatory.add(MediaConstraints.KeyValuePair("googJitterBufferFastAccelerate", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googJitterBufferMinDelayMs", "0"))
+            // Note: Do NOT force googJitterBufferFastAccelerate=true or googJitterBufferMinDelayMs=0
+            // because on cross-network cellular/TURN links with 20-60ms jitter, a 0ms buffer floor causes
+            // constant NetEq buffer underruns, robotic time-stretching, and audio crackling/distortion.
         }
         audioSource = peerConnectionFactory?.createAudioSource(audioConstraints)
         localAudioTrack = peerConnectionFactory?.createAudioTrack("ARDAMSa0", audioSource)
         val shouldEnable = (_state.value.callStatus == CallStatus.ANSWERED || _state.value.callStatus == CallStatus.CALLING)
         localAudioTrack?.setEnabled(shouldEnable && !_state.value.isMuted && !_state.value.isOnHold)
+    }
+
+    /**
+     * Configures the WebRTC RTP audio sender for crystal-clear 48kHz Opus HD Voice (up to 64 kbps)
+     * with adaptive bitrate scaling down to 20 kbps on weak mobile signal so calls never drop.
+     */
+    private fun configureAudioSenderForHdVoice(pc: PeerConnection?, qualityBars: Int = 5) {
+        val activePc = pc ?: peerConnection ?: return
+        try {
+            val audioSender = activePc.senders.find { it.track()?.kind() == "audio" } ?: return
+            val params = audioSender.parameters
+            if (params != null && params.encodings.isNotEmpty()) {
+                val encoding = params.encodings[0]
+                encoding.maxBitrateBps = when (qualityBars) {
+                    5, 4 -> 64_000 // Full-band 64 kbps crystal-clear HD voice
+                    3 -> 40_000    // Wideband 40 kbps clean voice
+                    2 -> 28_000    // Resilient 28 kbps + FEC on fair mobile network
+                    else -> 22_000 // Ultra-resilient 22 kbps + FEC on weak cellular edge so call never drops
+                }
+                audioSender.parameters = params
+            }
+        } catch (e: Exception) {
+            Log.d("WebRtcEngine", "Non-fatal audio sender parameter tune: ${e.message}")
+        }
     }
 
     private fun createVideoTrack(startCaptureNow: Boolean = true) {
@@ -1323,7 +910,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                 _state.value = _state.value.copy(
                     activeCall = cur.copy(offerSdp = offerSdp)
                 )
-                if (_state.value.callStatus == CallStatus.ANSWERED && !hasProcessedOffer) {
+                if (_state.value.callStatus == CallStatus.ANSWERED &&
+                    (!hasProcessedOffer || peerConnection?.remoteDescription?.description != offerSdp)
+                ) {
                     Log.i("WebRtcEngine", "⚡ cacheIncomingOffer: call is already answered, immediately processing offer SDP (<0ms)")
                     processOfferSdpIfAvailable()
                 }
@@ -1439,7 +1028,9 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
 
         val pcForAnswer = peerConnection
-        if (!answerSdp.isNullOrBlank() && !hasProcessedAnswer && pcForAnswer != null) {
+        val canApplyAnswerNow = !hasProcessedAnswer ||
+            pcForAnswer?.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER
+        if (!answerSdp.isNullOrBlank() && canApplyAnswerNow && pcForAnswer != null) {
             Log.i("WebRtcEngine", "⚡ Fast-path answer: processing in-band push answerSdp immediately (<0ms)")
             hasProcessedAnswer = true
             val updatedCall = currentCall.copy(status = CallStatus.ANSWERED, answerSdp = answerSdp)
@@ -1456,18 +1047,41 @@ class WebRtcEngine private constructor(private val context: Context) {
                             activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO)
                         )
                     }
-                    // ⚡ Caller -> Callee reverse candidate push:
-                    // Immediately send caller's gathered TURN relay candidates to callee via FCM
-                    // (callee on Wi-Fi has fast Firestore, but cellular caller's candidates must arrive fast)
+                    // ⚡ Caller -> Callee reverse candidate push & REST patch:
+                    // Immediately send caller's gathered TURN relay & srflx candidates to callee via FCM + REST
+                    // so cross-network calls (Home Wi-Fi <-> Mobile Network / Remote Wi-Fi) have bidirectional TURN pairs.
                     scope.launch(Dispatchers.IO) {
-                        val callerRelayCands = localGatheredCandidates.filter { it.contains("typ relay") }
-                        if (callerRelayCands.isNotEmpty()) {
-                            val candsStr = callerRelayCands.joinToString(";;;")
-                            val callId = currentCall.callId
-                            val calleeNum = currentCall.calleeNumber
-                            val tFcm = currentCall.calleeFcmToken.ifBlank { pushTokenCache[calleeNum]?.first ?: "" }
-                            val tWeb = currentCall.calleeWebToken.ifBlank { pushTokenCache[calleeNum]?.second ?: "" }
-                            Log.i("WebRtcEngine", "⚡ Pushing ${callerRelayCands.size} caller TURN relay candidates to callee via FCM")
+                        fun resolveCalleeTokens(calleeNum: String): Pair<String, String> {
+                            var fcm = _state.value.activeCall?.calleeFcmToken?.takeIf { it.isNotBlank() }
+                                ?: currentCall.calleeFcmToken.takeIf { it.isNotBlank() } ?: ""
+                            var web = _state.value.activeCall?.calleeWebToken?.takeIf { it.isNotBlank() }
+                                ?: currentCall.calleeWebToken.takeIf { it.isNotBlank() } ?: ""
+                            if (fcm.isBlank() && web.isBlank() && calleeNum.isNotBlank()) {
+                                for (v in com.example.util.ContactsHelper.generateNumberVariations(calleeNum)) {
+                                    val pair = pushTokenCache[v]
+                                    if (pair != null && (pair.first.isNotBlank() || pair.second.isNotBlank())) {
+                                        fcm = pair.first
+                                        web = pair.second
+                                        break
+                                    }
+                                }
+                            }
+                            return Pair(fcm, web)
+                        }
+
+                        val callerImportantCands = localGatheredCandidates
+                            .filter { it.contains("typ relay") || it.contains("typ srflx") }
+                            .sortedBy { if (it.contains("typ relay")) 0 else 1 }
+                        val alreadySent = callerImportantCands.toMutableSet()
+                        if (callerImportantCands.isNotEmpty()) {
+                            val candsStr = callerImportantCands.take(12).joinToString(";;;")
+                            val calleeNum = _state.value.activeCall?.calleeNumber?.ifBlank { currentCall.calleeNumber } ?: currentCall.calleeNumber
+                            val (tFcm, tWeb) = resolveCalleeTokens(calleeNum)
+                            patchCallDocViaRest(
+                                callId = currentCall.callId,
+                                listFields = mapOf("callerCandidates" to localGatheredCandidates.toList())
+                            )
+                            Log.i("WebRtcEngine", "⚡ Pushing ${callerImportantCands.size} caller TURN/SRFLX candidates to callee via FCM + REST")
                             if (calleeNum.isNotBlank()) {
                                 val myPhoneNum = getEffectivePhoneNumber()
                                 triggerPushNotification(
@@ -1475,7 +1089,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     callerName = myPhoneNum,
                                     callerNumber = myPhoneNum,
                                     callType = currentCall.callType.name,
-                                    callId = callId,
+                                    callId = currentCall.callId,
                                     type = "call_candidates",
                                     explicitFcmToken = tFcm,
                                     explicitWebToken = tWeb,
@@ -1483,24 +1097,28 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 )
                             }
                         }
-                        // Also watch for new TURN relay candidates gathered after answer (cellular may be slower)
-                        val alreadySent = localGatheredCandidates.toMutableSet()
+                        // Also watch for new TURN relay candidates gathered after answer (cellular / cross-ISP may take 200-800ms)
                         val watchEnd = System.currentTimeMillis() + 8000L
-                        while (System.currentTimeMillis() < watchEnd && !isCallTerminated(currentCall.callId)) {
+                        while (System.currentTimeMillis() < watchEnd && !isCallTerminated(currentCall.callId) && !isPeerOrIceConnected()) {
                             delay(150)
-                            val newRelay = localGatheredCandidates.filter { it.contains("typ relay") && !alreadySent.contains(it) }
-                            if (newRelay.isNotEmpty()) {
-                                alreadySent.addAll(newRelay)
-                                val newCandsStr = newRelay.joinToString(";;;")
-                                val calleeNum2 = _state.value.activeCall?.calleeNumber ?: currentCall.calleeNumber
-                                val tFcm2 = pushTokenCache[calleeNum2]?.first ?: ""
-                                val tWeb2 = pushTokenCache[calleeNum2]?.second ?: ""
-                                Log.i("WebRtcEngine", "⚡ Pushing ${newRelay.size} new caller TURN relay candidates to callee via FCM")
+                            val newRelayOrSrflx = localGatheredCandidates
+                                .filter { (it.contains("typ relay") || it.contains("typ srflx")) && alreadySent.add(it) }
+                                .sortedBy { if (it.contains("typ relay")) 0 else 1 }
+                            if (newRelayOrSrflx.isNotEmpty()) {
+                                val newCandsStr = newRelayOrSrflx.take(12).joinToString(";;;")
+                                val calleeNum2 = _state.value.activeCall?.calleeNumber?.ifBlank { currentCall.calleeNumber } ?: currentCall.calleeNumber
+                                val (tFcm2, tWeb2) = resolveCalleeTokens(calleeNum2)
+                                patchCallDocViaRest(
+                                    callId = currentCall.callId,
+                                    listFields = mapOf("callerCandidates" to localGatheredCandidates.toList())
+                                )
+                                Log.i("WebRtcEngine", "⚡ Pushing ${newRelayOrSrflx.size} newly gathered caller TURN/SRFLX candidates to callee via FCM + REST")
                                 if (calleeNum2.isNotBlank()) {
+                                    val myPhoneNum = getEffectivePhoneNumber()
                                     triggerPushNotification(
                                         calleeNumber = calleeNum2,
-                                        callerName = myPhoneNumber,
-                                        callerNumber = myPhoneNumber,
+                                        callerName = myPhoneNum,
+                                        callerNumber = myPhoneNum,
                                         callType = currentCall.callType.name,
                                         callId = currentCall.callId,
                                         type = "call_candidates",
@@ -1518,23 +1136,25 @@ class WebRtcEngine private constructor(private val context: Context) {
                     Log.w("WebRtcEngine", "Failed to set remote answer from push ($error) - will fallback to Firestore")
                 }
             }, sessionDescription)
-            // Note: Do NOT return early. Launch background candidate sync to ingest any Cloudflare TURN relay candidates uploaded after initial push
+            // Note: Do NOT return early. Launch background candidate sync to ingest any TURN relay candidates uploaded after initial push
         }
 
-        // Aggressively race Source.SERVER + REST fallback from attempt 1 (skipping stale local cache)
-        // Continues polling even after answerSdp is applied if the initial push only had local host candidates,
-        // until TURN relay/srflx calleeCandidates arrive or ICE connects.
+        // Aggressively race Source.SERVER + REST fallback from attempt 1 (skipping stale local cache).
+        // CRITICAL FOR CROSS-NETWORK CALLS: Do NOT stop polling just because a STUN (typ srflx) candidate arrived!
+        // Across Home Wi-Fi <-> Mobile Network (CGNAT) or different Home Wi-Fis, STUN (srflx) often fails
+        // and TURN (typ relay) is required. Keep polling until ICE actually connects (`isPeerOrIceConnected()`)
+        // or TURN relay candidates are ingested and verified.
         scope.launch(Dispatchers.IO) {
             for (attempt in 1..60) {
-                val hasRemoteRelayOrSrflx = processedCandidateStrings.any { it.contains("typ relay") || it.contains("typ srflx") }
-                if ((hasProcessedAnswer && (isPeerOrIceConnected() || hasRemoteRelayOrSrflx)) || isCallTerminated(callId)) break
+                if ((hasProcessedAnswer && isPeerOrIceConnected()) || isCallTerminated(callId)) break
                 try {
                     val (call, doc) = fetchCallDocRaceServerAndRest(
                         callId = callId,
-                        timeoutMs = 1800L
+                        timeoutMs = 1600L
                     ) { dto ->
-                        val hasRelayOrSrflxInDoc = dto.calleeCandidates.any { it.contains("typ relay") || it.contains("typ srflx") }
-                        (!dto.answerSdp.isNullOrBlank() && (!hasProcessedAnswer || hasRelayOrSrflxInDoc)) ||
+                        val hasRelayInDoc = dto.calleeCandidates.any { it.contains("typ relay") }
+                        val hasUnseenCands = dto.calleeCandidates.any { it !in processedCandidateStrings }
+                        (!dto.answerSdp.isNullOrBlank() && (!hasProcessedAnswer || hasRelayInDoc || hasUnseenCands)) ||
                             dto.status == CallStatus.ENDED ||
                             dto.status == CallStatus.DECLINED ||
                             dto.status == CallStatus.MISSED
@@ -1543,10 +1163,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                         withContext(Dispatchers.Main) {
                             handleCallDocumentUpdate(call, doc, isCaller = true)
                         }
-                        val hasRelayOrSrflxNow = call.calleeCandidates.any { it.contains("typ relay") || it.contains("typ srflx") } ||
-                            processedCandidateStrings.any { it.contains("typ relay") || it.contains("typ srflx") }
-                        if (!call.answerSdp.isNullOrBlank() && (isPeerOrIceConnected() || hasRelayOrSrflxNow)) {
-                            Log.i("WebRtcEngine", "⚡ Retrieved answerSdp + relay/srflx candidates on attempt $attempt via push flow (server/REST race)")
+                        if (!call.answerSdp.isNullOrBlank() && isPeerOrIceConnected()) {
+                            Log.i("WebRtcEngine", "⚡ Cross-network ICE connected on attempt $attempt via push flow (server/REST race)")
                             break
                         }
                         if (call.status == CallStatus.ENDED || call.status == CallStatus.DECLINED || call.status == CallStatus.MISSED) {
@@ -1558,7 +1176,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                 } catch (e: Exception) {
                     Log.w("WebRtcEngine", "onCallAnsweredFromPush fetch attempt $attempt failed: ${e.message}")
                 }
-                delay(if (attempt <= 10) 120L else 250L)
+                delay(if (attempt <= 12) 120L else 220L)
             }
         }
     }
@@ -1695,6 +1313,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             if (pc.senders.none { it.track()?.kind() == "audio" }) {
                 try {
                     pc.addTrack(aTrack, listOf("ARDAMS"))
+                    configureAudioSenderForHdVoice(pc, _state.value.networkQualityBars)
                 } catch (e: Exception) {
                     Log.w("WebRtcEngine", "Failed to attach audio track to pre-warmed PC: ${e.message}")
                 }
@@ -1925,6 +1544,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             createAudioTrack()
             localAudioTrack?.let {
                 peerConnection?.addTrack(it, listOf("ARDAMS"))
+                configureAudioSenderForHdVoice(peerConnection, _state.value.networkQualityBars)
             }
         } else {
             Log.i("WebRtcEngine", "🛡️ Pre-warm PeerConnection created for $callId (iceCandidatePoolSize=3, audio/remoteSDP deferred until Answer)")
@@ -2068,48 +1688,8 @@ class WebRtcEngine private constructor(private val context: Context) {
     }
 
 
-    private fun preferOpusAndEnableFec(sdp: String): String {
-        val lines = sdp.split("\r\n").toMutableList()
-        var opusPayloadType: String? = null
-        
-        for (line in lines) {
-            if (line.startsWith("a=rtpmap:") && line.contains("opus/48000", ignoreCase = true)) {
-                opusPayloadType = line.substringAfter("a=rtpmap:").substringBefore(" ").trim()
-                break
-            }
-        }
-        
-        if (opusPayloadType == null) return sdp
-        
-        var fmtpFound = false
-        for (i in lines.indices) {
-            val line = lines[i]
-            if (line.startsWith("a=fmtp:$opusPayloadType")) {
-                fmtpFound = true
-                var newLine = line
-                if (!newLine.contains("useinbandfec=")) newLine += ";useinbandfec=1"
-                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=64000"
-                if (!newLine.contains("minptime=")) newLine += ";minptime=10"
-                if (!newLine.contains("maxptime=")) newLine += ";maxptime=20"
-                if (!newLine.contains("usedtx=")) newLine += ";usedtx=1"
-                if (!newLine.contains("stereo=")) newLine += ";stereo=0;sprop-stereo=0"
-                if (!newLine.contains("cbr=")) newLine += ";cbr=0"
-                lines[i] = newLine
-                break
-            }
-        }
-        
-        if (!fmtpFound) {
-            for (i in lines.indices) {
-                if (lines[i].startsWith("a=rtpmap:$opusPayloadType")) {
-                    lines.add(i + 1, "a=fmtp:$opusPayloadType minptime=10;useinbandfec=1;maxaveragebitrate=64000;usedtx=1;stereo=0;sprop-stereo=0;cbr=0")
-                    break
-                }
-            }
-        }
-        
-        return lines.joinToString("\r\n")
-    }
+    private fun preferOpusAndEnableFec(sdp: String): String =
+        IceTurnConfigManager.preferOpusAndEnableFec(sdp)
 
     // ─── Network Handoff Watchdog (Seamless Wi-Fi <-> Cellular auto-reconnect) ───
     private var networkHandoffCallback: android.net.ConnectivityManager.NetworkCallback? = null
@@ -2126,8 +1706,9 @@ class WebRtcEngine private constructor(private val context: Context) {
         scope.launch {
             if (isCaller) {
                 try {
-                    // Allow processing of the Callee's new ICE-restart answer SDP
+                    // Allow processing of the Callee's new ICE-restart answer SDP and prioritize fresh network candidates
                     hasProcessedAnswer = false
+                    localGatheredCandidates.clear()
                     peerConnection?.restartIce()
                     val constraints = MediaConstraints().apply {
                         mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
@@ -2311,8 +1892,48 @@ class WebRtcEngine private constructor(private val context: Context) {
                 activeCallerTuneTitle = calleeTuneTitle
             )
 
-            // Industry Standard: Initial call document set with retry for network resilience
-            firestore.collection("calls").document(newCall.callId).set(newCall)
+            // CRITICAL FOR CROSS-NETWORK CALLS:
+            // Never pass a full `CallDto` POJO to `.set(newCall)` without merge, because `CallDto` serializes
+            // `offerSdp = null, answerSdp = null, callerCandidates = [], calleeCandidates = [], status = CALLING`.
+            // If the Caller's gRPC connection flushes 2-8s late over mobile data after fast HTTPS REST patches
+            // have already written `offerSdp`, `answerSdp`, and TURN `relay` candidates, `.set(newCall)` would wipe them all out!
+            val initialIdentityMap = mutableMapOf<String, Any>(
+                "callId" to newCall.callId,
+                "callerNumber" to newCall.callerNumber,
+                "callerName" to newCall.callerName,
+                "calleeNumber" to newCall.calleeNumber,
+                "calleeName" to newCall.calleeName,
+                "callType" to newCall.callType.name,
+                "status" to newCall.status.name,
+                "createdAt" to newCall.createdAt,
+                "callerFcmToken" to newCall.callerFcmToken,
+                "callerWebToken" to newCall.callerWebToken,
+                "calleeFcmToken" to newCall.calleeFcmToken,
+                "calleeWebToken" to newCall.calleeWebToken
+            ).apply {
+                newCall.callerTuneTitle?.takeIf { it.isNotBlank() }?.let { put("callerTuneTitle", it) }
+                newCall.callerTuneUrl?.takeIf { it.isNotBlank() }?.let { put("callerTuneUrl", it) }
+                if (newCall.callerTuneStartMs > 0L) put("callerTuneStartMs", newCall.callerTuneStartMs)
+            }
+            patchCallDocViaRest(
+                callId = newCall.callId,
+                stringFields = mapOf(
+                    "callId" to newCall.callId,
+                    "callerNumber" to newCall.callerNumber,
+                    "callerName" to newCall.callerName,
+                    "calleeNumber" to newCall.calleeNumber,
+                    "calleeName" to newCall.calleeName,
+                    "callType" to newCall.callType.name,
+                    "status" to newCall.status.name,
+                    "callerFcmToken" to newCall.callerFcmToken,
+                    "callerWebToken" to newCall.callerWebToken,
+                    "calleeFcmToken" to newCall.calleeFcmToken,
+                    "calleeWebToken" to newCall.calleeWebToken
+                ),
+                longFields = mapOf("createdAt" to newCall.createdAt)
+            )
+            firestore.collection("calls").document(newCall.callId)
+                .set(initialIdentityMap, com.google.firebase.firestore.SetOptions.merge())
                 .addOnFailureListener { e ->
                     Log.w("WebRtcEngine", "Initial call doc set failed: ${e.message}, retrying merge in 500ms...")
                     scope.launch {
@@ -2335,7 +1956,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
                 }
             
-            // ⚡ In-Band Push SDP Trigger (0ms setup): Embed local Offer SDP and gathered ICE candidates directly into FCM payload
+            // ⚡ In-Band Push SDP Trigger (0ms setup): Embed local Offer SDP and prioritized TURN/SRFLX ICE candidates directly into FCM payload
             var offerPushPhase = OfferPushPhase.IDLE
             val pushLock = Any()
 
@@ -2356,9 +1977,20 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
 
                 if (shouldSend) {
-                    val initialCandidates = localGatheredCandidates.take(6).joinToString(";;;").ifBlank { null }
+                    val sortedInitial = localGatheredCandidates
+                        .sortedBy { c ->
+                            when {
+                                c.contains("typ relay") -> 0
+                                c.contains("typ srflx") -> 1
+                                else -> 2
+                            }
+                        }
+                        .take(10)
+                    val sentSet = getSentPushCandidatesSet(newCall.callId)
+                    sortedInitial.filter { it.contains("typ relay") || it.contains("typ srflx") }.forEach { sentSet.add(it) }
+                    val initialCandidates = sortedInitial.joinToString(";;;").ifBlank { null }
                     val pushType = if (sendOfferPush) "call_offer" else "incoming_call"
-                    Log.i("WebRtcEngine", "⚡ Dispatching ${if (offer != null) "in-band offer SDP" else "fallback"} push to callee $calleeNumber (type=$pushType)")
+                    Log.i("WebRtcEngine", "⚡ Dispatching ${if (offer != null) "in-band offer SDP" else "fallback"} push to callee $calleeNumber (type=$pushType, cands=${sortedInitial.size})")
                     triggerPushNotification(
                         calleeNumber = calleeNumber,
                         callerName = callerName,
@@ -2515,12 +2147,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                     if (desc != null) {
                         val tunedSdp = preferOpusAndEnableFec(desc.description)
                         val tunedDesc = SessionDescription(desc.type, tunedSdp)
-                        peerConnection?.setLocalDescription(SimpleSdpObserver(), tunedDesc)
                         val curActive = _state.value.activeCall
                         if (curActive?.callId == newCall.callId) {
                             _state.value = _state.value.copy(activeCall = curActive.copy(offerSdp = tunedSdp))
                         }
-                        // ⚡ Fast HTTPS REST PATCH for offerSdp bypasses stalled cellular gRPC stream
+                        // ⚡ Fast HTTPS REST PATCH for offerSdp bypasses stalled cellular gRPC stream immediately
                         patchCallDocViaRest(
                             callId = newCall.callId,
                             stringFields = mapOf("offerSdp" to tunedSdp)
@@ -2541,8 +2172,80 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     } catch (_: Exception) {}
                                 }
                             }
-                        // ⚡ In-Band Push Offer: Embed offerSdp in FCM push payload (<0ms setup on Callee side)
-                        sendPushToCallee(tunedSdp)
+                        peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
+                            override fun onSetSuccess() {
+                                scope.launch(Dispatchers.IO) {
+                                    // Give pre-pooled ICE/TURN ports up to 120ms after setLocalDescription to emit
+                                    // so the very first incoming_call push already carries TURN relay/srflx candidates!
+                                    var waitedMs = 0L
+                                    while (waitedMs < 120L &&
+                                        localGatheredCandidates.none { it.contains("typ relay") } &&
+                                        !isCallTerminated(newCall.callId)
+                                    ) {
+                                        delay(20L)
+                                        waitedMs += 20L
+                                    }
+                                    val candsNow = localGatheredCandidates.toList()
+                                    if (candsNow.isNotEmpty()) {
+                                        patchCallDocViaRest(
+                                            callId = newCall.callId,
+                                            stringFields = mapOf("offerSdp" to tunedSdp),
+                                            listFields = mapOf("callerCandidates" to candsNow)
+                                        )
+                                    }
+                                    var hadRelayOnInitialPush = candsNow.any { it.contains("typ relay") }
+                                    sendPushToCallee(tunedSdp)
+
+                                    // If TURN relay candidate arrived after the initial push (e.g. 250-600ms on mobile data),
+                                    // immediately patch REST and dispatch a follow-up `call_offer` push carrying BOTH
+                                    // `offerSdp` and the prioritized TURN relay candidates so the Callee has them before answering!
+                                    if (!hadRelayOnInitialPush) {
+                                        val watchEnd = System.currentTimeMillis() + 6000L
+                                        while (System.currentTimeMillis() < watchEnd &&
+                                            !isCallTerminated(newCall.callId) &&
+                                            _state.value.activeCall?.callId == newCall.callId &&
+                                            !isPeerOrIceConnected()
+                                        ) {
+                                            delay(150L)
+                                            val snapCands = localGatheredCandidates.toList()
+                                            if (snapCands.any { it.contains("typ relay") }) {
+                                                hadRelayOnInitialPush = true
+                                                val prioritized = snapCands
+                                                    .sortedBy { c ->
+                                                        when {
+                                                            c.contains("typ relay") -> 0
+                                                            c.contains("typ srflx") -> 1
+                                                            else -> 2
+                                                        }
+                                                    }
+                                                    .take(12)
+                                                val sentSet = getSentPushCandidatesSet(newCall.callId)
+                                                prioritized.filter { it.contains("typ relay") || it.contains("typ srflx") }.forEach { sentSet.add(it) }
+                                                patchCallDocViaRest(
+                                                    callId = newCall.callId,
+                                                    stringFields = mapOf("offerSdp" to tunedSdp),
+                                                    listFields = mapOf("callerCandidates" to prioritized)
+                                                )
+                                                triggerPushNotification(
+                                                    calleeNumber = calleeNumber,
+                                                    callerName = callerName,
+                                                    callerNumber = callerNumber,
+                                                    callType = callType.name,
+                                                    callId = newCall.callId,
+                                                    type = "call_offer",
+                                                    explicitFcmToken = calleeFcm,
+                                                    explicitWebToken = calleeWeb,
+                                                    offerSdp = tunedSdp,
+                                                    candidates = prioritized.joinToString(";;;")
+                                                )
+                                                Log.i("WebRtcEngine", "⚡ Dispatched follow-up call_offer push + REST patch with Caller TURN relay candidates for ${newCall.callId}")
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }, tunedDesc)
                     }
                 }
                 override fun onSetSuccess() {}
@@ -2998,72 +2701,78 @@ class WebRtcEngine private constructor(private val context: Context) {
             startVideoCaptureIfNeeded()
         }
 
-        // Concurrently race Source.SERVER + REST fallback from attempt 1 to acquire offerSdp immediately
+        // Concurrently race Source.SERVER + REST fallback from attempt 1 to acquire offerSdp AND caller TURN relay candidates
         val initialOffer = currentCall?.offerSdp ?: cachedIncomingOfferSdp
         if (!initialOffer.isNullOrBlank()) {
             _state.value = _state.value.copy(
                 activeCall = _state.value.activeCall?.copy(offerSdp = initialOffer)
             )
             processOfferSdpIfAvailable()
-        } else {
-            scope.launch(Dispatchers.IO) {
-                for (attempt in 1..80) {
-                    if (hasProcessedOffer || isCallTerminated(callId) || _state.value.callStatus == CallStatus.ENDED || _state.value.callStatus == CallStatus.DECLINED) break
-                    val currentMemOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
-                    if (!currentMemOffer.isNullOrBlank()) {
-                        cachedIncomingOfferSdp = currentMemOffer
-                        Log.i("WebRtcEngine", "⚡ In-memory offerSdp ready in answerIncomingCall fetch for $callId -> processing SDP answer")
-                        withContext(Dispatchers.Main) {
-                            if (!isCallTerminated(callId) && !hasProcessedOffer) {
-                                processOfferSdpIfAvailable()
-                            }
+        }
+        scope.launch(Dispatchers.IO) {
+            for (attempt in 1..80) {
+                if (isCallTerminated(callId) || _state.value.callStatus == CallStatus.ENDED || _state.value.callStatus == CallStatus.DECLINED) break
+                if (hasProcessedOffer && isPeerOrIceConnected()) break
+                val currentMemOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
+                if (!currentMemOffer.isNullOrBlank() && !hasProcessedOffer) {
+                    cachedIncomingOfferSdp = currentMemOffer
+                    Log.i("WebRtcEngine", "⚡ In-memory offerSdp ready in answerIncomingCall fetch for $callId -> processing SDP answer")
+                    withContext(Dispatchers.Main) {
+                        if (!isCallTerminated(callId) && !hasProcessedOffer) {
+                            processOfferSdpIfAvailable()
                         }
-                        break
                     }
-                    try {
-                        val (resolvedCall, _) = fetchCallDocRaceServerAndRest(
-                            callId = callId,
-                            timeoutMs = 1400L
-                        ) { dto ->
-                            !dto.offerSdp.isNullOrBlank() ||
-                                dto.status == CallStatus.ENDED ||
-                                dto.status == CallStatus.DECLINED ||
-                                dto.status == CallStatus.MISSED
-                        }
-                        val docOffer = resolvedCall?.offerSdp
-                        resolvedCall?.callerCandidates?.forEach { addCandidateDirect(it) }
-                        if (!docOffer.isNullOrBlank()) {
-                            cachedIncomingOfferSdp = docOffer
-                            Log.i("WebRtcEngine", "⚡ Offer SDP retrieved via fast server/REST race (attempt $attempt) for $callId -> processing SDP answer")
-                            withContext(Dispatchers.Main) {
-                                if (!isCallTerminated(callId)) {
-                                    val existingActive = _state.value.activeCall?.takeIf { it.callId == callId }
-                                    val merged = com.example.data.model.CallIdentitySanitizer.mergeCallPreservingIdentity(
-                                        incoming = resolvedCall ?: existingActive ?: CallDto(callId = callId),
-                                        existing = existingActive
-                                    ).copy(status = CallStatus.ANSWERED, offerSdp = docOffer)
-                                    _state.value = _state.value.copy(activeCall = merged)
-                                    fbMgr.recordCallStarted(
-                                        callId = callId,
-                                        direction = com.example.data.model.CallDirection.INCOMING,
-                                        otherPartyNumber = merged.callerNumber,
-                                        otherPartyName = merged.callerName,
-                                        callType = merged.callType
-                                    )
-                                    if (!hasProcessedOffer) {
-                                        processOfferSdpIfAvailable()
-                                    }
+                }
+                try {
+                    val (resolvedCall, _) = fetchCallDocRaceServerAndRest(
+                        callId = callId,
+                        timeoutMs = 1400L
+                    ) { dto ->
+                        val hasRelayInDoc = dto.callerCandidates.any { it.contains("typ relay") }
+                        val hasUnseenInDoc = dto.callerCandidates.any { it !in processedCandidateStrings }
+                        (!dto.offerSdp.isNullOrBlank() && (!hasProcessedOffer || hasRelayInDoc || hasUnseenInDoc)) ||
+                            dto.status == CallStatus.ENDED ||
+                            dto.status == CallStatus.DECLINED ||
+                            dto.status == CallStatus.MISSED
+                    }
+                    val docOffer = resolvedCall?.offerSdp
+                    resolvedCall?.callerCandidates?.forEach { addCandidateDirect(it) }
+                    if (!docOffer.isNullOrBlank()) {
+                        cachedIncomingOfferSdp = docOffer
+                        withContext(Dispatchers.Main) {
+                            if (!isCallTerminated(callId)) {
+                                val existingActive = _state.value.activeCall?.takeIf { it.callId == callId }
+                                val merged = com.example.data.model.CallIdentitySanitizer.mergeCallPreservingIdentity(
+                                    incoming = resolvedCall ?: existingActive ?: CallDto(callId = callId),
+                                    existing = existingActive
+                                ).copy(status = CallStatus.ANSWERED, offerSdp = docOffer)
+                                _state.value = _state.value.copy(activeCall = merged)
+                                fbMgr.recordCallStarted(
+                                    callId = callId,
+                                    direction = com.example.data.model.CallDirection.INCOMING,
+                                    otherPartyNumber = merged.callerNumber,
+                                    otherPartyName = merged.callerName,
+                                    callType = merged.callType
+                                )
+                                if (!hasProcessedOffer) {
+                                    Log.i("WebRtcEngine", "⚡ Offer SDP retrieved via fast server/REST race (attempt $attempt) for $callId -> processing SDP answer")
+                                    processOfferSdpIfAvailable()
                                 }
                             }
+                        }
+                        if (hasProcessedOffer && isPeerOrIceConnected()) {
                             break
                         }
-                    } catch (ce: kotlinx.coroutines.CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        Log.d("WebRtcEngine", "answerIncomingCall offer fetch attempt $attempt failed: ${e.message}")
                     }
-                    delay(if (attempt <= 10) 100L else 200L)
+                    if (resolvedCall?.status == CallStatus.ENDED || resolvedCall?.status == CallStatus.DECLINED || resolvedCall?.status == CallStatus.MISSED) {
+                        break
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.d("WebRtcEngine", "answerIncomingCall offer/candidate fetch attempt $attempt failed: ${e.message}")
                 }
+                delay(if (attempt <= 10) 100L else 200L)
             }
         }
         if (isPcConnected && (timerJob == null || _state.value.callStartedAtMillis == 0L)) {
@@ -3167,29 +2876,37 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         // ⚡ Aggressive offerSdp & callerCandidates pre-fetch during ringing:
         // Runs concurrently while user hears the ringtone (3-5s).
-        // Resolves offerSdp & caller TURN candidates in RAM BEFORE user taps answer — 0ms wait on pickup!
+        // CRITICAL FOR CROSS-NETWORK CALLS: Even if offerSdp already arrived via the initial t=0ms FCM push,
+        // keep polling until we ALSO acquire the Caller's TURN `typ relay` candidates from `callerCandidates`!
         if (incomingOfferFetchJob?.isActive == true && currentListeningCallId == callId) {
             Log.d("WebRtcEngine", "attachToCall: incomingOfferFetchJob already active for $callId - preserving")
         } else {
             incomingOfferFetchJob?.cancel()
             incomingOfferFetchJob = scope.launch(Dispatchers.IO) {
                 for (attempt in 1..60) {
-                    if (hasProcessedOffer || isCallTerminated(callId) || _state.value.callStatus == CallStatus.ENDED || _state.value.callStatus == CallStatus.DECLINED) break
+                    if (isCallTerminated(callId) || _state.value.callStatus == CallStatus.ENDED || _state.value.callStatus == CallStatus.DECLINED) break
+                    if (hasProcessedOffer && isPeerOrIceConnected()) break
                     val currentOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
+                    val hasCallerRelayCached = _state.value.activeCall?.callerCandidates?.any { it.contains("typ relay") } == true ||
+                        processedCandidateStrings.any { it.contains("typ relay") }
                     if (!currentOffer.isNullOrBlank()) {
                         cachedIncomingOfferSdp = currentOffer
-                        Log.i("WebRtcEngine", "⚡ Callee has offerSdp cached for $callId (attempt $attempt)")
                         if (_state.value.callStatus == CallStatus.ANSWERED && !hasProcessedOffer) {
                             withContext(Dispatchers.Main) { processOfferSdpIfAvailable() }
                         }
-                        break
+                        if (hasCallerRelayCached && (hasProcessedOffer || _state.value.callStatus == CallStatus.RINGING)) {
+                            Log.i("WebRtcEngine", "⚡ Callee has BOTH offerSdp and Caller TURN relay candidates cached for $callId (attempt $attempt)")
+                            break
+                        }
                     }
                     try {
                         val (snapCall, snap) = fetchCallDocRaceServerAndRest(
                             callId = callId,
                             timeoutMs = 1400L
                         ) { dto ->
-                            !dto.offerSdp.isNullOrBlank() ||
+                            val hasRelay = dto.callerCandidates.any { it.contains("typ relay") }
+                            val hasUnseen = dto.callerCandidates.any { it !in processedCandidateStrings }
+                            (!dto.offerSdp.isNullOrBlank() && (currentOffer.isNullOrBlank() || hasRelay || hasUnseen)) ||
                                 dto.status == CallStatus.ENDED ||
                                 dto.status == CallStatus.DECLINED ||
                                 dto.status == CallStatus.MISSED
@@ -3201,23 +2918,30 @@ class WebRtcEngine private constructor(private val context: Context) {
                             withContext(Dispatchers.Main) {
                                 val cur = _state.value.activeCall
                                 if (cur?.callId == callId && !isCallTerminated(callId)) {
+                                    val mergedCands = ((cur.callerCandidates) + (snapCall?.callerCandidates ?: emptyList())).distinct()
                                     _state.value = _state.value.copy(
-                                        activeCall = cur.copy(offerSdp = offer)
+                                        activeCall = cur.copy(offerSdp = offer, callerCandidates = mergedCands)
                                     )
-                                    Log.i("WebRtcEngine", "⚡ Callee acquired offerSdp in background during ringing (attempt $attempt)")
                                     if (_state.value.callStatus == CallStatus.ANSWERED && !hasProcessedOffer) {
                                         processOfferSdpIfAvailable()
                                     }
                                 }
                             }
+                            val nowHasCallerRelay = snapCall?.callerCandidates?.any { it.contains("typ relay") } == true
+                            if (nowHasCallerRelay) {
+                                Log.i("WebRtcEngine", "⚡ Callee acquired offerSdp + Caller TURN relay candidates during ringing (attempt $attempt)")
+                                break
+                            }
+                        }
+                        if (snapCall?.status == CallStatus.ENDED || snapCall?.status == CallStatus.DECLINED || snapCall?.status == CallStatus.MISSED) {
                             break
                         }
                     } catch (ce: kotlinx.coroutines.CancellationException) {
                         throw ce
                     } catch (e: Exception) {
-                        Log.d("WebRtcEngine", "Callee offer fetch attempt $attempt: ${e.message}")
+                        Log.d("WebRtcEngine", "Callee offer/candidate fetch attempt $attempt: ${e.message}")
                     }
-                    delay(150)
+                    delay(180)
                 }
             }
         }
@@ -3515,51 +3239,60 @@ class WebRtcEngine private constructor(private val context: Context) {
                     firestore.collection("calls").document(call.callId)
                         .set(mapOf("status" to CallStatus.ANSWERED.name, "answeredAt" to nowAnsweredAt), com.google.firebase.firestore.SetOptions.merge())
                 } catch (_: Exception) {}
-                scope.launch(Dispatchers.IO) {
-                    for (attempt in 1..80) {
-                        if (hasProcessedOffer || isCallTerminated(call.callId) || _state.value.callStatus == CallStatus.ENDED || _state.value.callStatus == CallStatus.DECLINED) break
-                        val currentMemOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
-                        if (!currentMemOffer.isNullOrBlank()) {
-                            cachedIncomingOfferSdp = currentMemOffer
-                            withContext(Dispatchers.Main) {
-                                if (!isCallTerminated(call.callId) && !hasProcessedOffer) {
-                                    processOfferSdpIfAvailable()
-                                }
+            }
+            // CRITICAL FOR CROSS-NETWORK CALLS: Always run background server/REST race until ICE connects
+            // so that even when offerSdp came from the initial t=0ms push, the Callee pulls the Caller's TURN relay candidates!
+            scope.launch(Dispatchers.IO) {
+                for (attempt in 1..80) {
+                    if (isCallTerminated(call.callId) || _state.value.callStatus == CallStatus.ENDED || _state.value.callStatus == CallStatus.DECLINED) break
+                    if (hasProcessedOffer && isPeerOrIceConnected()) break
+                    val currentMemOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
+                    if (!currentMemOffer.isNullOrBlank() && !hasProcessedOffer) {
+                        cachedIncomingOfferSdp = currentMemOffer
+                        withContext(Dispatchers.Main) {
+                            if (!isCallTerminated(call.callId) && !hasProcessedOffer) {
+                                processOfferSdpIfAvailable()
                             }
-                            break
                         }
-                        try {
-                            val (snapCall, snap) = fetchCallDocRaceServerAndRest(
-                                callId = call.callId,
-                                timeoutMs = 1400L
-                            ) { dto ->
-                                !dto.offerSdp.isNullOrBlank() ||
-                                    dto.status == CallStatus.ENDED ||
-                                    dto.status == CallStatus.DECLINED ||
-                                    dto.status == CallStatus.MISSED
-                            }
-                            val offer = snap?.getString("offerSdp") ?: snapCall?.offerSdp
-                            snapCall?.callerCandidates?.forEach { addCandidateDirect(it) }
-                            if (!offer.isNullOrBlank()) {
-                                cachedIncomingOfferSdp = offer
-                                withContext(Dispatchers.Main) {
-                                    val current = _state.value.activeCall
-                                    if (current?.callId == call.callId) {
-                                        _state.value = _state.value.copy(
-                                            activeCall = current.copy(offerSdp = offer)
-                                        )
-                                        if (!hasProcessedOffer) {
-                                            processOfferSdpIfAvailable()
-                                        }
+                    }
+                    try {
+                        val (snapCall, snap) = fetchCallDocRaceServerAndRest(
+                            callId = call.callId,
+                            timeoutMs = 1400L
+                        ) { dto ->
+                            val hasRelayInDoc = dto.callerCandidates.any { it.contains("typ relay") }
+                            val hasUnseenInDoc = dto.callerCandidates.any { it !in processedCandidateStrings }
+                            (!dto.offerSdp.isNullOrBlank() && (!hasProcessedOffer || hasRelayInDoc || hasUnseenInDoc)) ||
+                                dto.status == CallStatus.ENDED ||
+                                dto.status == CallStatus.DECLINED ||
+                                dto.status == CallStatus.MISSED
+                        }
+                        val offer = snap?.getString("offerSdp") ?: snapCall?.offerSdp
+                        snapCall?.callerCandidates?.forEach { addCandidateDirect(it) }
+                        if (!offer.isNullOrBlank()) {
+                            cachedIncomingOfferSdp = offer
+                            withContext(Dispatchers.Main) {
+                                val current = _state.value.activeCall
+                                if (current?.callId == call.callId) {
+                                    _state.value = _state.value.copy(
+                                        activeCall = current.copy(offerSdp = offer)
+                                    )
+                                    if (!hasProcessedOffer) {
+                                        processOfferSdpIfAvailable()
                                     }
                                 }
+                            }
+                            if (hasProcessedOffer && isPeerOrIceConnected()) {
                                 break
                             }
-                        } catch (ce: kotlinx.coroutines.CancellationException) {
-                            throw ce
-                        } catch (_: Exception) {}
-                        delay(if (attempt <= 10) 100L else 200L)
-                    }
+                        }
+                        if (snapCall?.status == CallStatus.ENDED || snapCall?.status == CallStatus.DECLINED || snapCall?.status == CallStatus.MISSED) {
+                            break
+                        }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {}
+                    delay(if (attempt <= 10) 100L else 200L)
                 }
             }
         }
@@ -3600,7 +3333,10 @@ class WebRtcEngine private constructor(private val context: Context) {
         val offerSdp = call.offerSdp ?: cachedIncomingOfferSdp ?: return
         val pc = peerConnection ?: return
         if (hasProcessedOffer && pc.remoteDescription?.description == offerSdp) return
-        
+        if (pc.remoteDescription != null && pc.remoteDescription?.description != offerSdp) {
+            // Mid-call ICE restart / renegotiation offer: clear stale network candidates so fresh TURN/srflx candidates take priority
+            localGatheredCandidates.clear()
+        }
         hasProcessedOffer = true
         Log.i("WebRtcEngine", "⚡ processOfferSdpIfAvailable: setting remote offer description")
         val sessionDescription = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
@@ -3664,9 +3400,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 override fun onSetSuccess() {
                                     Log.i("WebRtcEngine", "⚡ Local answer SDP set successfully, preparing zero-delay in-band push & Firestore sync")
                                     scope.launch(Dispatchers.IO) {
+                                        // Since 0ms fast-ack `call_answered` push was ALREADY sent before createAnswer,
+                                        // wait up to 140ms specifically for `typ relay` (TURN) candidates to emit so cross-network
+                                        // calls receive the TURN relay candidate inside the very first answerSdp push!
                                         var waitedMs = 0L
-                                        while (waitedMs < 120L &&
-                                            localGatheredCandidates.none { it.contains("typ relay") || it.contains("typ srflx") } &&
+                                        while (waitedMs < 140L &&
+                                            localGatheredCandidates.none { it.contains("typ relay") } &&
                                             !isCallTerminated(call.callId)
                                         ) {
                                             delay(20L)
@@ -3744,8 +3483,14 @@ class WebRtcEngine private constructor(private val context: Context) {
                                                 }
                                         } catch (_: Exception) {}
 
-                                        val sentSet = getSentPushCandidatesSet(call.callId)
-                                        candidatesList.filter { it.contains("typ relay") || it.contains("typ srflx") }.forEach { sentSet.add(it) }
+                                        // Use a dedicated local set for post-answer follow-up pushes so scheduleCoalescedCandidateSync
+                                        // never steals newly gathered TURN relay candidates from this watcher!
+                                        val postAnswerSentSet = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                                        val globalSentSet = getSentPushCandidatesSet(call.callId)
+                                        candidatesList.filter { it.contains("typ relay") || it.contains("typ srflx") }.forEach {
+                                            postAnswerSentSet.add(it)
+                                            globalSentSet.add(it)
+                                        }
                                         var hasSentAnsweredPushWithRelay = candidatesList.any { it.contains("typ relay") }
 
                                         // ⚡ In-Band Push Answer: Forward complete answerSdp AND initial candidates directly to Caller via high-priority push
@@ -3768,17 +3513,18 @@ class WebRtcEngine private constructor(private val context: Context) {
                                             Log.w("WebRtcEngine", "⚠️ Could not resolve callerNumber at answer time for ${call.callId}; relying on Firestore + REST patch")
                                         }
                                         // ⚡ Post-answer TURN relay + srflx guarantee:
-                                        // If initial answer push at t=120ms only had local host candidates, as soon as the first
-                                        // TURN relay candidates arrive (~350ms), send an atomic `call_answered` push carrying BOTH
+                                        // If initial answer push at t=140ms did not yet have TURN relay candidates, as soon as the first
+                                        // TURN relay candidates arrive (~250-600ms), send an atomic `call_answered` push carrying BOTH
                                         // `answerSdp` and the prioritized TURN relay/srflx candidates!
                                         scope.launch(Dispatchers.IO) {
                                             val watchEnd = System.currentTimeMillis() + 8000L // watch for up to 8s
                                             while (System.currentTimeMillis() < watchEnd && !isCallTerminated(call.callId) && !isPeerOrIceConnected()) {
-                                                delay(180)
+                                                delay(160)
                                                 val hasRelayNow = localGatheredCandidates.any { it.contains("typ relay") }
                                                 val newImportantCands = localGatheredCandidates.filter {
-                                                    (it.contains("typ relay") || it.contains("typ srflx")) && sentSet.add(it)
+                                                    (it.contains("typ relay") || it.contains("typ srflx")) && postAnswerSentSet.add(it)
                                                 }
+                                                newImportantCands.forEach { globalSentSet.add(it) }
                                                 val shouldSendFollowUpAnsweredWithRelay = !hasSentAnsweredPushWithRelay && hasRelayNow
                                                 if (shouldSendFollowUpAnsweredWithRelay || newImportantCands.isNotEmpty()) {
                                                     val callerNumNow = resolveCallerNumberForCall(call.callId, _state.value.activeCall?.callerNumber ?: call.callerNumber)
@@ -3922,9 +3668,10 @@ class WebRtcEngine private constructor(private val context: Context) {
             while (isActive && (_state.value.callStatus == CallStatus.CALLING || _state.value.callStatus == CallStatus.RINGING || _state.value.callStatus == CallStatus.ANSWERED)) {
                 try {
                     val curStatus = _state.value.callStatus
+                    val connectedNow = isPeerOrIceConnected()
                     val (serverCall, serverDoc) = fetchCallDocRaceServerAndRest(
                         callId = callId,
-                        timeoutMs = 2200L
+                        timeoutMs = 1800L
                     ) { dto ->
                         val isTerminal = dto.status == CallStatus.ENDED ||
                             dto.status == CallStatus.DECLINED ||
@@ -3936,6 +3683,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     (curStatus == CallStatus.CALLING && dto.status == CallStatus.RINGING)
                             !isCaller && !hasProcessedOffer ->
                                 !dto.offerSdp.isNullOrBlank()
+                            isCaller && !connectedNow ->
+                                dto.calleeCandidates.any { it !in processedCandidateStrings } ||
+                                    dto.calleeCandidates.any { it.contains("typ relay") }
+                            !isCaller && !connectedNow ->
+                                dto.callerCandidates.any { it !in processedCandidateStrings } ||
+                                    dto.callerCandidates.any { it.contains("typ relay") }
                             else -> true
                         }
                     }
@@ -3959,7 +3712,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                 } catch (e: Throwable) {
                     Log.d("WebRtcEngine", "Active call polling error: ${e.message}")
                 }
-                val pollDelay = if (_state.value.callStatus == CallStatus.ANSWERED) 250L else 350L
+                val pollDelay = when {
+                    _state.value.callStatus == CallStatus.ANSWERED && isPeerOrIceConnected() -> 1200L
+                    _state.value.callStatus == CallStatus.ANSWERED -> 180L
+                    else -> 320L
+                }
                 delay(pollDelay)
             }
         }
@@ -4137,7 +3894,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             }
 
             // ICE Restart Requested by Peer (e.g. mobile network dropped to No Service while on Wi-Fi)
-            val iceRestartTs = snapshot?.getLong("iceRestartRequested") ?: 0L
+            val iceRestartTs = snapshot?.getLong("iceRestartRequested") ?: call.iceRestartRequested
             if (isCaller && iceRestartTs > lastProcessedIceRestartTimestamp && _state.value.callStatus == CallStatus.ANSWERED) {
                 lastProcessedIceRestartTimestamp = iceRestartTs
                 Log.i("WebRtcEngine", "Peer requested ICE restart ($iceRestartTs) — initiating IceRestart as caller")
@@ -4586,6 +4343,7 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         // 4. Caller creates new offer for renegotiation
         if (isCaller) {
+            hasProcessedAnswer = false
             val constraints = MediaConstraints()
             constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
@@ -4597,6 +4355,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                             val tunedSdp = preferOpusAndEnableFec(desc.description)
                             val tunedDesc = SessionDescription(desc.type, tunedSdp)
                             peerConnection?.setLocalDescription(SimpleSdpObserver(), tunedDesc)
+                            patchCallDocViaRest(
+                                callId = callId,
+                                stringFields = mapOf(
+                                    "offerSdp" to tunedSdp,
+                                    "callType" to CallType.VIDEO.name
+                                )
+                            )
                             try {
                                 firestore.collection("calls").document(callId)
                                     .update(
@@ -4604,6 +4369,25 @@ class WebRtcEngine private constructor(private val context: Context) {
                                         "callType", CallType.VIDEO.name
                                     )
                             } catch (_: Exception) {}
+                            val active = _state.value.activeCall ?: currentCall
+                            val calleeNum = active?.calleeNumber.orEmpty()
+                            if (calleeNum.isNotBlank()) {
+                                val cachedTokens = pushTokenCache[calleeNum]
+                                    ?: com.example.util.ContactsHelper.generateNumberVariations(calleeNum)
+                                        .firstNotNullOfOrNull { pushTokenCache[it] }
+                                val myPhone = getEffectivePhoneNumber()
+                                triggerPushNotification(
+                                    calleeNumber = calleeNum,
+                                    callerName = active?.callerName?.ifBlank { myPhone } ?: myPhone,
+                                    callerNumber = active?.callerNumber?.ifBlank { myPhone } ?: myPhone,
+                                    callType = CallType.VIDEO.name,
+                                    callId = callId,
+                                    type = "call_offer",
+                                    explicitFcmToken = active?.calleeFcmToken?.ifBlank { cachedTokens?.first },
+                                    explicitWebToken = active?.calleeWebToken?.ifBlank { cachedTokens?.second },
+                                    offerSdp = tunedSdp
+                                )
+                            }
                         }
                     }
                     override fun onCreateFailure(error: String?) {
@@ -4663,7 +4447,42 @@ class WebRtcEngine private constructor(private val context: Context) {
                         }
                     }
 
-                    val lossRate = if (packetsReceived > 0) (packetsLost.toDouble() / (packetsReceived + packetsLost)) * 100.0 else 0.0
+                    // Compute real-time 2-second window delta packet loss so sudden mid-call network changes
+                    // immediately adapt Opus & Video bitrates and recover immediately once signal clears.
+                    val prevReceived = callSession.lastStatsPacketsReceived
+                    val prevLost = callSession.lastStatsPacketsLost
+                    callSession.lastStatsPacketsReceived = packetsReceived
+                    callSession.lastStatsPacketsLost = packetsLost
+
+                    val deltaReceived = if (packetsReceived >= prevReceived) packetsReceived - prevReceived else packetsReceived
+                    val deltaLost = if (packetsLost >= prevLost) packetsLost - prevLost else packetsLost.coerceAtLeast(0L)
+                    val windowTotal = deltaReceived + deltaLost
+                    val lossRate = if (windowTotal > 0L) {
+                        ((deltaLost.toDouble() / windowTotal) * 100.0).coerceIn(0.0, 100.0)
+                    } else {
+                        0.0
+                    }
+
+                    // Silent UDP / CGNAT dead-air auto-heal watchdog:
+                    // If call is ANSWERED, not on hold, and 0 inbound RTP packets arrive for 3 consecutive 2s windows (6s),
+                    // proactively trigger a seamless ICE restart to heal silent carrier NAT port drops.
+                    if (_state.value.callStatus == CallStatus.ANSWERED && !_state.value.isOnHold && _state.value.callDurationSeconds >= 4) {
+                        if (deltaReceived == 0L) {
+                            callSession.consecutiveZeroInboundWindows += 1
+                            if (callSession.consecutiveZeroInboundWindows >= 3) {
+                                callSession.consecutiveZeroInboundWindows = 0
+                                val activeId = _state.value.activeCall?.callId
+                                if (!activeId.isNullOrBlank()) {
+                                    Log.w("WebRtcEngine", "🛡️ Detected 6s of zero inbound RTP packets (silent CGNAT drop) ── triggering proactive seamless ICE restart")
+                                    triggerSeamlessIceRestart(activeId, _state.value.isCaller)
+                                }
+                            }
+                        } else {
+                            callSession.consecutiveZeroInboundWindows = 0
+                        }
+                    } else {
+                        callSession.consecutiveZeroInboundWindows = 0
+                    }
 
                     val bars = when {
                         rttMs < 120.0 && lossRate < 2.0 -> 5
@@ -4690,8 +4509,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 roundTripTimeMs = rttMs.toInt(),
                                 packetLossPercent = lossRate.toInt()
                             )
-                            if (oldBars != bars && _state.value.callType == CallType.VIDEO) {
-                                adaptVideoQuality(bars)
+                            if (oldBars != bars) {
+                                configureAudioSenderForHdVoice(peerConnection, bars)
+                                if (_state.value.callType == CallType.VIDEO) {
+                                    adaptVideoQuality(bars)
+                                }
                             }
                         }
                     }
@@ -5262,204 +5084,57 @@ class WebRtcEngine private constructor(private val context: Context) {
         callerTuneStartMs: Long = 0L,
         reason: String? = null
     ) {
-        val distinctVariations = com.example.util.ContactsHelper.generateNumberVariations(calleeNumber)
-
-        fun cacheTokens(fcm: String, web: String) {
-            if (fcm.isNotBlank() || web.isNotBlank()) {
-                val pair = Pair(fcm, web)
-                distinctVariations.forEach { pushTokenCache[it] = pair }
-            }
-        }
-
-        fun sendPush(fcmToken: String, webToken: String) {
-            val workerUrl = getEffectiveWorkerUrl()
-            val workerSecret = getEffectiveWorkerSecret()
-            
-            scope.launch(Dispatchers.IO) {
-                try {
-                    val myUser = com.example.data.repository.FirebaseManager.getInstance(context).currentUser.value
-                    val myFcm = myUser?.fcmToken?.ifBlank { getCachedFcmToken(context) } ?: getCachedFcmToken(context)
-                    val myWeb = myUser?.webToken ?: ""
-
-                    val jsonObj = org.json.JSONObject().apply {
-                        put("token", fcmToken)
-                        put("webToken", webToken)
-                        put("callerName", callerName)
-                        put("callerNumber", callerNumber)
-                        put("callType", callType)
-                        put("callId", callId)
-                        put("type", type)
-                        if (!reason.isNullOrBlank()) {
-                            put("reason", reason)
-                        }
-                        put("callerFcmToken", myFcm)
-                        put("callerWebToken", myWeb)
-                        encodePushSdp(offerSdp)?.let { put("offerSdp", it) }
-                        encodePushSdp(answerSdp)?.let { put("answerSdp", it) }
-                        if (!candidates.isNullOrBlank() && candidates.length < 1500) {
-                            put("candidates", candidates)
-                        }
-                        if (!callerTuneTitle.isNullOrBlank()) {
-                            put("callerTuneTitle", callerTuneTitle)
-                        }
-                        if (!callerTuneUrl.isNullOrBlank()) {
-                            put("callerTuneUrl", callerTuneUrl)
-                        }
-                        if (callerTuneStartMs > 0L) {
-                            put("callerTuneStartMs", callerTuneStartMs)
-                        }
-                        val myPic = myUser?.profilePictureUrl ?: ""
-                        // NEVER send Base64 image strings in FCM payload (hard 4096-byte limit will reject push).
-                        // Only send external HTTP/HTTPS image URLs.
-                        if (myPic.isNotBlank() && (myPic.startsWith("http://") || myPic.startsWith("https://")) && myPic.length < 500) {
-                            put("callerProfilePic", myPic)
-                        }
+        val isTerminalPush = type in setOf("call_ended", "call_declined", "missed_call", "cancel_call")
+        pushSender.triggerPushNotification(
+            calleeNumber = calleeNumber,
+            callerName = callerName,
+            callerNumber = callerNumber,
+            callType = callType,
+            callId = callId,
+            type = type,
+            explicitFcmToken = explicitFcmToken,
+            explicitWebToken = explicitWebToken,
+            offerSdp = offerSdp,
+            answerSdp = answerSdp,
+            candidates = candidates,
+            callerTuneTitle = callerTuneTitle,
+            callerTuneUrl = callerTuneUrl,
+            callerTuneStartMs = callerTuneStartMs,
+            reason = reason,
+            workerUrl = getEffectiveWorkerUrl(),
+            workerSecret = getEffectiveWorkerSecret(),
+            cachedMyFcmFallback = getCachedFcmToken(context),
+            isPushObsolete = { attemptIdx ->
+                if (!isTerminalPush && isCallTerminated(callId)) return@triggerPushNotification true
+                val cur = _state.value
+                val isActiveMatch = cur.activeCall?.callId == callId
+                when (type) {
+                    "incoming_call" -> {
+                        attemptIdx > 0 && isActiveMatch && (
+                            cur.callStatus == CallStatus.RINGING ||
+                                cur.callStatus == CallStatus.ANSWERED ||
+                                hasProcessedAnswer
+                            )
                     }
-                    val json = jsonObj.toString()
-                    val mediaType = "application/json; charset=utf-8".toMediaType()
-                    val body = json.toRequestBody(mediaType)
-                    val criticalTypes = setOf("incoming_call", "call_offer", "call_ringing", "call_answered", "call_ended", "call_declined")
-                    val maxAttempts = if (type in criticalTypes) 3 else 1
-                    val retryDelays = longArrayOf(0L, 450L, 1100L)
-                    var delivered = false
-                    val isTerminalPush = type in setOf("call_ended", "call_declined", "missed_call", "cancel_call")
-
-                    fun isPushObsoleteForAttempt(attemptIdx: Int): Boolean {
-                        if (!isTerminalPush && isCallTerminated(callId)) return true
-                        val cur = _state.value
-                        val isActiveMatch = cur.activeCall?.callId == callId
-                        return when (type) {
-                            "incoming_call", "call_offer" -> {
-                                // Stop retrying incoming_call once callee has already acknowledged RINGING or ANSWERED
-                                attemptIdx > 0 && isActiveMatch && (
-                                    cur.callStatus == CallStatus.RINGING ||
-                                        cur.callStatus == CallStatus.ANSWERED ||
-                                        hasProcessedAnswer
-                                )
-                            }
-                            "call_ringing" -> {
-                                // Never send or retry call_ringing if callee has already answered or finished the call
-                                isCallAnsweredOrFinished(callId) || (isActiveMatch && cur.callStatus == CallStatus.ANSWERED)
-                            }
-                            "call_candidates" -> {
-                                isActiveMatch && isPeerOrIceConnected()
-                            }
-                            else -> false
-                        }
+                    "call_offer" -> {
+                        attemptIdx > 0 && isActiveMatch && hasProcessedAnswer
                     }
-
-                    for (attempt in 0 until maxAttempts) {
-                        if (retryDelays[attempt] > 0L) delay(retryDelays[attempt])
-                        if (isPushObsoleteForAttempt(attempt)) {
-                            android.util.Log.d("WebRtcEngine", "🛡️ Skipping obsolete push (type=$type, callId=$callId, attempt=${attempt + 1})")
-                            break
-                        }
-                        try {
-                            val request = okhttp3.Request.Builder()
-                                .url(workerUrl)
-                                .addHeader("Content-Type", "application/json")
-                                .addHeader("X-Worker-Secret", workerSecret)
-                                .post(body)
-                                .build()
-
-                            pushHttpClient.newCall(request).execute().use { response ->
-                                val respBody = try { response.body?.string() ?: "" } catch (_: Exception) { "" }
-                                android.util.Log.d("WebRtcEngine", "⚡ OkHttp Push Trigger Response: ${response.code} (type=$type, callId=$callId, attempt=${attempt + 1})")
-                                if (response.isSuccessful && !respBody.contains("UNREGISTERED", ignoreCase = true) && !respBody.contains("Requested entity was not found", ignoreCase = true)) {
-                                    delivered = true
-                                } else if (respBody.contains("UNREGISTERED", ignoreCase = true) || respBody.contains("Requested entity was not found", ignoreCase = true)) {
-                                    android.util.Log.w("WebRtcEngine", "Push token stale/unregistered for $calleeNumber; evicting cache")
-                                    for (v in distinctVariations) pushTokenCache.remove(v)
-                                }
-                            }
-                            if (delivered) break
-                        } catch (uhe: java.net.UnknownHostException) {
-                            android.util.Log.w("WebRtcEngine", "Push server host unreachable (attempt=${attempt + 1}): ${uhe.message}")
-                        } catch (e: Exception) {
-                            android.util.Log.w("WebRtcEngine", "Failed to trigger push (attempt=${attempt + 1}): ${e.message}")
-                        }
+                    "call_ringing" -> {
+                        isCallAnsweredOrFinished(callId) || (isActiveMatch && cur.callStatus == CallStatus.ANSWERED)
                     }
-                } catch (e: Exception) {
-                    android.util.Log.w("WebRtcEngine", "Unexpected error preparing push: ${e.message}")
+                    "call_candidates" -> {
+                        isActiveMatch && isPeerOrIceConnected()
+                    }
+                    else -> false
                 }
             }
-        }
-
-        // 0. Fast path: If caller passed explicit tokens directly (0ms)
-        if (!explicitFcmToken.isNullOrBlank() || !explicitWebToken.isNullOrBlank()) {
-            val fcm = explicitFcmToken ?: ""
-            val web = explicitWebToken ?: ""
-            cacheTokens(fcm, web)
-            sendPush(fcm, web)
-            return
-        }
-
-        // 1. Check local in-memory pushTokenCache first (0ms)
-        for (variant in distinctVariations) {
-            val cached = pushTokenCache[variant]
-            if (cached != null && (cached.first.isNotBlank() || cached.second.isNotBlank())) {
-                Log.d("WebRtcEngine", "Push token found in pushTokenCache for $calleeNumber")
-                sendPush(cached.first, cached.second)
-                return
-            }
-        }
-
-        // 2. Check in-memory registered users in FirebaseManager (0ms)
-        val inMemoryUser = com.example.data.repository.FirebaseManager.getInstance(context).lookupUserByNumber(calleeNumber)
-        if (inMemoryUser != null && (inMemoryUser.fcmToken.isNotBlank() || inMemoryUser.webToken.isNotBlank())) {
-            Log.d("WebRtcEngine", "Push token found in FirebaseManager cache for $calleeNumber")
-            cacheTokens(inMemoryUser.fcmToken, inMemoryUser.webToken)
-            sendPush(inMemoryUser.fcmToken, inMemoryUser.webToken)
-            return
-        }
-
-        // 3. Fallback to Firestore lookup if not found in memory
-        fun tryDirectLookup(index: Int) {
-            if (index >= distinctVariations.size) return
-            val docId = distinctVariations[index]
-            firestore.collection("users").document(docId).get().addOnSuccessListener { doc ->
-                val fcmToken = doc.getString("fcmToken") ?: ""
-                val webToken = doc.getString("webToken") ?: ""
-                if (fcmToken.isNotEmpty() || webToken.isNotEmpty()) {
-                    cacheTokens(fcmToken, webToken)
-                    sendPush(fcmToken, webToken)
-                } else {
-                    tryDirectLookup(index + 1)
-                }
-            }.addOnFailureListener {
-                tryDirectLookup(index + 1)
-            }
-        }
-
-        firestore.collection("users").whereIn("phoneNumber", distinctVariations).get().addOnSuccessListener { querySnapshot ->
-            val userDoc = querySnapshot.documents.firstOrNull { 
-                !it.getString("fcmToken").isNullOrEmpty() || !it.getString("webToken").isNullOrEmpty() 
-            }
-            val fcmToken = userDoc?.getString("fcmToken") ?: ""
-            val webToken = userDoc?.getString("webToken") ?: ""
-            
-            if (fcmToken.isNotEmpty() || webToken.isNotEmpty()) {
-                cacheTokens(fcmToken, webToken)
-                sendPush(fcmToken, webToken)
-            } else {
-                tryDirectLookup(0)
-            }
-        }.addOnFailureListener {
-            tryDirectLookup(0)
-        }
+        )
     }
 
     fun formatDuration(seconds: Int): String {
         val mins = seconds / 60
         val secs = seconds % 60
         return String.format("%02d:%02d", mins, secs)
-    }
-
-    private open class SimpleSdpObserver : SdpObserver {
-        override fun onCreateSuccess(desc: SessionDescription?) {}
-        override fun onSetSuccess() {}
-        override fun onCreateFailure(p0: String?) {}
-        override fun onSetFailure(p0: String?) {}
     }
 
     companion object {
@@ -5469,124 +5144,24 @@ class WebRtcEngine private constructor(private val context: Context) {
         const val DEFAULT_CALL_WORKER_URL = "https://lks-dialer-call-notifier.subhojit.workers.dev/call"
         const val DEFAULT_CALL_WORKER_SECRET = "LKS_DIALER_EsA2u7uNJMiE0ZhbtRUnzs7tkZPe4WvJ"
 
-        internal fun buildDefaultGlobalIceServers(): List<PeerConnection.IceServer> = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun4.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
-            PeerConnection.IceServer.builder(
-                listOf(
-                    "turn:a.relay.metered.ca:80",
-                    "turn:a.relay.metered.ca:80?transport=tcp",
-                    "turn:a.relay.metered.ca:443",
-                    "turn:a.relay.metered.ca:443?transport=tcp",
-                    "turns:a.relay.metered.ca:443?transport=tcp"
-                )
-            ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer(),
-            PeerConnection.IceServer.builder(
-                listOf(
-                    "turn:openrelay.metered.ca:80",
-                    "turn:openrelay.metered.ca:443",
-                    "turn:openrelay.metered.ca:443?transport=tcp",
-                    "turns:openrelay.metered.ca:443?transport=tcp"
-                )
-            ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer()
-        )
+        internal fun buildDefaultGlobalIceServers(): List<PeerConnection.IceServer> =
+            IceTurnConfigManager.buildDefaultGlobalIceServers()
 
-        internal fun parseIceServersFromJson(jsonStr: String): List<PeerConnection.IceServer>? {
-            return try {
-                val json = org.json.JSONObject(jsonStr)
-                val serversJson = json.getJSONArray("iceServers")
-                val servers = mutableListOf<PeerConnection.IceServer>()
-                for (i in 0 until serversJson.length()) {
-                    val s = serversJson.getJSONObject(i)
-                    val urls = s.getJSONArray("urls")
-                    val username = if (s.has("username")) s.getString("username") else null
-                    val credential = if (s.has("credential")) s.getString("credential") else null
-                    val urlList = mutableListOf<String>()
-                    for (j in 0 until urls.length()) {
-                        urlList.add(urls.getString(j))
-                    }
-                    if (urlList.isNotEmpty()) {
-                        val builder = PeerConnection.IceServer.builder(urlList)
-                        if (username != null) builder.setUsername(username)
-                        if (credential != null) builder.setPassword(credential)
-                        servers.add(builder.createIceServer())
-                    }
-                }
-                if (servers.isEmpty()) return null
-                // Return Cloudflare TURN + STUN alone when Cloudflare credentials succeed;
-                // ensure at least STUN is present without appending openrelayproject fallback.
-                val hasStun = servers.any { server ->
-                    server.urls.any { it.startsWith("stun:", ignoreCase = true) }
-                }
-                if (hasStun) {
-                    servers
-                } else {
-                    servers + listOf(
-                        PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
-                        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
-                    )
-                }
-            } catch (_: Exception) {
-                null
-            }
-        }
+        internal fun parseIceServersFromJson(jsonStr: String): List<PeerConnection.IceServer>? =
+            IceTurnConfigManager.parseIceServersFromJson(jsonStr)
 
-        internal fun saveCachedIceServers(context: Context, jsonStr: String) {
-            try {
-                val prefs = context.getSharedPreferences("lks_webrtc_cache", Context.MODE_PRIVATE)
-                prefs.edit()
-                    .putString("cached_ice_servers", jsonStr)
-                    .putLong("cached_ice_servers_time", System.currentTimeMillis())
-                    .apply()
-            } catch (_: Exception) {}
-        }
+        internal fun saveCachedIceServers(context: Context, jsonStr: String) =
+            IceTurnConfigManager.saveCachedIceServers(context, jsonStr)
 
-        internal fun loadCachedIceServers(context: Context): List<PeerConnection.IceServer>? {
-            return try {
-                val prefs = context.getSharedPreferences("lks_webrtc_cache", Context.MODE_PRIVATE)
-                val jsonStr = prefs.getString("cached_ice_servers", null) ?: return null
-                val time = prefs.getLong("cached_ice_servers_time", 0L)
-                // Cache valid for 12 hours
-                if (System.currentTimeMillis() - time > 12 * 60 * 60 * 1000L) return null
-                parseIceServersFromJson(jsonStr)
-            } catch (_: Exception) {
-                null
-            }
-        }
+        internal fun loadCachedIceServers(context: Context): List<PeerConnection.IceServer>? =
+            IceTurnConfigManager.loadCachedIceServers(context)
 
-        internal fun fetchFreshIceServersFromWorker(context: Context): List<PeerConnection.IceServer>? {
-            var conn: java.net.HttpURLConnection? = null
-            return try {
-                val workerUrl = getEffectiveWorkerUrl()
-                    .removeSuffix("/").let { if (it.endsWith("/call")) it.dropLast(5) else it }
-                val url = java.net.URL("$workerUrl/turn-credentials")
-                conn = (url.openConnection() as java.net.HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    setRequestProperty("X-Worker-Secret", getEffectiveWorkerSecret())
-                    setRequestProperty("User-Agent", "LKS-Dialer-Android")
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                }
-                if (conn.responseCode == 200) {
-                    val body = conn.inputStream.bufferedReader().readText()
-                    val parsed = parseIceServersFromJson(body)
-                    if (!parsed.isNullOrEmpty()) {
-                        saveCachedIceServers(context, body)
-                        return parsed
-                    }
-                }
-                null
-            } catch (e: Exception) {
-                com.example.util.logging.LksLogger.w("WebRtcEngine", "TURN fetch failed, using cached + global fallback TURN relays: ${e.message}")
-                null
-            } finally {
-                try { conn?.disconnect() } catch (_: Exception) {}
-            }
-        }
+        internal fun fetchFreshIceServersFromWorker(context: Context): List<PeerConnection.IceServer>? =
+            IceTurnConfigManager.fetchFreshIceServersFromWorker(
+                context = context,
+                workerUrlProvider = { getEffectiveWorkerUrl() },
+                workerSecretProvider = { getEffectiveWorkerSecret() }
+            )
 
         fun getEffectiveWorkerUrl(): String {
             val url = try { com.example.BuildConfig.CALL_WORKER_URL.trim() } catch (_: Exception) { "" }

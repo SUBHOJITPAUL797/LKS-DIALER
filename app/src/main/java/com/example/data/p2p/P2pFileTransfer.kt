@@ -129,7 +129,7 @@ class P2pFileTransfer(private val context: Context) {
             if (!engineServers.isNullOrEmpty()) {
                 return engineServers
             }
-            return STATIC_ICE_SERVERS
+            return com.example.webrtc.WebRtcEngine.buildDefaultGlobalIceServers()
         }
     }
 
@@ -178,6 +178,8 @@ class P2pFileTransfer(private val context: Context) {
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            iceCandidatePoolSize = 5
+            pruneTurnPorts = true
         }
 
     // --- Helper: coroutine SdpObserver wrappers ---

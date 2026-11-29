@@ -148,7 +148,8 @@ class GroupCallEngine(
                 withContext(Dispatchers.Main) {
                     val config = buildRtcConfiguration(fresh)
                     peerSessions.values.forEach { session ->
-                        if (session.stage != PeerLinkStage.DISPOSED) {
+                        // Only apply setConfiguration to sessions that haven't published/exchanged TURN relay candidates yet
+                        if (session.stage == PeerLinkStage.INITIALIZING) {
                             try {
                                 val pc = session.peerConnection
                                 if (pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED) {
@@ -216,6 +217,7 @@ class GroupCallEngine(
             val adm = JavaAudioDeviceModule.builder(context)
                 .setUseHardwareAcousticEchoCanceler(isAecSupported)
                 .setUseHardwareNoiseSuppressor(isNsSupported)
+                .setUseLowLatency(true)
                 .createAudioDeviceModule()
             val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
             val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
@@ -748,11 +750,13 @@ class GroupCallEngine(
                 pc.createOffer(object : SdpObserver {
                     override fun onCreateSuccess(desc: SessionDescription?) {
                         if (desc == null || session.stage == PeerLinkStage.DISPOSED) return
-                        pc.setLocalDescription(SimpleSdpObserver(), desc)
+                        val hdSdp = IceTurnConfigManager.preferOpusAndEnableFec(desc.description)
+                        val hdOffer = SessionDescription(desc.type, hdSdp)
+                        pc.setLocalDescription(SimpleSdpObserver(), hdOffer)
                         if (session.stage == PeerLinkStage.INITIALIZING) {
                             session.stage = PeerLinkStage.OFFER_PUBLISHED
                         }
-                        linkRef.update("offerSdp", desc.description)
+                        linkRef.update("offerSdp", hdSdp)
                     }
                     override fun onSetSuccess() {}
                     override fun onCreateFailure(err: String?) {}
@@ -781,8 +785,10 @@ class GroupCallEngine(
                         pc.createAnswer(object : SdpObserver {
                             override fun onCreateSuccess(answerDesc: SessionDescription?) {
                                 if (answerDesc == null || session.stage == PeerLinkStage.DISPOSED) return
-                                pc.setLocalDescription(SimpleSdpObserver(), answerDesc)
-                                linkRef.update("answerSdp", answerDesc.description)
+                                val hdSdp = IceTurnConfigManager.preferOpusAndEnableFec(answerDesc.description)
+                                val hdAnswer = SessionDescription(answerDesc.type, hdSdp)
+                                pc.setLocalDescription(SimpleSdpObserver(), hdAnswer)
+                                linkRef.update("answerSdp", hdSdp)
                             }
                             override fun onSetSuccess() {}
                             override fun onCreateFailure(err: String?) {}
@@ -1282,9 +1288,3 @@ class GroupCallEngine(
     }
 }
 
-private class SimpleSdpObserver : SdpObserver {
-    override fun onCreateSuccess(p0: SessionDescription?) {}
-    override fun onSetSuccess() {}
-    override fun onCreateFailure(p0: String?) {}
-    override fun onSetFailure(p0: String?) {}
-}

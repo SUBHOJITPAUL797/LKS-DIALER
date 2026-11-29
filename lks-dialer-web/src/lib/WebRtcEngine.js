@@ -2,7 +2,7 @@ import { db, messaging } from './firebase';
 import { getToken } from 'firebase/messaging';
 import { 
   collection, doc, setDoc, getDoc, updateDoc, onSnapshot, 
-  query, where, getDocs, addDoc, serverTimestamp 
+  query, where, getDocs, addDoc, serverTimestamp, arrayUnion 
 } from 'firebase/firestore';
 import { callSounds } from './CallSounds';
 import { formatAvatarUrl } from './ImageUtils';
@@ -127,8 +127,27 @@ class WebRtcEngine {
       if (res.ok) {
         const data = await res.json();
         if (data.iceServers && data.iceServers.length > 0) {
-          this.iceServers = { iceServers: data.iceServers, iceCandidatePoolSize: 10 };
-          console.log("✅ Web dynamic TURN servers loaded from Worker:", data.iceServers.length);
+          const cfExtras = [
+            "turn:turn.cloudflare.com:3478?transport=udp",
+            "turn:turn.cloudflare.com:80?transport=udp",
+            "turn:turn.cloudflare.com:3478?transport=tcp",
+            "turn:turn.cloudflare.com:80?transport=tcp",
+            "turns:turn.cloudflare.com:5349?transport=tcp",
+            "turns:turn.cloudflare.com:443?transport=tcp"
+          ];
+          const enriched = data.iceServers.map(s => {
+            const rawUrls = Array.isArray(s.urls) ? [...s.urls] : (s.urls ? [s.urls] : []);
+            if (s.username && s.credential && rawUrls.some(u => String(u).toLowerCase().includes("turn.cloudflare.com"))) {
+              for (const extra of cfExtras) {
+                if (!rawUrls.some(u => String(u).toLowerCase() === extra.toLowerCase())) {
+                  rawUrls.push(extra);
+                }
+              }
+            }
+            return { ...s, urls: rawUrls };
+          });
+          this.iceServers = { iceServers: enriched, iceCandidatePoolSize: 10 };
+          console.log("✅ Web dynamic TURN servers loaded from Worker:", enriched.length);
         }
       }
     } catch (e) {
@@ -423,7 +442,8 @@ class WebRtcEngine {
         if (isCaller && this.activeCallId) {
           try {
             this.peerConnection.restartIce();
-            const offerDescription = await this.peerConnection.createOffer({ iceRestart: true });
+            const rawOffer = await this.peerConnection.createOffer({ iceRestart: true });
+            const offerDescription = { type: rawOffer.type, sdp: this.preferOpusAndEnableFec(rawOffer.sdp) };
             await this.peerConnection.setLocalDescription(offerDescription);
             await updateDoc(doc(db, 'calls', this.activeCallId), {
               offer: { type: offerDescription.type, sdp: offerDescription.sdp },
@@ -777,6 +797,8 @@ class WebRtcEngine {
     this.activeCallId = crypto.randomUUID();
     const callDoc = doc(db, 'calls', this.activeCallId);
     
+    this.processedCandidateSet = new Set();
+    const pendingCallerCands = [];
     this.peerConnection.onicecandidate = (event) => {
       if (event.candidate) {
         addDoc(collection(callDoc, 'candidates'), {
@@ -786,10 +808,14 @@ class WebRtcEngine {
           sdpCandidate: event.candidate.candidate,
           type: 'offerCandidate'
         });
+        const compact = `${event.candidate.sdpMid ?? '0'}|${event.candidate.sdpMLineIndex ?? 0}|${event.candidate.candidate}`;
+        pendingCallerCands.push(compact);
+        updateDoc(callDoc, { callerCandidates: arrayUnion(compact) }).catch(() => {});
       }
     };
 
-    const offerDescription = await this.peerConnection.createOffer();
+    const rawOffer = await this.peerConnection.createOffer();
+    const offerDescription = { type: rawOffer.type, sdp: this.preferOpusAndEnableFec(rawOffer.sdp) };
     await this.peerConnection.setLocalDescription(offerDescription);
 
     const callData = {
@@ -970,6 +996,7 @@ class WebRtcEngine {
     await this.setupLocalStream(callType);
     this.createPeerConnection();
 
+    this.processedCandidateSet = new Set();
     this.peerConnection.onicecandidate = (event) => {
       if (event.candidate) {
         addDoc(collection(callDoc, 'candidates'), {
@@ -979,6 +1006,8 @@ class WebRtcEngine {
           sdpCandidate: event.candidate.candidate,
           type: 'answerCandidate'
         });
+        const compact = `${event.candidate.sdpMid ?? '0'}|${event.candidate.sdpMLineIndex ?? 0}|${event.candidate.candidate}`;
+        updateDoc(callDoc, { calleeCandidates: arrayUnion(compact) }).catch(() => {});
       }
     };
 
@@ -989,7 +1018,8 @@ class WebRtcEngine {
       console.error("No valid offer found to accept the call!");
       return;
     }
-    const answerDescription = await this.peerConnection.createAnswer();
+    const rawAnswer = await this.peerConnection.createAnswer();
+    const answerDescription = { type: rawAnswer.type, sdp: this.preferOpusAndEnableFec(rawAnswer.sdp) };
     await this.peerConnection.setLocalDescription(answerDescription);
 
     await updateDoc(callDoc, {
@@ -1104,11 +1134,78 @@ class WebRtcEngine {
     if (this.onCallStateChange) this.onCallStateChange(null);
   }
 
+  preferOpusAndEnableFec(sdp) {
+    if (!sdp || typeof sdp !== 'string') return sdp;
+    try {
+      const lines = sdp.split(/\r?\n/);
+      let opusPt = null;
+      for (const line of lines) {
+        if (line.toLowerCase().includes('opus/48000') && line.startsWith('a=rtpmap:')) {
+          opusPt = line.substring('a=rtpmap:'.length).split(' ')[0]?.trim();
+          break;
+        }
+      }
+      if (!opusPt) return sdp;
+      const fmtpPrefix = `a=fmtp:${opusPt} `;
+      let foundFmtp = false;
+      const out = [];
+      for (const line of lines) {
+        if (line.startsWith('m=audio ')) {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length > 4 && parts.slice(3).includes(opusPt)) {
+            const header = parts.slice(0, 3);
+            const payloads = [opusPt, ...parts.slice(3).filter(p => p !== opusPt)];
+            out.push([...header, ...payloads].join(' '));
+          } else {
+            out.push(line);
+          }
+        } else if (line.startsWith(fmtpPrefix)) {
+          foundFmtp = true;
+          const existing = line.substring(fmtpPrefix.length)
+            .split(';')
+            .map(s => s.trim())
+            .filter(s => s && !['useinbandfec=', 'usedtx=', 'maxaveragebitrate=', 'maxplaybackrate=', 'sprop-maxcapturerate=', 'stereo=', 'ptime=', 'minptime=', 'maxptime='].some(k => s.startsWith(k)));
+          existing.push('minptime=20', 'ptime=20', 'maxptime=40', 'useinbandfec=1', 'usedtx=0', 'maxaveragebitrate=64000', 'maxplaybackrate=48000', 'sprop-maxcapturerate=48000', 'stereo=0');
+          out.push(fmtpPrefix + existing.join(';'));
+        } else {
+          out.push(line);
+        }
+      }
+      if (!foundFmtp) return sdp;
+      return out.join('\r\n');
+    } catch (_) {
+      return sdp;
+    }
+  }
+
+  ingestCompactCandidates(compactList) {
+    if (!Array.isArray(compactList) || !this.peerConnection) return;
+    if (!this.processedCandidateSet) this.processedCandidateSet = new Set();
+    for (const raw of compactList) {
+      if (!raw || typeof raw !== 'string' || this.processedCandidateSet.has(raw)) continue;
+      const parts = raw.split('|');
+      if (parts.length >= 3) {
+        this.processedCandidateSet.add(raw);
+        const sdpMid = parts[0] || '0';
+        const sdpMLineIndex = parseInt(parts[1], 10) || 0;
+        const candidateStr = parts.slice(2).join('|');
+        try {
+          this.peerConnection.addIceCandidate(new RTCIceCandidate({
+            sdpMid,
+            sdpMLineIndex,
+            candidate: candidateStr
+          })).catch(() => {});
+        } catch (_) {}
+      }
+    }
+  }
+
   async processOfferObj(offerObj) {
     if (!this.activeCallId || !this.peerConnection) return;
     try {
       await this.peerConnection.setRemoteDescription(new RTCSessionDescription(offerObj));
-      const answerDescription = await this.peerConnection.createAnswer();
+      const rawAnswer = await this.peerConnection.createAnswer();
+      const answerDescription = { type: rawAnswer.type, sdp: this.preferOpusAndEnableFec(rawAnswer.sdp) };
       await this.peerConnection.setLocalDescription(answerDescription);
       const callDoc = doc(db, 'calls', this.activeCallId);
       await updateDoc(callDoc, {
@@ -1204,6 +1301,12 @@ class WebRtcEngine {
         if (this.remoteStream) {
           this.remoteStream.getAudioTracks().forEach(t => { t.enabled = true; });
         }
+      }
+
+      // Fast direct candidate ingestion from main Call document (syncs Android REST PATCH TURN candidates)
+      const remoteMainCandidates = isCaller ? data.calleeCandidates : data.callerCandidates;
+      if (Array.isArray(remoteMainCandidates) && remoteMainCandidates.length > 0 && this.peerConnection?.currentRemoteDescription) {
+        this.ingestCompactCandidates(remoteMainCandidates);
       }
 
       // Hold state audio synchronization

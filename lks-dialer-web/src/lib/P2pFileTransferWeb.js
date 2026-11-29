@@ -47,6 +47,26 @@ export class P2pFileTransferWeb {
     this._cancelled = false;
   }
 
+  async getDynamicIceServers() {
+    try {
+      const res = await fetch("https://lks-dialer-call-notifier.subhojit.workers.dev/turn-credentials", {
+        headers: { "X-Worker-Secret": "LKS_DIALER_EsA2u7uNJMiE0ZhbtRUnzs7tkZPe4WvJ" }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.iceServers && data.iceServers.length > 0) {
+          return {
+            iceServers: data.iceServers,
+            iceCandidatePoolSize: 10,
+            bundlePolicy: 'max-bundle',
+            rtcpMuxPolicy: 'require'
+          };
+        }
+      }
+    } catch (_) {}
+    return ICE_SERVERS;
+  }
+
   // ─── SENDER: Initiate P2P transfer ────────────────────────────────────────────
   /**
    * Returns true if P2P transfer succeeded, false if caller should use relay fallback.
@@ -68,7 +88,8 @@ export class P2pFileTransferWeb {
 
         onProgress && onProgress({ percent: 0, mbTransferred: 0, totalMb: (totalBytes / 1048576).toFixed(1), speedMbps: '0', status: 'CONNECTING', mode: 'P2P', isIncoming: false, messageId: sessionId, fileName });
 
-        this.pc = new RTCPeerConnection(ICE_SERVERS);
+        const rtcConfig = await this.getDynamicIceServers();
+        this.pc = new RTCPeerConnection(rtcConfig);
 
         this.pc.onicecandidate = (event) => {
           if (!event.candidate) return;
@@ -322,7 +343,8 @@ export class P2pFileTransferWeb {
 
       onProgress && onProgress({ percent: 0, mbTransferred: 0, totalMb: (totalBytes / 1048576).toFixed(1), speedMbps: '0', status: 'CONNECTING', mode: 'P2P', isIncoming: true, messageId: sessionId, fileName });
 
-      this.pc = new RTCPeerConnection(ICE_SERVERS);
+      const rtcConfig = await this.getDynamicIceServers();
+      this.pc = new RTCPeerConnection(rtcConfig);
 
       this.pc.onicecandidate = (event) => {
         if (!event.candidate) return;
