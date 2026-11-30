@@ -18,8 +18,8 @@ android {
     applicationId = "com.subhojit.lksdialer.app"
     minSdk = 24
     targetSdk = 35
-    versionCode = 249
-    versionName = "2.9.91"
+    versionCode = 250
+    versionName = "2.9.92"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
