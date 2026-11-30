@@ -21,6 +21,10 @@ function App() {
   const [currentUser, setCurrentUser] = useState(null);
   const [activeCall, setActiveCall] = useState(null);
   const [incomingCall, setIncomingCall] = useState(null);
+  const incomingCallRef = React.useRef(null);
+  useEffect(() => {
+    incomingCallRef.current = incomingCall;
+  }, [incomingCall]);
   const [activeTab, setActiveTab] = useState('dialer'); // 'recents', 'contacts', 'chats', 'dialer', 'profile'
   const [activeConversation, setActiveConversation] = useState(null); // { phoneNumber, contactName, profilePicUrl }
   const [unreadChatCount, setUnreadChatCount] = useState(0);
@@ -96,9 +100,9 @@ function App() {
             });
           }).catch(() => {});
         }
-        setIncomingCall(prev => (prev && prev.id === callData.id) ? null : prev);
+        setIncomingCall(prev => (prev && (!callData.id || prev.id === callData.id)) ? null : prev);
         setActiveCall(prev => {
-          if (!prev || prev.id !== callData.id) return prev;
+          if (!prev || (callData.id && prev.id !== callData.id)) return prev;
           if (prev.status === 'CALLING' || prev.status === 'RINGING' || !prev.answeredAt) {
             return null;
           }
@@ -108,16 +112,19 @@ function App() {
         return;
       }
 
-      const isMeCaller = callData.callerNumber === webRtcEngine.currentUser?.phoneNumber;
+      const isMeCaller = callData.callerNumber === webRtcEngine.currentUser?.phoneNumber || webRtcEngine.activeCallId === callData.id;
       
       if (!isMeCaller && (callData.status === 'CALLING' || callData.status === 'RINGING')) {
-        setIncomingCall(callData);
+        setIncomingCall(prev => ({ ...(prev || {}), ...callData }));
 
         // Check for pending auto-answer from notification action
         if (window.__autoAnswerCallId === callData.id) {
           delete window.__autoAnswerCallId;
           setTimeout(() => {
-            handleAcceptCall();
+            const c = incomingCallRef.current || callData;
+            if (c) {
+              webRtcEngine.acceptCall(c.id, c.offer, c.callType).then(() => setIncomingCall(null)).catch(() => {});
+            }
           }, 400);
         }
 
@@ -170,7 +177,7 @@ function App() {
           }).catch(() => {});
         }
         setIncomingCall(null);
-        setActiveCall(callData);
+        setActiveCall(prev => ({ ...(prev || {}), ...callData }));
       }
     };
 
@@ -186,8 +193,9 @@ function App() {
               webRtcEngine.declineCall(data.callId);
               setIncomingCall(null);
             } else if (action === 'answer') {
-              if (incomingCall && incomingCall.id === data.callId) {
-                handleAcceptCall();
+              const curr = incomingCallRef.current;
+              if (curr && curr.id === data.callId) {
+                webRtcEngine.acceptCall(curr.id, curr.offer, curr.callType).then(() => setIncomingCall(null)).catch(() => {});
               } else {
                 window.__autoAnswerCallId = data.callId;
               }
@@ -230,7 +238,7 @@ function App() {
         navigator.serviceWorker.removeEventListener('message', swMsgHandler);
       }
     };
-  }, [incomingCall]);
+  }, []);
 
   const handleLogout = () => {
     localStorage.removeItem('lksDialerUser');

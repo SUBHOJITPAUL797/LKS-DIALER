@@ -359,11 +359,78 @@ class CallMessagingService : FirebaseMessagingService() {
                     return
                 }
 
-                // Call Collision / Call Waiting Guard:
-                // If user is already on an active or ringing/calling call with someone else, auto-reject with 'busy'
+                // 1. Telecom Call Glare / Simultaneous Call Collision Resolution:
+                // If User A and User B call each other at the exact same moment, our device is in CALLING/RINGING
+                // state as an outgoing caller to the same peer who is now calling us.
+                // Never reject a simultaneous call from the SAME peer with "User Busy"!
+                // Apply deterministic RFC 3261 / WebRTC tie-breaker on normalized digits so one call wins and both connect immediately.
                 val activeCall = engineState.activeCall
                 val activeStatus = engineState.callStatus
+                val isSimultaneousGlareWithSamePeer = activeCall != null &&
+                    activeCall.callId != callId &&
+                    engineState.isCaller &&
+                    (activeStatus == com.example.data.model.CallStatus.CALLING || activeStatus == com.example.data.model.CallStatus.RINGING) &&
+                    rawCallerNumber.isNotBlank() &&
+                    com.example.util.ContactsHelper.numbersMatch(activeCall.calleeNumber, rawCallerNumber)
+
+                if (isSimultaneousGlareWithSamePeer) {
+                    val myClean = engine.getEffectivePhoneNumber().replace(Regex("[^0-9]"), "").takeLast(10)
+                    val peerClean = rawCallerNumber.replace(Regex("[^0-9]"), "").takeLast(10)
+                    val weWinAsCaller = if (myClean != peerClean) myClean > peerClean else (activeCall!!.callId > callId)
+                    Log.i("FCM", "⚡ Simultaneous Call Glare in FCM between my=$myClean and peer=$peerClean (weWinAsCaller=$weWinAsCaller)")
+                    if (weWinAsCaller) {
+                        // We win the tie-breaker as Caller: keep our outgoing call alive and silently mark their duplicate call doc as merged
+                        com.example.webrtc.WebRtcEngine.markCallTerminated(callId)
+                        try {
+                            com.google.firebase.firestore.FirebaseFirestore.getInstance()
+                                .collection("calls").document(callId)
+                                .set(
+                                    mapOf(
+                                        "status" to com.example.data.model.CallStatus.DECLINED.name,
+                                        "reason" to "glare_merged",
+                                        "endedAt" to System.currentTimeMillis()
+                                    ),
+                                    com.google.firebase.firestore.SetOptions.merge()
+                                )
+                        } catch (_: Exception) {}
+                        try {
+                            if (wakeLock?.isHeld == true) wakeLock.release()
+                        } catch (_: Exception) {}
+                        return
+                    } else {
+                        // We yield the tie-breaker as Callee: silently cancel our outgoing call and auto-answer their incoming call immediately!
+                        engine.cacheIncomingCallMeta(
+                            callId = callId,
+                            callerNumber = rawCallerNumber,
+                            callerName = rawIncomingName.ifBlank { activeCall?.calleeName },
+                            callType = callType,
+                            callerFcmToken = remoteMessage.data["callerFcmToken"],
+                            callerWebToken = remoteMessage.data["callerWebToken"]
+                        )
+                        if (offerSdp.isNotBlank()) {
+                            engine.cacheIncomingOffer(callId, offerSdp)
+                        }
+                        if (callerCandidates.isNotBlank()) {
+                            engine.addCandidatesFromPush(callerCandidates)
+                        }
+                        engine.resolveGlareByYieldingAndAutoAnswering(
+                            losingOutgoingCallId = activeCall!!.callId,
+                            winningIncomingCallId = callId,
+                            callerName = rawIncomingName.ifBlank { activeCall.calleeName },
+                            callerNumber = rawCallerNumber,
+                            callTypeStr = callType
+                        )
+                        try {
+                            if (wakeLock?.isHeld == true) wakeLock.release()
+                        } catch (_: Exception) {}
+                        return
+                    }
+                }
+
+                // 2. Third-Party Call Collision / Call Waiting Guard:
+                // If user is already on an active or ringing/calling call with SOMEONE ELSE, auto-reject with 'busy'
                 val isUserBusy = activeCall != null && activeCall.callId != callId &&
+                    !isSimultaneousGlareWithSamePeer &&
                     (activeStatus == com.example.data.model.CallStatus.ANSWERED ||
                      activeStatus == com.example.data.model.CallStatus.CALLING ||
                      activeStatus == com.example.data.model.CallStatus.RINGING)

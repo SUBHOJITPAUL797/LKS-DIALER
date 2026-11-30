@@ -194,10 +194,10 @@ internal object IceTurnConfigManager {
             }
         }
 
-        // 2. Configure Opus fmtp for crystal-clear HD voice:
-        // - useinbandfec=1: Forward Error Correction reconstructs lost packets on mobile networks without distortion
+        // 2. Configure Opus fmtp for crystal-clear HD voice & long-distance resilience:
+        // - useinbandfec=1 & packetlossperc=15: Pre-primes Opus LBRR Forward Error Correction so long-distance packet drops are reconstructed before voice breaks
         // - usedtx=0: Disable Discontinuous Transmission so quiet consonant syllables are NEVER clipped or robotic
-        // - ptime=20;minptime=20;maxptime=40: Standard 20ms frame pacing prevents 100pkt/s mobile radio congestion
+        // - ptime=20;minptime=20;maxptime=60: Standard 20ms frame pacing with adaptive 40-60ms coalescing on high-RTT links
         // - maxaveragebitrate=64000;maxplaybackrate=48000: Full-band 48kHz HD Voice clarity
         var fmtpFound = false
         for (i in lines.indices) {
@@ -207,13 +207,15 @@ internal object IceTurnConfigManager {
                 var newLine = line
                     .replace("usedtx=1", "usedtx=0")
                     .replace("minptime=10", "minptime=20")
-                    .replace("maxptime=20", "maxptime=40")
+                    .replace("maxptime=20", "maxptime=60")
+                    .replace("maxptime=40", "maxptime=60")
                 if (!newLine.contains("useinbandfec=")) newLine += ";useinbandfec=1"
+                if (!newLine.contains("packetlossperc=")) newLine += ";packetlossperc=15"
                 if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=64000"
                 if (!newLine.contains("maxplaybackrate=")) newLine += ";maxplaybackrate=48000"
                 if (!newLine.contains("ptime=")) newLine += ";ptime=20"
                 if (!newLine.contains("minptime=")) newLine += ";minptime=20"
-                if (!newLine.contains("maxptime=")) newLine += ";maxptime=40"
+                if (!newLine.contains("maxptime=")) newLine += ";maxptime=60"
                 if (!newLine.contains("usedtx=")) newLine += ";usedtx=0"
                 if (!newLine.contains("stereo=")) newLine += ";stereo=0;sprop-stereo=0"
                 if (!newLine.contains("cbr=")) newLine += ";cbr=0"
@@ -227,7 +229,7 @@ internal object IceTurnConfigManager {
                 if (lines[i].startsWith("a=rtpmap:$opusPayloadType")) {
                     lines.add(
                         i + 1,
-                        "a=fmtp:$opusPayloadType minptime=20;ptime=20;maxptime=40;useinbandfec=1;maxaveragebitrate=64000;maxplaybackrate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
+                        "a=fmtp:$opusPayloadType minptime=20;ptime=20;maxptime=60;useinbandfec=1;packetlossperc=15;maxaveragebitrate=64000;maxplaybackrate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
                     )
                     break
                 }

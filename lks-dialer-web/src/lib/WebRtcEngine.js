@@ -312,9 +312,12 @@ class WebRtcEngine {
     }
 
     const audioConstraints = {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true
+      echoCancellation: { ideal: true },
+      noiseSuppression: { ideal: true },
+      autoGainControl: { ideal: true },
+      channelCount: { ideal: 1 },
+      sampleRate: { ideal: 48000 },
+      sampleSize: { ideal: 16 }
     };
 
     let stream = null;
@@ -415,6 +418,7 @@ class WebRtcEngine {
     this.localStream?.getTracks().forEach((track) => {
       this.peerConnection.addTrack(track, this.localStream);
     });
+    this.configureAudioSenderForHdVoice();
 
     this.peerConnection.ontrack = (event) => {
       if (event.streams && event.streams[0]) {
@@ -436,27 +440,155 @@ class WebRtcEngine {
     };
 
     this.peerConnection.oniceconnectionstatechange = async () => {
-      if (this.peerConnection.iceConnectionState === 'disconnected' || this.peerConnection.iceConnectionState === 'failed') {
-        if (this.onCallStateChange) this.onCallStateChange({ status: "Reconnecting..." });
-        
-        if (isCaller && this.activeCallId) {
-          try {
-            this.peerConnection.restartIce();
-            const rawOffer = await this.peerConnection.createOffer({ iceRestart: true });
-            const offerDescription = { type: rawOffer.type, sdp: this.preferOpusAndEnableFec(rawOffer.sdp) };
-            await this.peerConnection.setLocalDescription(offerDescription);
-            await updateDoc(doc(db, 'calls', this.activeCallId), {
-              offer: { type: offerDescription.type, sdp: offerDescription.sdp },
-              offerSdp: offerDescription.sdp
-            });
-          } catch (e) {
-            console.error("ICE Restart failed:", e);
+      if (!this.peerConnection) return;
+      const iceState = this.peerConnection.iceConnectionState;
+      if (iceState === 'disconnected' || iceState === 'failed') {
+        if (this.onCallStateChange) this.onCallStateChange({ id: this.activeCallId, connectionStatusText: "Reconnecting..." });
+        if (this.activeCallId) {
+          if (isCaller) {
+            await this.triggerCallerIceRestart(this.activeCallId);
+          } else {
+            try {
+              await updateDoc(doc(db, 'calls', this.activeCallId), {
+                iceRestartRequested: Date.now()
+              });
+            } catch (e) {
+              console.warn("Callee ICE restart request failed:", e);
+            }
           }
         }
-      } else if (this.peerConnection.iceConnectionState === 'connected') {
-        if (this.onCallStateChange) this.onCallStateChange({ status: "ANSWERED" });
+      } else if (iceState === 'connected' || iceState === 'completed') {
+        this.startQualityMonitor(isCaller);
+        if (this.onCallStateChange) this.onCallStateChange({ id: this.activeCallId, status: "ANSWERED", connectionStatusText: "" });
       }
     };
+  }
+
+  configureAudioSenderForHdVoice(networkBars = 4) {
+    try {
+      const senders = this.peerConnection?.getSenders?.() || [];
+      const audioSender = senders.find(s => s.track && s.track.kind === 'audio');
+      if (!audioSender || typeof audioSender.getParameters !== 'function') return;
+      const params = audioSender.getParameters();
+      if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
+        const targetBitrate = networkBars >= 4 ? 64000 : (networkBars === 3 ? 48000 : (networkBars === 2 ? 32000 : 22000));
+        if (params.encodings[0].maxBitrate !== targetBitrate) {
+          params.encodings[0].maxBitrate = targetBitrate;
+          audioSender.setParameters(params).catch(() => {});
+        }
+      }
+    } catch (_) {}
+  }
+
+  startQualityMonitor(isCaller = true) {
+    if (this.qualityMonitorInterval) {
+      clearInterval(this.qualityMonitorInterval);
+      this.qualityMonitorInterval = null;
+    }
+    this.prevInboundPacketsReceived = 0;
+    this.prevInboundPacketsLost = 0;
+    this.prevInboundBytesReceived = 0;
+    this.zeroInboundBytesStreak = 0;
+
+    this.qualityMonitorInterval = setInterval(async () => {
+      if (!this.peerConnection || !this.activeCallId) {
+        clearInterval(this.qualityMonitorInterval);
+        this.qualityMonitorInterval = null;
+        return;
+      }
+      try {
+        const stats = await this.peerConnection.getStats();
+        let rttMs = 0;
+        let packetsReceived = 0;
+        let packetsLost = 0;
+        let bytesReceived = 0;
+
+        stats.forEach((report) => {
+          if (report.type === 'candidate-pair' && report.state === 'succeeded' && typeof report.currentRoundTripTime === 'number') {
+            rttMs = Math.round(report.currentRoundTripTime * 1000);
+          } else if (report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+            packetsReceived += Number(report.packetsReceived || 0);
+            packetsLost += Math.max(0, Number(report.packetsLost || 0));
+            bytesReceived += Number(report.bytesReceived || 0);
+          }
+        });
+
+        const deltaRecv = Math.max(0, packetsReceived - (this.prevInboundPacketsReceived || 0));
+        const deltaLost = Math.max(0, packetsLost - (this.prevInboundPacketsLost || 0));
+        const deltaBytes = Math.max(0, bytesReceived - (this.prevInboundBytesReceived || 0));
+
+        this.prevInboundPacketsReceived = packetsReceived;
+        this.prevInboundPacketsLost = packetsLost;
+        this.prevInboundBytesReceived = bytesReceived;
+
+        const deltaTotal = deltaRecv + deltaLost;
+        const lossPercent = deltaTotal >= 5 ? (deltaLost * 100) / deltaTotal : 0;
+
+        let bars = 4;
+        if ((rttMs > 0 && rttMs > 450) || lossPercent > 8) bars = 1;
+        else if ((rttMs > 0 && rttMs > 280) || lossPercent > 4) bars = 2;
+        else if ((rttMs > 0 && rttMs > 150) || lossPercent > 1.5) bars = 3;
+
+        const isVideo = this.activeCallType === 'VIDEO';
+        const badge = bars >= 4 ? (isVideo ? 'HD Video' : 'HD Audio') : (bars === 3 ? 'Good' : 'Weak Network');
+
+        this.configureAudioSenderForHdVoice(bars);
+
+        // 4-second Dead-Air Watchdog (2 consecutive 2s ticks with 0 inbound bytes while active and not on hold)
+        if (this.callStatus === 'ANSWERED' && !this.isOnHold && !this.isCallHeld) {
+          if (bytesReceived > 0 && deltaBytes === 0) {
+            this.zeroInboundBytesStreak = (this.zeroInboundBytesStreak || 0) + 1;
+            if (this.zeroInboundBytesStreak === 2 && this.activeCallId) {
+              this.zeroInboundBytesStreak = 0;
+              console.warn('[WebRtcEngine] Dead-air detected for 4s — triggering seamless ICE restart');
+              if (isCaller) {
+                this.triggerCallerIceRestart(this.activeCallId);
+              } else {
+                updateDoc(doc(db, 'calls', this.activeCallId), { iceRestartRequested: Date.now() }).catch(() => {});
+              }
+            }
+          } else if (deltaBytes > 0) {
+            this.zeroInboundBytesStreak = 0;
+          }
+        }
+
+        if (this.onCallQualityChange) {
+          this.onCallQualityChange({
+            bars,
+            rttMs,
+            lossPercent: Math.round(lossPercent * 10) / 10,
+            badge
+          });
+        }
+      } catch (_) {}
+    }, 2000);
+  }
+
+  async triggerCallerIceRestart(callId) {
+    if (!this.peerConnection || !callId || this.activeCallId !== callId) return;
+    const now = Date.now();
+    if (this.lastIceRestartTriggerMs && (now - this.lastIceRestartTriggerMs) < 1500) return;
+    this.lastIceRestartTriggerMs = now;
+    try {
+      this.hasProcessedAnswer = false;
+      this.localGatheredCandidates = [];
+      this.peerConnection.restartIce();
+      const rawOffer = await this.peerConnection.createOffer({ iceRestart: true });
+      const offerDescription = { type: rawOffer.type, sdp: this.preferOpusAndEnableFec(rawOffer.sdp) };
+      await this.peerConnection.setLocalDescription(offerDescription);
+      const callRef = doc(db, 'calls', callId);
+      await updateDoc(callRef, {
+        offer: { type: offerDescription.type, sdp: offerDescription.sdp },
+        offerSdp: offerDescription.sdp
+      });
+      if (this.activePeerTarget) {
+        this.triggerPushNotification(this.activePeerTarget, this.activeCallType || 'AUDIO', callId, 'call_offer', {
+          offerSdp: offerDescription.sdp
+        });
+      }
+    } catch (e) {
+      console.error("ICE Restart failed:", e);
+    }
   }
 
   async lookupUser(phoneNumber) {
@@ -795,10 +927,13 @@ class WebRtcEngine {
     this.createPeerConnection(true);
 
     this.activeCallId = crypto.randomUUID();
+    this.activeCallType = callType;
+    this.activePeerTarget = callee;
+    this.callStatus = 'CALLING';
     const callDoc = doc(db, 'calls', this.activeCallId);
     
     this.processedCandidateSet = new Set();
-    const pendingCallerCands = [];
+    this.localGatheredCandidates = [];
     this.peerConnection.onicecandidate = (event) => {
       if (event.candidate) {
         addDoc(collection(callDoc, 'candidates'), {
@@ -809,7 +944,7 @@ class WebRtcEngine {
           type: 'offerCandidate'
         });
         const compact = `${event.candidate.sdpMid ?? '0'}|${event.candidate.sdpMLineIndex ?? 0}|${event.candidate.candidate}`;
-        pendingCallerCands.push(compact);
+        this.localGatheredCandidates.push(compact);
         updateDoc(callDoc, { callerCandidates: arrayUnion(compact) }).catch(() => {});
       }
     };
@@ -817,6 +952,14 @@ class WebRtcEngine {
     const rawOffer = await this.peerConnection.createOffer();
     const offerDescription = { type: rawOffer.type, sdp: this.preferOpusAndEnableFec(rawOffer.sdp) };
     await this.peerConnection.setLocalDescription(offerDescription);
+
+    // Wait up to 120ms for initial TURN relay / srflx candidates so Android receives them in the first push & doc write
+    let waitedMs = 0;
+    while (waitedMs < 120 && !this.localGatheredCandidates.some(c => c.includes('typ relay'))) {
+      await new Promise(r => setTimeout(r, 20));
+      waitedMs += 20;
+    }
+    const prioritizedCallerCands = this.prioritizeCandidates(this.localGatheredCandidates).slice(0, 12);
 
     const callData = {
       callId: this.activeCallId,
@@ -830,13 +973,20 @@ class WebRtcEngine {
       status: "CALLING",
       offer: { type: offerDescription.type, sdp: offerDescription.sdp },
       offerSdp: offerDescription.sdp,
+      callerCandidates: prioritizedCallerCands,
       callerFcmToken: this.currentUser?.fcmToken || "",
       callerWebToken: this.currentUser?.webToken || "",
       calleeFcmToken: callee.fcmToken || "",
       calleeWebToken: callee.webToken || "",
+      callerTuneTitle: callee.callerTuneTitle || "",
+      callerTuneUrl: callee.callerTuneUrl || "",
       createdAt: Date.now(),
       timestamp: serverTimestamp() // Keeping this just in case, but Android uses createdAt
     };
+
+    if (this.onCallStateChange) {
+      this.onCallStateChange({ id: this.activeCallId, ...callData, connectionStatusText: "Calling..." });
+    }
 
     await setDoc(callDoc, callData);
     
@@ -844,8 +994,32 @@ class WebRtcEngine {
     callSounds.startConnectingTone();
     callSounds.prepareCallerTune(callee.callerTuneAudioBase64, callee.callerTuneUrl, callee.callerTuneStartMs || 0);
 
-    // Trigger Push Notification via Cloudflare Worker
-    this.triggerPushNotification(callee, callType, this.activeCallId);
+    // Trigger Push Notification via Cloudflare Worker with in-band offerSdp + initial candidates
+    const initialCandsStr = prioritizedCallerCands
+      .filter(c => c.includes('typ relay') || c.includes('typ srflx'))
+      .slice(0, 8)
+      .join(';;;');
+    this.triggerPushNotification(callee, callType, this.activeCallId, "incoming_call", {
+      offerSdp: offerDescription.sdp,
+      candidates: initialCandsStr || undefined
+    });
+
+    // Follow-up TURN relay candidate push watcher (at 350ms and 950ms) so Android on mobile data gets late TURN allocations
+    const currentCallIdForCands = this.activeCallId;
+    const sentPushCands = new Set(prioritizedCallerCands.filter(c => c.includes('typ relay') || c.includes('typ srflx')));
+    for (const delayMs of [350, 950]) {
+      setTimeout(() => {
+        if (this.activeCallId !== currentCallIdForCands) return;
+        const freshImportant = this.prioritizeCandidates(this.localGatheredCandidates)
+          .filter(c => (c.includes('typ relay') || c.includes('typ srflx')) && !sentPushCands.has(c));
+        if (freshImportant.length > 0) {
+          freshImportant.forEach(c => sentPushCands.add(c));
+          this.triggerPushNotification(callee, callType, currentCallIdForCands, "call_candidates", {
+            candidates: freshImportant.slice(0, 10).join(';;;')
+          });
+        }
+      }, delayMs);
+    }
 
     // Fallback RINGING after 3500ms so caller sees feedback if FCM is delayed
     const _optimisticCallId = this.activeCallId;
@@ -853,7 +1027,7 @@ class WebRtcEngine {
       if (this.callStatus === 'CALLING' && this.activeCallId === _optimisticCallId) {
         console.log('[WebRtcEngine] Fallback RINGING: Callee acknowledgment delayed, switching to RINGING');
         updateDoc(callDoc, { status: 'RINGING' }).catch(() => {});
-        if (this.onCallStateChange) this.onCallStateChange({ status: 'RINGING', connectionStatusText: 'Ringing...' });
+        if (this.onCallStateChange) this.onCallStateChange({ id: _optimisticCallId, status: 'RINGING', connectionStatusText: 'Ringing...' });
         this.callStatus = 'RINGING';
         callSounds.onCallRinging(callee.callerTuneAudioBase64, callee.callerTuneUrl, callee.callerTuneStartMs || 0);
       }
@@ -865,22 +1039,41 @@ class WebRtcEngine {
     return this.activeCallId;
   }
 
-  async triggerPushNotification(callee, callType, callId, notificationType = "incoming_call") {
+  prioritizeCandidates(list) {
+    if (!Array.isArray(list)) return [];
+    return [...list].sort((a, b) => {
+      const score = (c) => c.includes('typ relay') ? 0 : (c.includes('typ srflx') ? 1 : 2);
+      return score(a) - score(b);
+    });
+  }
+
+  async triggerPushNotification(callee, callType, callId, notificationType = "incoming_call", extra = {}) {
     try {
       const url = "https://lks-dialer-call-notifier.subhojit.workers.dev/call";
+      const payload = { 
+        token: callee?.fcmToken || null, // Android FCM Token
+        webToken: callee?.webToken || null, // Web FCM Token
+        callType: callType || "AUDIO", 
+        callId, 
+        callerName: this.currentUser?.displayName || "Unknown",
+        callerNumber: this.currentUser?.phoneNumber || "",
+        callerProfilePic: (this.currentUser?.profilePictureUrl && this.currentUser.profilePictureUrl.startsWith('http')) ? this.currentUser.profilePictureUrl : "",
+        callerFcmToken: this.currentUser?.fcmToken || "",
+        callerWebToken: this.currentUser?.webToken || "",
+        type: notificationType
+      };
+      if (extra.offerSdp && extra.offerSdp.length < 3400) payload.offerSdp = extra.offerSdp;
+      if (extra.answerSdp && extra.answerSdp.length < 3400) payload.answerSdp = extra.answerSdp;
+      if (extra.candidates && extra.candidates.length < 1500) payload.candidates = extra.candidates;
+      if (extra.callerTuneTitle) payload.callerTuneTitle = extra.callerTuneTitle;
+      if (extra.callerTuneUrl) payload.callerTuneUrl = extra.callerTuneUrl;
+      if (extra.callerTuneStartMs > 0) payload.callerTuneStartMs = extra.callerTuneStartMs;
+      if (extra.reason) payload.reason = extra.reason;
+
       await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Worker-Secret": "LKS_DIALER_EsA2u7uNJMiE0ZhbtRUnzs7tkZPe4WvJ" },
-        body: JSON.stringify({ 
-          token: callee.fcmToken || null, // Android FCM Token
-          webToken: callee.webToken || null, // Web FCM Token
-          callType, 
-          callId, 
-          callerName: this.currentUser?.displayName || "Unknown",
-          callerNumber: this.currentUser?.phoneNumber || "",
-          callerProfilePic: this.currentUser?.profilePictureUrl || "",
-          type: notificationType
-        })
+        body: JSON.stringify(payload)
       });
     } catch (e) {
       console.error("Failed to send push notification:", e);
@@ -888,6 +1081,10 @@ class WebRtcEngine {
   }
 
   listenForIncomingCalls() {
+    if (this.incomingCallsUnsub) {
+      try { this.incomingCallsUnsub(); } catch (_) {}
+      this.incomingCallsUnsub = null;
+    }
     if (!this.currentUser || !this.currentUser.phoneNumber) return;
     const phone = this.currentUser.phoneNumber;
     const variations = [phone];
@@ -909,7 +1106,7 @@ class WebRtcEngine {
       where('status', 'in', ['CALLING', 'RINGING'])
     );
     
-    onSnapshot(q, (snapshot) => {
+    this.incomingCallsUnsub = onSnapshot(q, (snapshot) => {
       snapshot.docChanges().forEach(change => {
         if (change.type === 'added' || change.type === 'modified') {
           const data = change.doc.data();
@@ -919,6 +1116,65 @@ class WebRtcEngine {
             updateDoc(change.doc.ref, { status: 'DECLINED', endedAt: Date.now() }).catch(() => {});
             return;
           }
+
+          // 1. Telecom Call Glare / Simultaneous Call Collision Resolution:
+          // If Web User A and Peer User B call each other at the exact same moment, resolve deterministically
+          // using normalized 10-digit tie-breaker and auto-connect the winning call immediately!
+          if (this.activeCallId && this.activeCallId !== change.doc.id && (this.callStatus === 'CALLING' || this.callStatus === 'RINGING')) {
+            const currentPeerNumber = this.activePeerTarget?.phoneNumber || "";
+            if (currentPeerNumber && data.callerNumber && numbersMatch(currentPeerNumber, data.callerNumber)) {
+              const myClean = (this.currentUser?.phoneNumber || "").replace(/[^0-9]/g, '').slice(-10);
+              const peerClean = String(data.callerNumber || "").replace(/[^0-9]/g, '').slice(-10);
+              const weWinAsCaller = myClean !== peerClean ? (myClean > peerClean) : (this.activeCallId > change.doc.id);
+              console.log(`⚡ [WebRtcEngine] Call Glare detected between ${myClean} and ${peerClean} (weWinAsCaller=${weWinAsCaller})`);
+              if (weWinAsCaller) {
+                // We win as Caller: keep our outgoing call alive and retire peer's duplicate incoming call doc
+                updateDoc(change.doc.ref, { status: 'DECLINED', reason: 'glare_merged', endedAt: Date.now() }).catch(() => {});
+                return;
+              } else {
+                // We yield as Callee: retire our losing outgoing call and auto-answer peer's incoming call immediately!
+                const losingCallId = this.activeCallId;
+                updateDoc(doc(db, 'calls', losingCallId), { status: 'ENDED', reason: 'glare_merged', endedAt: Date.now() }).catch(() => {});
+                this.cleanupSilentForGlare();
+                const incomingOffer = data.offer || (data.offerSdp ? { type: 'offer', sdp: data.offerSdp } : null);
+                if (this.onCallStateChange) {
+                  this.onCallStateChange({ id: change.doc.id, ...data, status: 'ANSWERED', connectionStatusText: 'Connecting...' });
+                }
+                this.acceptCall(change.doc.id, incomingOffer, data.callType || 'AUDIO').catch(err => {
+                  console.error('[WebRtcEngine] Glare auto-answer failed:', err);
+                });
+                return;
+              }
+            } else {
+              // 2. Third-party call while already on an active or outgoing call with someone else -> auto-reject with 'busy'
+              console.log('[WebRtcEngine] User is busy on another call — auto-rejecting third-party call:', change.doc.id);
+              updateDoc(change.doc.ref, { status: 'DECLINED', reason: 'busy', endedAt: Date.now() }).catch(() => {});
+              if (data.callerFcmToken || data.callerWebToken) {
+                this.triggerPushNotification(
+                  { fcmToken: data.callerFcmToken || "", webToken: data.callerWebToken || "" },
+                  data.callType || "AUDIO",
+                  change.doc.id,
+                  "call_declined",
+                  { reason: "busy" }
+                );
+              }
+              return;
+            }
+          } else if (this.activeCallId && this.activeCallId !== change.doc.id && this.callStatus === 'ANSWERED') {
+            // Already in a connected call with someone -> auto-reject new incoming call with 'busy'
+            updateDoc(change.doc.ref, { status: 'DECLINED', reason: 'busy', endedAt: Date.now() }).catch(() => {});
+            if (data.callerFcmToken || data.callerWebToken) {
+              this.triggerPushNotification(
+                { fcmToken: data.callerFcmToken || "", webToken: data.callerWebToken || "" },
+                data.callType || "AUDIO",
+                change.doc.id,
+                "call_declined",
+                { reason: "busy" }
+              );
+            }
+            return;
+          }
+
           // Update status to RINGING to notify caller, including callee's Caller Tune if configured
           if (data.status === 'CALLING') {
             const ringUpdates = { status: 'RINGING' };
@@ -930,10 +1186,26 @@ class WebRtcEngine {
             if (this.currentUser?.callerTuneStartMs !== undefined) ringUpdates.callerTuneStartMs = this.currentUser.callerTuneStartMs;
             if (this.currentUser?.callerTuneEndMs !== undefined) ringUpdates.callerTuneEndMs = this.currentUser.callerTuneEndMs;
             updateDoc(change.doc.ref, ringUpdates);
+
+            // Also send instant FCM 'call_ringing' push to Android caller (<150ms ringing feedback)
+            if (data.callerFcmToken || data.callerWebToken) {
+              this.triggerPushNotification(
+                { fcmToken: data.callerFcmToken || "", webToken: data.callerWebToken || "" },
+                data.callType || "AUDIO",
+                change.doc.id,
+                "call_ringing",
+                {
+                  callerTuneTitle: this.currentUser?.callerTuneTitle || undefined,
+                  callerTuneUrl: this.currentUser?.callerTuneUrl || undefined,
+                  callerTuneStartMs: this.currentUser?.callerTuneStartMs || 0
+                }
+              );
+            }
           }
           if (this.onCallStateChange) this.onCallStateChange({ id: change.doc.id, ...data });
         } else if (change.type === 'removed') {
           // Call doc fell out of CALLING/RINGING query (status changed) → call was ended by caller
+          if (this.activeCallId === change.doc.id) return;
           console.log('[WebRtcEngine] Call removed from incoming query (caller ended):', change.doc.id);
           callSounds.stopRingbackTone();
           if (this.onCallStateChange) this.onCallStateChange({ id: change.doc.id, status: 'REMOVED' });
@@ -942,8 +1214,26 @@ class WebRtcEngine {
     });
   }
 
+  async resolvePeerTokens(phoneNumber, fcmHint = "", webHint = "") {
+    if (fcmHint || webHint) return { phoneNumber, fcmToken: fcmHint, webToken: webHint };
+    if (!phoneNumber) return { phoneNumber: "", fcmToken: "", webToken: "" };
+    const cached = this.userCache?.[phoneNumber];
+    if (cached && (cached.fcmToken || cached.webToken)) return cached;
+    try {
+      const user = await this.lookupUser(phoneNumber);
+      if (user) {
+        if (!this.userCache) this.userCache = {};
+        this.userCache[phoneNumber] = user;
+        return user;
+      }
+    } catch (_) {}
+    return { phoneNumber, fcmToken: "", webToken: "" };
+  }
+
   async acceptCall(callId, offer, callType) {
     this.activeCallId = callId;
+    this.activeCallType = callType || 'AUDIO';
+    this.callStatus = 'ANSWERED';
     callSounds.stopRingbackTone();
     const callDoc = doc(db, 'calls', callId);
 
@@ -953,40 +1243,34 @@ class WebRtcEngine {
       answeredAt: Date.now()
     }).catch(e => console.warn("Initial answered status update:", e));
 
-    // Send instant FCM answer push notification to caller (<200ms)
-    (async () => {
-      try {
-        const snap = await getDoc(callDoc);
-        const data = snap.data();
-        if (data && data.callerNumber) {
-          const targetUser = {
-            phoneNumber: data.callerNumber,
-            fcmToken: data.callerFcmToken || "",
-            webToken: data.callerWebToken || ""
-          };
-          if (!targetUser.fcmToken && !targetUser.webToken) {
-            const callerUser = await this.lookupUser(data.callerNumber);
-            if (callerUser) {
-              targetUser.fcmToken = callerUser.fcmToken || "";
-              targetUser.webToken = callerUser.webToken || "";
-            }
-          }
-          if (targetUser.fcmToken || targetUser.webToken) {
-            this.triggerPushNotification(targetUser, callType, callId, 'call_answered');
-          }
-        }
-      } catch (e) {
-        console.warn("Failed to send call_answered push from web:", e);
-      }
-    })();
+    let callDocData = null;
+    try {
+      const snap = await getDoc(callDoc);
+      callDocData = snap.data() || null;
+    } catch (_) {}
 
-    let offerObj = offer;
+    let targetCaller = null;
+    if (callDocData?.callerNumber) {
+      targetCaller = await this.resolvePeerTokens(
+        callDocData.callerNumber,
+        callDocData.callerFcmToken,
+        callDocData.callerWebToken
+      );
+      this.activePeerTarget = targetCaller;
+      // 0ms fast-ack push so caller stops ringback tone immediately while Web prepares media tracks
+      if (targetCaller.fcmToken || targetCaller.webToken) {
+        this.triggerPushNotification(targetCaller, callType, callId, 'call_answered');
+      }
+    }
+
+    let offerObj = offer || (callDocData?.offerSdp ? { type: 'offer', sdp: callDocData.offerSdp } : callDocData?.offer);
     if (!offerObj) {
       for (let attempt = 0; attempt < 12; attempt++) {
         const snap = await getDoc(callDoc);
         const data = snap.data();
-        if (data && data.offerSdp) {
-          offerObj = { type: 'offer', sdp: data.offerSdp };
+        if (data && (data.offerSdp || data.offer)) {
+          callDocData = data;
+          offerObj = data.offer || { type: 'offer', sdp: data.offerSdp };
           break;
         }
         await new Promise(r => setTimeout(r, 250));
@@ -994,9 +1278,10 @@ class WebRtcEngine {
     }
     
     await this.setupLocalStream(callType);
-    this.createPeerConnection();
+    this.createPeerConnection(false);
 
     this.processedCandidateSet = new Set();
+    this.localGatheredCandidates = [];
     this.peerConnection.onicecandidate = (event) => {
       if (event.candidate) {
         addDoc(collection(callDoc, 'candidates'), {
@@ -1007,6 +1292,7 @@ class WebRtcEngine {
           type: 'answerCandidate'
         });
         const compact = `${event.candidate.sdpMid ?? '0'}|${event.candidate.sdpMLineIndex ?? 0}|${event.candidate.candidate}`;
+        this.localGatheredCandidates.push(compact);
         updateDoc(callDoc, { calleeCandidates: arrayUnion(compact) }).catch(() => {});
       }
     };
@@ -1014,6 +1300,9 @@ class WebRtcEngine {
     if (offerObj) {
       await this.peerConnection.setRemoteDescription(new RTCSessionDescription(offerObj));
       this.hasProcessedOffer = true;
+      if (Array.isArray(callDocData?.callerCandidates) && callDocData.callerCandidates.length > 0) {
+        this.ingestCompactCandidates(callDocData.callerCandidates);
+      }
     } else {
       console.error("No valid offer found to accept the call!");
       return;
@@ -1022,12 +1311,51 @@ class WebRtcEngine {
     const answerDescription = { type: rawAnswer.type, sdp: this.preferOpusAndEnableFec(rawAnswer.sdp) };
     await this.peerConnection.setLocalDescription(answerDescription);
 
-    await updateDoc(callDoc, {
+    // Wait up to 140ms for TURN relay (`typ relay`) candidates so Android caller gets answerSdp + TURN candidates in one atomic push
+    let waitedMs = 0;
+    while (waitedMs < 140 && !this.localGatheredCandidates.some(c => c.includes('typ relay'))) {
+      await new Promise(r => setTimeout(r, 20));
+      waitedMs += 20;
+    }
+    const prioritizedCalleeCands = this.prioritizeCandidates(this.localGatheredCandidates).slice(0, 12);
+
+    const answerUpdate = {
       answer: { type: answerDescription.type, sdp: answerDescription.sdp },
       answerSdp: answerDescription.sdp,
       status: "ANSWERED",
       answeredAt: Date.now()
-    });
+    };
+    if (prioritizedCalleeCands.length > 0) {
+      answerUpdate.calleeCandidates = arrayUnion(...prioritizedCalleeCands);
+    }
+    await updateDoc(callDoc, answerUpdate);
+
+    // Send in-band answerSdp + prioritized TURN/srflx candidates push to Android caller (<200ms cross-network connect)
+    if (targetCaller && (targetCaller.fcmToken || targetCaller.webToken)) {
+      const candsStr = prioritizedCalleeCands
+        .filter(c => c.includes('typ relay') || c.includes('typ srflx'))
+        .slice(0, 10)
+        .join(';;;');
+      this.triggerPushNotification(targetCaller, callType, callId, 'call_answered', {
+        answerSdp: answerDescription.sdp,
+        candidates: candsStr || undefined
+      });
+      // Follow-up TURN relay push at 400ms if relay allocation completed after 140ms
+      const activeIdForAnswer = callId;
+      const hadRelayInitially = prioritizedCalleeCands.some(c => c.includes('typ relay'));
+      setTimeout(() => {
+        if (this.activeCallId !== activeIdForAnswer) return;
+        const relayAndSrflx = this.prioritizeCandidates(this.localGatheredCandidates)
+          .filter(c => c.includes('typ relay') || c.includes('typ srflx'))
+          .slice(0, 10);
+        if (!hadRelayInitially && relayAndSrflx.some(c => c.includes('typ relay'))) {
+          this.triggerPushNotification(targetCaller, callType, activeIdForAnswer, 'call_answered', {
+            answerSdp: answerDescription.sdp,
+            candidates: relayAndSrflx.join(';;;')
+          });
+        }
+      }, 400);
+    }
 
     if (this.remoteStream) {
       this.remoteStream.getAudioTracks().forEach(t => { t.enabled = true; });
@@ -1053,43 +1381,30 @@ class WebRtcEngine {
         console.warn('Failed to update call status:', e);
       });
 
-      // Background push notification
+      // Background push notification to the OTHER party (whether Web was caller or callee)
       (async () => {
         try {
           const callSnap = await getDoc(callDocRef);
           const callData = callSnap.data();
-          if (callData?.calleeNumber) {
-            const calleeNum = callData.calleeNumber;
-            const cachedUser = this.userCache?.[calleeNum];
-            if (cachedUser) {
-              this.triggerPushNotification(cachedUser, callData.callType, callId, 'cancel_call');
-              if (isUnanswered) {
-                this.triggerPushNotification(cachedUser, callData.callType, callId, 'missed_call');
-              }
-            } else {
-              const variations = [calleeNum];
-              const clean = calleeNum.replace(/[^0-9]/g, '');
-              if (clean) {
-                variations.push(clean);
-                if (clean.length > 10) variations.push(clean.slice(-10));
-                if (!calleeNum.startsWith('+')) variations.push('+' + calleeNum);
-              }
-              const distinctVariations = Array.from(new Set(variations)).slice(0, 10);
-              const userQ = query(collection(db, 'users'), where('phoneNumber', 'in', distinctVariations));
-              const userSnap = await getDocs(userQ);
-              if (!userSnap.empty) {
-                const calleeData = userSnap.docs[0].data();
-                if (!this.userCache) this.userCache = {};
-                this.userCache[calleeNum] = calleeData;
-                this.triggerPushNotification(calleeData, callData.callType, callId, 'cancel_call');
-                if (isUnanswered) {
-                  this.triggerPushNotification(calleeData, callData.callType, callId, 'missed_call');
-                }
+          if (!callData) return;
+          const myPhone = this.currentUser?.phoneNumber || "";
+          const isCaller = Boolean(myPhone && (callData.callerNumber === myPhone || numbersMatch(callData.callerNumber, myPhone)));
+          const otherNum = isCaller ? callData.calleeNumber : callData.callerNumber;
+          const otherFcm = isCaller ? callData.calleeFcmToken : callData.callerFcmToken;
+          const otherWeb = isCaller ? callData.calleeWebToken : callData.callerWebToken;
+          if (otherNum) {
+            const targetUser = await this.resolvePeerTokens(otherNum, otherFcm, otherWeb);
+            if (targetUser.fcmToken || targetUser.webToken) {
+              if (isCaller && isUnanswered) {
+                this.triggerPushNotification(targetUser, callData.callType, callId, 'cancel_call');
+                this.triggerPushNotification(targetUser, callData.callType, callId, 'missed_call');
+              } else {
+                this.triggerPushNotification(targetUser, callData.callType, callId, 'call_ended');
               }
             }
           }
         } catch (e) {
-          console.warn('Failed to send cancel/missed push:', e);
+          console.warn('Failed to send end/cancel/missed push:', e);
         }
       })();
     }
@@ -1100,14 +1415,36 @@ class WebRtcEngine {
     callSounds.playCallEndedTone();
     this.cleanup();
     if (callId) {
-      updateDoc(doc(db, 'calls', callId), { status: 'DECLINED', endedAt: Date.now() }).catch(() => {});
+      const callDocRef = doc(db, 'calls', callId);
+      updateDoc(callDocRef, { status: 'DECLINED', endedAt: Date.now() }).catch(() => {});
+      (async () => {
+        try {
+          const snap = await getDoc(callDocRef);
+          const data = snap.data();
+          if (data?.callerNumber) {
+            const targetCaller = await this.resolvePeerTokens(
+              data.callerNumber,
+              data.callerFcmToken,
+              data.callerWebToken
+            );
+            if (targetCaller.fcmToken || targetCaller.webToken) {
+              this.triggerPushNotification(targetCaller, data.callType || 'AUDIO', callId, 'call_declined');
+            }
+          }
+        } catch (_) {}
+      })();
     }
   }
 
   cleanup() {
     callSounds.resetAll();
     this.isOnHold = false;
+    this.isCallHeld = false;
     this.callStatus = 'IDLE';
+    if (this.qualityMonitorInterval) {
+      clearInterval(this.qualityMonitorInterval);
+      this.qualityMonitorInterval = null;
+    }
     if (this.activeCallPollingInterval) {
       clearInterval(this.activeCallPollingInterval);
       this.activeCallPollingInterval = null;
@@ -1132,6 +1469,32 @@ class WebRtcEngine {
     this.pendingOffer = null;
     this.onVideoUpgradeFailed = null;
     if (this.onCallStateChange) this.onCallStateChange(null);
+  }
+
+  cleanupSilentForGlare() {
+    callSounds.stopRingbackTone();
+    if (this.qualityMonitorInterval) {
+      clearInterval(this.qualityMonitorInterval);
+      this.qualityMonitorInterval = null;
+    }
+    if (this.activeCallPollingInterval) {
+      clearInterval(this.activeCallPollingInterval);
+      this.activeCallPollingInterval = null;
+    }
+    if (this.peerConnection) {
+      try { this.peerConnection.close(); } catch (_) {}
+      this.peerConnection = null;
+    }
+    if (this.localStream) {
+      this.localStream.getTracks().forEach(t => t.stop());
+      this.localStream = null;
+    }
+    this.activeCallId = null;
+    this.callUnsubscribers.forEach(unsub => { try { unsub(); } catch (_) {} });
+    this.callUnsubscribers = [];
+    this.hasProcessedAnswer = false;
+    this.hasProcessedOffer = false;
+    this.lastProcessedAnswerSdp = null;
   }
 
   preferOpusAndEnableFec(sdp) {
@@ -1164,8 +1527,8 @@ class WebRtcEngine {
           const existing = line.substring(fmtpPrefix.length)
             .split(';')
             .map(s => s.trim())
-            .filter(s => s && !['useinbandfec=', 'usedtx=', 'maxaveragebitrate=', 'maxplaybackrate=', 'sprop-maxcapturerate=', 'stereo=', 'ptime=', 'minptime=', 'maxptime='].some(k => s.startsWith(k)));
-          existing.push('minptime=20', 'ptime=20', 'maxptime=40', 'useinbandfec=1', 'usedtx=0', 'maxaveragebitrate=64000', 'maxplaybackrate=48000', 'sprop-maxcapturerate=48000', 'stereo=0');
+            .filter(s => s && !['useinbandfec=', 'packetlossperc=', 'usedtx=', 'maxaveragebitrate=', 'maxplaybackrate=', 'sprop-maxcapturerate=', 'stereo=', 'ptime=', 'minptime=', 'maxptime='].some(k => s.startsWith(k)));
+          existing.push('minptime=20', 'ptime=20', 'maxptime=60', 'useinbandfec=1', 'packetlossperc=15', 'usedtx=0', 'maxaveragebitrate=64000', 'maxplaybackrate=48000', 'sprop-maxcapturerate=48000', 'stereo=0');
           out.push(fmtpPrefix + existing.join(';'));
         } else {
           out.push(line);
@@ -1293,10 +1656,19 @@ class WebRtcEngine {
         }
       }
 
+      // ICE Restart Requested by Peer (e.g., Android callee switched networks mid-call)
+      if (isCaller && data.iceRestartRequested && data.iceRestartRequested > (this.lastProcessedIceRestartTs || 0)) {
+        this.lastProcessedIceRestartTs = data.iceRestartRequested;
+        console.log("[WebRtcEngine] Peer requested ICE restart — initiating IceRestart as Web caller");
+        this.triggerCallerIceRestart(snapshot.id);
+      }
+
       if (isCaller && data.status === 'RINGING') {
+        this.callStatus = 'RINGING';
         callSounds.onCallRinging(data.callerTuneAudioBase64, data.callerTuneUrl, data.callerTuneStartMs || 0);
       }
       if (isCaller && data.status === 'ANSWERED') {
+        this.callStatus = 'ANSWERED';
         callSounds.stopRingbackTone();
         if (this.remoteStream) {
           this.remoteStream.getAudioTracks().forEach(t => { t.enabled = true; });
@@ -1353,13 +1725,17 @@ class WebRtcEngine {
                 this.hasProcessedAnswer = true;
                 this.lastProcessedAnswerSdp = answerObj.sdp;
                 callSounds.stopRingbackTone();
-                this.peerConnection.setRemoteDescription(new RTCSessionDescription(answerObj))
+                await this.peerConnection.setRemoteDescription(new RTCSessionDescription(answerObj))
                   .catch(err => console.error("Error setting remote answer from poll:", err));
+                if (Array.isArray(d.calleeCandidates) && d.calleeCandidates.length > 0) {
+                  this.ingestCompactCandidates(d.calleeCandidates);
+                }
                 if (this.remoteStream) {
                   this.remoteStream.getAudioTracks().forEach(t => { t.enabled = true; });
                 }
               }
               if (d.status === 'ANSWERED') {
+                this.callStatus = 'ANSWERED';
                 callSounds.stopRingbackTone();
                 if (this.remoteStream) {
                   this.remoteStream.getAudioTracks().forEach(t => { t.enabled = true; });
@@ -1494,7 +1870,8 @@ class WebRtcEngine {
     if (!this.activeCallId) return;
     this.didIRequestVideoUpgrade = true;
     await updateDoc(doc(db, 'calls', this.activeCallId), {
-      videoUpgradeStatus: 'REQUESTED'
+      videoUpgradeStatus: 'REQUESTED',
+      videoUpgradeRequestedBy: this.currentUser?.phoneNumber || ""
     });
   }
 
@@ -1568,7 +1945,8 @@ class WebRtcEngine {
           this.lastProcessedAnswerSdp = callData.answerSdp;
         }
 
-        const offerDescription = await this.peerConnection.createOffer();
+        const rawOffer = await this.peerConnection.createOffer();
+        const offerDescription = { type: rawOffer.type, sdp: this.preferOpusAndEnableFec(rawOffer.sdp) };
         await this.peerConnection.setLocalDescription(offerDescription);
         
         await updateDoc(doc(db, 'calls', this.activeCallId), {
@@ -1577,6 +1955,11 @@ class WebRtcEngine {
           callType: 'VIDEO',
           videoUpgradeStatus: null // reset
         });
+        if (this.activePeerTarget) {
+          this.triggerPushNotification(this.activePeerTarget, 'VIDEO', this.activeCallId, 'call_offer', {
+            offerSdp: offerDescription.sdp
+          });
+        }
       } else {
         // If callee, wait for the new offer, setRemoteDescription, createAnswer
         // This is handled in listenToActiveCall where it checks offerSdp change

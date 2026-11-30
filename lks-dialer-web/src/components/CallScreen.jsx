@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { 
   Mic, MicOff, Video, VideoOff, PhoneOff, SwitchCamera, 
-  Headphones, Volume2, Check, X, Grid, Pause, Play, Sparkles
+  Headphones, Volume2, Check, X, Grid, Pause, Play, Sparkles, Music
 } from 'lucide-react';
 import { webRtcEngine } from '../lib/WebRtcEngine';
 import { formatAvatarUrl } from '../lib/ImageUtils';
@@ -26,6 +26,13 @@ export default function CallScreen({ callData, onEndCall }) {
   const [showDtmfKeypad, setShowDtmfKeypad] = useState(false);
   const [durationStr, setDurationStr] = useState("");
   const [isHeld, setIsHeld] = useState(false);
+  const [isSwapped, setIsSwapped] = useState(false);
+  const [callQuality, setCallQuality] = useState({
+    bars: 4,
+    rttMs: 0,
+    lossPercent: 0,
+    badge: callData.callType === 'VIDEO' ? 'HD Video' : 'HD Audio'
+  });
 
   const isVideoCall = callData.callType === 'VIDEO';
 
@@ -37,13 +44,16 @@ export default function CallScreen({ callData, onEndCall }) {
 
   useEffect(() => {
     let interval = null;
-    if (callData.status === 'ANSWERED' && callData.answeredAt) {
-      interval = setInterval(() => {
-        const diffInSeconds = Math.floor((Date.now() - callData.answeredAt) / 1000);
+    if (callData.status === 'ANSWERED') {
+      const startTime = callData.answeredAt || Date.now();
+      const tick = () => {
+        const diffInSeconds = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
         const mins = Math.floor(diffInSeconds / 60).toString().padStart(2, '0');
         const secs = (diffInSeconds % 60).toString().padStart(2, '0');
         setDurationStr(`${mins}:${secs}`);
-      }, 1000);
+      };
+      tick();
+      interval = setInterval(tick, 1000);
     } else {
       setDurationStr("");
     }
@@ -52,59 +62,76 @@ export default function CallScreen({ callData, onEndCall }) {
     };
   }, [callData.status, callData.answeredAt]);
 
+  const attachStreamsToRefs = useCallback(() => {
+    const mainEl = remoteVideoRef.current;
+    const pipEl = localVideoRef.current;
+    if (!isVideoCall) {
+      if (mainEl && webRtcEngine.remoteStream) {
+        if (mainEl.srcObject !== webRtcEngine.remoteStream) {
+          mainEl.srcObject = webRtcEngine.remoteStream;
+        }
+        mainEl.play?.().catch(() => {});
+      }
+      return;
+    }
+    const mainStream = isSwapped ? webRtcEngine.localStream : webRtcEngine.remoteStream;
+    const pipStream = isSwapped ? webRtcEngine.remoteStream : webRtcEngine.localStream;
+    if (mainEl && mainStream) {
+      if (mainEl.srcObject !== mainStream) mainEl.srcObject = mainStream;
+      mainEl.muted = isSwapped;
+      mainEl.play?.().catch(() => {});
+    }
+    if (pipEl && pipStream) {
+      if (pipEl.srcObject !== pipStream) pipEl.srcObject = pipStream;
+      pipEl.muted = !isSwapped;
+      pipEl.play?.().catch(() => {});
+    }
+  }, [isVideoCall, isSwapped]);
+
   const remoteVideoRefCb = useCallback((el) => {
     remoteVideoRef.current = el;
-    if (el && webRtcEngine.remoteStream) {
-      el.srcObject = webRtcEngine.remoteStream;
-      el.play?.().catch(() => {});
-    }
-  }, []);
+    attachStreamsToRefs();
+  }, [attachStreamsToRefs]);
 
   const localVideoRefCb = useCallback((el) => {
     localVideoRef.current = el;
-    if (el && webRtcEngine.localStream) {
-      el.srcObject = webRtcEngine.localStream;
-    }
-  }, []);
+    attachStreamsToRefs();
+  }, [attachStreamsToRefs]);
 
   useEffect(() => {
-    webRtcEngine.onLocalStream = (stream) => {
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream;
-      }
+    attachStreamsToRefs();
+  }, [attachStreamsToRefs]);
+
+  useEffect(() => {
+    webRtcEngine.onLocalStream = () => {
+      attachStreamsToRefs();
     };
-    webRtcEngine.onRemoteStream = (stream) => {
-      if (remoteVideoRef.current) {
-        remoteVideoRef.current.srcObject = null;
-        remoteVideoRef.current.srcObject = stream;
-        remoteVideoRef.current.play?.().catch(() => {});
-      }
+    webRtcEngine.onRemoteStream = () => {
+      attachStreamsToRefs();
+    };
+    webRtcEngine.onCallQualityChange = (q) => {
+      if (q) setCallQuality(q);
     };
 
-    if (webRtcEngine.localStream && localVideoRef.current) {
-      localVideoRef.current.srcObject = webRtcEngine.localStream;
-    }
-    if (webRtcEngine.remoteStream && remoteVideoRef.current) {
-      remoteVideoRef.current.srcObject = webRtcEngine.remoteStream;
-      remoteVideoRef.current.play?.().catch(() => {});
-    }
+    attachStreamsToRefs();
 
     webRtcEngine.onVideoUpgradeRequested = () => setVideoUpgradeRequested(true);
     webRtcEngine.onVideoUpgradeDeclined = () => {
       setUpgradeNotice("Video upgrade was declined by the other party.");
       setTimeout(() => setUpgradeNotice(""), 4500);
     };
-    webRtcEngine.onVideoUpgradeFailed = (errMsg) => {
+    webRtcEngine.onVideoUpgradeFailed = () => {
       setUpgradeNotice("📷 Camera not detected or permission denied. Continued as audio call.");
       setTimeout(() => setUpgradeNotice(""), 5000);
     };
 
     return () => {
+      webRtcEngine.onCallQualityChange = null;
       webRtcEngine.onVideoUpgradeRequested = null;
       webRtcEngine.onVideoUpgradeDeclined = null;
       webRtcEngine.onVideoUpgradeFailed = null;
     };
-  }, []);
+  }, [attachStreamsToRefs]);
 
   // Fetch and monitor audio output devices (Headphones, Bluetooth, Speakers)
   const refreshAudioOutputs = useCallback(async () => {
@@ -134,9 +161,10 @@ export default function CallScreen({ callData, onEndCall }) {
   const selectAudioDevice = async (deviceId) => {
     setSelectedDeviceId(deviceId);
     setShowDeviceModal(false);
-    if (remoteVideoRef.current && typeof remoteVideoRef.current.setSinkId === 'function') {
+    const audioTarget = isSwapped ? localVideoRef.current : remoteVideoRef.current;
+    if (audioTarget && typeof audioTarget.setSinkId === 'function') {
       try {
-        await remoteVideoRef.current.setSinkId(deviceId);
+        await audioTarget.setSinkId(deviceId);
       } catch (e) {
         console.error("Error setting sink id:", e);
       }
@@ -173,12 +201,28 @@ export default function CallScreen({ callData, onEndCall }) {
     webRtcEngine.sendDtmf(digit);
   };
 
-  const isMeCaller = callData.callerNumber === webRtcEngine.currentUser?.phoneNumber;
-  const peerName = isMeCaller ? (callData.calleeName || 'User') : (callData.callerName || 'Caller');
+  const myPhone = webRtcEngine.currentUser?.phoneNumber || '';
+  const isMeCaller = callData.callerNumber === myPhone;
+  const peerName = isMeCaller ? (callData.calleeName || callData.calleeNumber || 'User') : (callData.callerName || callData.callerNumber || 'Caller');
   const peerPhone = isMeCaller ? (callData.calleeNumber || '') : (callData.callerNumber || '');
   const rawAvatar = isMeCaller ? callData.calleeProfilePic : callData.callerProfilePic;
   const peerAvatar = formatAvatarUrl(rawAvatar);
   const isAnswered = callData.status === 'ANSWERED';
+  const isReconnecting = callData.connectionStatusText === 'Reconnecting...';
+  const heldByMe = isHeld && (!callData.heldBy || callData.heldBy === myPhone);
+
+  const qualityColor = callQuality.bars >= 4
+    ? '#00E676'
+    : (callQuality.bars === 3 ? '#FFB300' : '#EF4444');
+  const qualityText = isReconnecting
+    ? 'Reconnecting...'
+    : (callQuality.badge || (isVideoCall ? 'HD Video' : 'HD Audio'));
+
+  const statusLabel = isReconnecting
+    ? 'Reconnecting...'
+    : (isAnswered
+      ? (durationStr || '00:00')
+      : (callData.connectionStatusText || (callData.status === 'RINGING' ? 'Ringing...' : 'Calling...')));
 
   return (
     <div className="liquid-glass-bg" style={{ position: 'relative', height: '100%', width: '100%', overflow: 'hidden' }}>
@@ -216,7 +260,8 @@ export default function CallScreen({ callData, onEndCall }) {
           autoPlay
           playsInline
           style={{
-            width: '100%', height: '100%', objectFit: 'cover'
+            width: '100%', height: '100%', objectFit: 'cover',
+            transform: isSwapped && webRtcEngine.isFrontCamera ? 'scaleX(-1)' : 'none'
           }}
         />
       ) : (
@@ -226,25 +271,78 @@ export default function CallScreen({ callData, onEndCall }) {
         />
       )}
 
-      {/* Local Video (Floating Picture-in-Picture) */}
+      {/* Video Call Top Header Overlay (Matching Android ActiveVideoCallScreen) */}
       {isVideoCall && (
         <div style={{
-          position: 'absolute', top: '24px', right: '24px',
-          width: '124px', height: '170px', borderRadius: '16px',
-          overflow: 'hidden', border: '1.5px solid rgba(255, 255, 255, 0.3)',
-          boxShadow: '0 12px 30px rgba(0,0,0,0.6)', zIndex: 30,
-          background: '#0B0F19'
+          position: 'absolute', top: 0, left: 0, right: 0,
+          background: 'linear-gradient(180deg, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0.4) 65%, transparent 100%)',
+          padding: '18px 20px 28px 20px',
+          display: 'flex', flexDirection: 'column', alignItems: 'center',
+          zIndex: 25, pointerEvents: 'none'
         }}>
+          <div style={{
+            fontSize: '19px', fontWeight: '900', color: '#fff',
+            textShadow: '0 2px 8px rgba(0,0,0,0.75)', marginBottom: '6px'
+          }}>
+            {peerName}
+          </div>
+          <div style={{
+            display: 'flex', alignItems: 'center', gap: '8px',
+            backgroundColor: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(12px)',
+            padding: '4px 12px', borderRadius: '999px',
+            border: '1px solid rgba(255,255,255,0.18)'
+          }}>
+            <span style={{
+              fontFamily: 'monospace', fontWeight: '800', fontSize: '13px',
+              color: isHeld ? '#FFB300' : '#00E676'
+            }}>
+              {isHeld ? (heldByMe ? 'ON HOLD (YOU)' : `ON HOLD BY ${peerName.toUpperCase()}`) : statusLabel}
+            </span>
+            {isAnswered && !isHeld && (
+              <>
+                <span style={{ color: 'rgba(255,255,255,0.3)' }}>•</span>
+                <span style={{
+                  display: 'inline-flex', alignItems: 'center', gap: '5px',
+                  fontSize: '11px', fontWeight: '800', color: qualityColor
+                }}>
+                  <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: qualityColor }} />
+                  {qualityText}
+                  {callQuality.rttMs > 0 ? ` (${callQuality.rttMs}ms)` : ''}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Local Video (Floating Picture-in-Picture with Tap-to-Swap) */}
+      {isVideoCall && (
+        <div
+          onClick={() => setIsSwapped(prev => !prev)}
+          title="Tap to swap main & PiP video"
+          style={{
+            position: 'absolute', top: '82px', right: '20px',
+            width: '124px', height: '170px', borderRadius: '18px',
+            overflow: 'hidden', border: '1.5px solid rgba(255, 255, 255, 0.35)',
+            boxShadow: '0 12px 30px rgba(0,0,0,0.65)', zIndex: 30,
+            background: '#0B0F19', cursor: 'pointer'
+          }}
+        >
           <video
             ref={localVideoRefCb}
             autoPlay
             playsInline
-            muted
-            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+            style={{
+              width: '100%', height: '100%', objectFit: 'cover',
+              transform: !isSwapped && webRtcEngine.isFrontCamera ? 'scaleX(-1)' : 'none'
+            }}
           />
           <button
             type="button"
-            onClick={() => webRtcEngine.switchCamera()}
+            onClick={(e) => {
+              e.stopPropagation();
+              webRtcEngine.switchCamera();
+            }}
             style={{
               position: 'absolute', bottom: '6px', right: '6px',
               width: '28px', height: '28px', borderRadius: '50%',
@@ -267,7 +365,7 @@ export default function CallScreen({ callData, onEndCall }) {
           padding: '24px', zIndex: 10
         }}>
           {/* Avatar with Pulsing Halo Waves */}
-          <div style={{ position: 'relative', width: '144px', height: '144px', marginBottom: '32px' }}>
+          <div style={{ position: 'relative', width: '144px', height: '144px', marginBottom: '28px' }}>
             {isAnswered && !isHeld && (
               <>
                 <div className="pulsing-halo-ring" />
@@ -304,7 +402,7 @@ export default function CallScreen({ callData, onEndCall }) {
 
           {/* Peer Name & Phone */}
           <h2 style={{ 
-            fontSize: '36px', fontWeight: '900', marginBottom: '6px', 
+            fontSize: '34px', fontWeight: '900', marginBottom: '4px', 
             color: '#FFFFFF', textAlign: 'center', letterSpacing: '0.5px',
             textShadow: '0 2px 12px rgba(0,0,0,0.6)'
           }}>
@@ -312,30 +410,107 @@ export default function CallScreen({ callData, onEndCall }) {
           </h2>
 
           {peerPhone && (
-            <div style={{ fontSize: '15px', fontWeight: '600', color: 'rgba(255, 255, 255, 0.7)', marginBottom: '16px' }}>
+            <div style={{ fontSize: '15px', fontWeight: '600', color: 'rgba(255, 255, 255, 0.7)', marginBottom: '14px' }}>
               {peerPhone}
             </div>
           )}
 
-          {/* Status & Duration Pill */}
+          {/* Status & Duration + HD Quality Row (Matching Android ActiveAudioCallScreen) */}
           {isHeld ? (
             <div className="on-hold-pulse" style={{ 
-              padding: '8px 22px', backgroundColor: 'rgba(255, 179, 0, 0.25)', 
+              padding: '8px 22px', backgroundColor: 'rgba(255, 179, 0, 0.22)', 
               color: '#FFB300', border: '1.5px solid #FFB300',
-              borderRadius: '9999px', fontWeight: '900', fontSize: '14px', letterSpacing: '1px',
+              borderRadius: '9999px', fontWeight: '900', fontSize: '13px', letterSpacing: '1px',
               display: 'flex', alignItems: 'center', gap: '8px', backdropFilter: 'blur(16px)'
             }}>
-              <Pause size={16} /> ON HOLD
+              <Pause size={15} />
+              <span>{heldByMe ? 'CALL ON HOLD (TAP PLAY TO RESUME)' : `ON HOLD BY ${peerName.toUpperCase()}`}</span>
             </div>
           ) : (
-            <div className="liquid-glass-chip" style={{ 
-              padding: '8px 22px', fontWeight: '800', fontSize: '14px', letterSpacing: '1.5px',
-              boxShadow: '0 6px 18px rgba(0,0,0,0.3)', display: 'flex', alignItems: 'center', gap: '8px'
-            }}>
-              {isAnswered && (
-                <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#00E676', display: 'inline-block' }} />
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
+                <div className="liquid-glass-chip" style={{ 
+                  padding: '7px 18px', fontWeight: '800', fontSize: '14px', letterSpacing: '1.2px',
+                  boxShadow: '0 6px 18px rgba(0,0,0,0.3)', display: 'flex', alignItems: 'center', gap: '8px',
+                  fontFamily: isAnswered ? 'monospace' : 'inherit'
+                }}>
+                  {isAnswered && (
+                    <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#00E676', display: 'inline-block' }} />
+                  )}
+                  <span>{statusLabel}</span>
+                </div>
+
+                {isAnswered && (
+                  <>
+                    {/* Network Quality & 48kHz HD Audio Badge */}
+                    <div style={{
+                      padding: '6px 12px',
+                      borderRadius: '14px',
+                      backgroundColor: `${qualityColor}26`,
+                      border: `1px solid ${qualityColor}73`,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px'
+                    }}>
+                      <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: qualityColor }} />
+                      <span style={{ fontFamily: 'monospace', fontWeight: '800', fontSize: '11px', color: qualityColor }}>
+                        {qualityText}{callQuality.rttMs > 0 ? ` • ${callQuality.rttMs}ms` : ''}
+                      </span>
+                    </div>
+
+                    {/* Voice Focus (48kHz Opus FEC) Badge */}
+                    <div style={{
+                      padding: '6px 10px',
+                      borderRadius: '14px',
+                      backgroundColor: 'rgba(0, 230, 118, 0.16)',
+                      border: '1px solid rgba(0, 230, 118, 0.35)',
+                      fontFamily: 'monospace',
+                      fontWeight: '800',
+                      fontSize: '10px',
+                      color: '#00E676'
+                    }}>
+                      {isHeadphoneActive() ? 'Voice Focus (HD)' : 'Voice Focus (SPK)'}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Active Caller Tune Banner while ringing */}
+              {!isAnswered && isMeCaller && callData.callerTuneTitle && (
+                <div style={{
+                  marginTop: '6px',
+                  padding: '6px 14px',
+                  borderRadius: '999px',
+                  backgroundColor: 'rgba(103, 80, 164, 0.35)',
+                  border: '1px solid rgba(208, 188, 255, 0.45)',
+                  color: '#EADDFF',
+                  fontSize: '12px',
+                  fontWeight: '700',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  backdropFilter: 'blur(12px)'
+                }}>
+                  <Music size={13} color="#D0BCFF" />
+                  <span>Playing Caller Tune: {callData.callerTuneTitle}</span>
+                </div>
               )}
-              <span>{isAnswered && durationStr ? durationStr : callData.status}</span>
+
+              {/* Weak Network Warning Banner */}
+              {isAnswered && callQuality.bars < 2 && (
+                <div style={{
+                  marginTop: '4px',
+                  padding: '5px 12px',
+                  borderRadius: '12px',
+                  backgroundColor: 'rgba(239, 68, 68, 0.22)',
+                  border: '1px solid rgba(239, 68, 68, 0.45)',
+                  color: '#FCA5A5',
+                  fontSize: '11px',
+                  fontWeight: '700'
+                }}>
+                  Weak network — dynamically boosting packet recovery
+                </div>
+              )}
             </div>
           )}
         </div>

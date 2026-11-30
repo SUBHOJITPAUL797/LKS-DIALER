@@ -641,6 +641,16 @@ class WebRtcEngine private constructor(private val context: Context) {
                     Log.e("WebRtcEngine", "AudioTrack Runtime Error: $errorMessage")
                 }
             })
+            .setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
+                override fun onWebRtcAudioRecordStart() {
+                    Log.i("WebRtcEngine", "WebRTC AudioRecord started - attaching hardware DSP NoiseSuppressor/AEC/AGC")
+                    attachHardwareDspAudioEffects()
+                }
+                override fun onWebRtcAudioRecordStop() {
+                    Log.i("WebRtcEngine", "WebRTC AudioRecord stopped - releasing hardware DSP audio effects")
+                    releaseHardwareDspAudioEffects()
+                }
+            })
             .setAudioTrackStateCallback(object : JavaAudioDeviceModule.AudioTrackStateCallback {
                 override fun onWebRtcAudioTrackStart() {
                     Log.i("WebRtcEngine", "WebRTC AudioTrack started - reasserting route & injecting recording tap")
@@ -2352,28 +2362,40 @@ class WebRtcEngine private constructor(private val context: Context) {
                     )
                 }
 
-                // 1. Industry Standard: Call Glare / Collision Resolution (Both parties call each other simultaneously)
-                if (incomingCall != null && currentActive != null && _state.value.callStatus == CallStatus.CALLING &&
+                // 1. Industry Standard Telecom Call Glare / Collision Resolution (Both parties call each other simultaneously)
+                if (incomingCall != null && currentActive != null &&
+                    _state.value.isCaller &&
+                    (_state.value.callStatus == CallStatus.CALLING || _state.value.callStatus == CallStatus.RINGING) &&
                     com.example.util.ContactsHelper.numbersMatch(currentActive.calleeNumber, incomingCall.callerNumber) &&
                     !isCallTerminated(incomingCall.callId)
                 ) {
                     Log.i("WebRtcEngine", "⚡ Call Glare detected: simultaneous calls between $myPhoneNumber and ${incomingCall.callerNumber}")
-                    val myClean = myPhoneNumber.replace(Regex("[^0-9]"), "")
-                    val peerClean = incomingCall.callerNumber.replace(Regex("[^0-9]"), "")
-                    if (myClean > peerClean) {
-                        // We WIN tie-breaker as Caller. Maintain our outgoing call and decline peer's incoming call.
+                    val myClean = myPhoneNumber.replace(Regex("[^0-9]"), "").takeLast(10)
+                    val peerClean = incomingCall.callerNumber.replace(Regex("[^0-9]"), "").takeLast(10)
+                    val weWinAsCaller = if (myClean != peerClean) myClean > peerClean else (currentActive.callId > incomingCall.callId)
+                    if (weWinAsCaller) {
+                        // We WIN tie-breaker as Caller. Maintain our outgoing call and mark peer's duplicate doc as merged.
                         Log.i("WebRtcEngine", "Glare resolved: We win as Caller. Continuing outgoing call ${currentActive.callId}")
                         markCallTerminated(incomingCall.callId)
-                        firestore.collection("calls").document(incomingCall.callId).update("status", CallStatus.DECLINED.name)
+                        firestore.collection("calls").document(incomingCall.callId).set(
+                            mapOf(
+                                "status" to CallStatus.DECLINED.name,
+                                "reason" to "glare_merged",
+                                "endedAt" to System.currentTimeMillis()
+                            ),
+                            com.google.firebase.firestore.SetOptions.merge()
+                        )
                     } else {
-                        // We YIELD tie-breaker as Callee. Cancel our outgoing call and answer peer's incoming call!
-                        Log.i("WebRtcEngine", "Glare resolved: We yield as Callee. Cancelling outgoing call ${currentActive.callId} and answering ${incomingCall.callId}")
-                        endCallInternalLocal(CallStatus.ENDED)
-                        seenCallIds.add(incomingCall.callId)
-                        attachToCall(
-                            callId = incomingCall.callId,
-                            autoAnswer = false,
-                            callerName = incomingCall.callerName,
+                        // We YIELD tie-breaker as Callee. Silently cancel our outgoing call and auto-answer peer's incoming call!
+                        Log.i("WebRtcEngine", "Glare resolved: We yield as Callee. Auto-answering ${incomingCall.callId} because both users dialed simultaneously!")
+                        if (!incomingCall.offerSdp.isNullOrBlank()) {
+                            cacheIncomingOffer(incomingCall.callId, incomingCall.offerSdp)
+                        }
+                        incomingCall.callerCandidates.forEach { addCandidateDirect(it) }
+                        resolveGlareByYieldingAndAutoAnswering(
+                            losingOutgoingCallId = currentActive.callId,
+                            winningIncomingCallId = incomingCall.callId,
+                            callerName = incomingCall.callerName.ifBlank { currentActive.calleeName },
                             callerNumber = incomingCall.callerNumber,
                             callTypeStr = incomingCall.callType.name
                         )
@@ -2548,6 +2570,86 @@ class WebRtcEngine private constructor(private val context: Context) {
                     preWarmDone = false
                     preWarmForIncomingCall(incomingCall)
                 }
+    }
+
+    /**
+     * ⚡ Telecom Simultaneous Call Glare Auto-Merge:
+     * When User A and User B dial each other at the exact same moment, the side that yields the
+     * deterministic tie-breaker calls this method to silently retire its own outgoing call document
+     * and immediately auto-answer the winning incoming call (since both users already pressed Call!).
+     */
+    fun resolveGlareByYieldingAndAutoAnswering(
+        losingOutgoingCallId: String,
+        winningIncomingCallId: String,
+        callerName: String? = null,
+        callerNumber: String? = null,
+        callTypeStr: String? = null
+    ) {
+        scope.launch(Dispatchers.Main) {
+            if (isCallTerminated(winningIncomingCallId)) return@launch
+            Log.i("WebRtcEngine", "⚡ resolveGlareByYieldingAndAutoAnswering: retiring losing outgoing call $losingOutgoingCallId -> auto-answering winning call $winningIncomingCallId")
+
+            // 1. Preserve any cached offerSdp & remote candidates for the winning incoming call before tearing down the losing outgoing call
+            val preservedOffer = cachedIncomingOfferSdp
+            val preservedCandidates = synchronized(queuedRemoteIceCandidates) {
+                queuedRemoteIceCandidates.toList()
+            }
+
+            // 2. Mark losing outgoing call terminated & retire its Firestore document so peer ignores it
+            if (losingOutgoingCallId.isNotBlank() && losingOutgoingCallId != winningIncomingCallId) {
+                markCallTerminated(losingOutgoingCallId)
+                patchCallDocViaRest(
+                    callId = losingOutgoingCallId,
+                    stringFields = mapOf("status" to CallStatus.ENDED.name, "reason" to "glare_merged"),
+                    longFields = mapOf("endedAt" to System.currentTimeMillis())
+                )
+                try {
+                    firestore.collection("calls").document(losingOutgoingCallId).set(
+                        mapOf(
+                            "status" to CallStatus.ENDED.name,
+                            "reason" to "glare_merged",
+                            "endedAt" to System.currentTimeMillis()
+                        ),
+                        com.google.firebase.firestore.SetOptions.merge()
+                    )
+                } catch (_: Exception) {}
+            }
+
+            // 3. Silently tear down the losing outgoing PeerConnection and timers without flashing IDLE screen or playing end-call tone
+            timerJob?.cancel()
+            timerJob = null
+            activeCallPollingJob?.cancel()
+            activeCallPollingJob = null
+            callerRingWatchdogJob?.cancel()
+            callerRingWatchdogJob = null
+            reconnectJob?.cancel()
+            reconnectJob = null
+            activeCallListener?.remove()
+            activeCallListener = null
+            iceCandidateListener?.remove()
+            iceCandidateListener = null
+            cleanupMediaAndPeerConnection()
+            signalingManager.cleanup()
+            callSession.reset(winningIncomingCallId)
+
+            // 4. Restore preserved offerSdp and remote ICE candidates for the winning incoming call
+            if (!preservedOffer.isNullOrBlank()) {
+                cachedIncomingOfferSdp = preservedOffer
+            }
+            if (preservedCandidates.isNotEmpty()) {
+                synchronized(queuedRemoteIceCandidates) {
+                    queuedRemoteIceCandidates.addAll(preservedCandidates)
+                }
+            }
+
+            // 5. Auto-answer the winning incoming call immediately!
+            answerIncomingCall(
+                callId = winningIncomingCallId,
+                callerName = callerName,
+                callerNumber = callerNumber,
+                callTypeStr = callTypeStr
+            )
+        }
     }
 
     /**
@@ -4464,16 +4566,16 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
 
                     // Silent UDP / CGNAT dead-air auto-heal watchdog:
-                    // If call is ANSWERED, not on hold, and 0 inbound RTP packets arrive for 3 consecutive 2s windows (6s),
-                    // proactively trigger a seamless ICE restart to heal silent carrier NAT port drops.
+                    // If call is ANSWERED, not on hold, and 0 inbound RTP packets arrive for 2 consecutive 2s windows (4s),
+                    // proactively trigger a seamless ICE restart to heal silent carrier NAT port drops on long-distance calls.
                     if (_state.value.callStatus == CallStatus.ANSWERED && !_state.value.isOnHold && _state.value.callDurationSeconds >= 4) {
                         if (deltaReceived == 0L) {
                             callSession.consecutiveZeroInboundWindows += 1
-                            if (callSession.consecutiveZeroInboundWindows >= 3) {
+                            if (callSession.consecutiveZeroInboundWindows >= 2) {
                                 callSession.consecutiveZeroInboundWindows = 0
                                 val activeId = _state.value.activeCall?.callId
                                 if (!activeId.isNullOrBlank()) {
-                                    Log.w("WebRtcEngine", "🛡️ Detected 6s of zero inbound RTP packets (silent CGNAT drop) ── triggering proactive seamless ICE restart")
+                                    Log.w("WebRtcEngine", "🛡️ Detected 4s of zero inbound RTP packets (silent CGNAT drop) ── triggering proactive seamless ICE restart")
                                     triggerSeamlessIceRestart(activeId, _state.value.isCaller)
                                 }
                             }
@@ -4880,6 +4982,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         incomingCallWakeLock = null
         
         // Non-blocking media & PeerConnection teardown (detaches tracks immediately, disposes hardware on background thread)
+        releaseHardwareDspAudioEffects()
         cleanupMediaAndPeerConnection()
         signalingManager.cleanup()
 
@@ -5012,6 +5115,63 @@ class WebRtcEngine private constructor(private val context: Context) {
                 } catch (_: Throwable) {}
             }
         }
+    }
+
+    private var hwNoiseSuppressor: android.media.audiofx.NoiseSuppressor? = null
+    private var hwEchoCanceler: android.media.audiofx.AcousticEchoCanceler? = null
+    private var hwAutoGainControl: android.media.audiofx.AutomaticGainControl? = null
+
+    /**
+     * Attaches Android hardware DSP NoiseSuppressor, AcousticEchoCanceler, and AutomaticGainControl
+     * directly to WebRTC's live AudioRecord session ID. This acts as a hardware DSP pre-filter
+     * before WebRTC's software AEC3/NS2 pipeline so traffic, wind, fan hum, and speaker echo are suppressed.
+     */
+    private fun attachHardwareDspAudioEffects() {
+        releaseHardwareDspAudioEffects()
+        try {
+            val adm = audioDeviceModule ?: return
+            val audioInputField = JavaAudioDeviceModule::class.java.getDeclaredField("audioInput").apply {
+                isAccessible = true
+            }
+            val webRtcAudioRecord = audioInputField.get(adm) ?: return
+            val audioRecordField = webRtcAudioRecord.javaClass.getDeclaredField("audioRecord").apply {
+                isAccessible = true
+            }
+            val record = audioRecordField.get(webRtcAudioRecord) as? android.media.AudioRecord ?: return
+            val sessionId = record.audioSessionId
+            if (sessionId <= 0) return
+
+            if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
+                hwNoiseSuppressor = android.media.audiofx.NoiseSuppressor.create(sessionId)?.apply {
+                    enabled = true
+                }
+            }
+            if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
+                hwEchoCanceler = android.media.audiofx.AcousticEchoCanceler.create(sessionId)?.apply {
+                    enabled = true
+                }
+            }
+            if (android.media.audiofx.AutomaticGainControl.isAvailable()) {
+                hwAutoGainControl = android.media.audiofx.AutomaticGainControl.create(sessionId)?.apply {
+                    enabled = true
+                }
+            }
+            Log.i(
+                "WebRtcEngine",
+                "🎙️ Hardware DSP Voice Focus active on session $sessionId (NS=${hwNoiseSuppressor?.enabled == true}, AEC=${hwEchoCanceler?.enabled == true}, AGC=${hwAutoGainControl?.enabled == true})"
+            )
+        } catch (e: Throwable) {
+            Log.d("WebRtcEngine", "Hardware DSP audio effect attachment skipped (software AEC3/NS2 active): ${e.message}")
+        }
+    }
+
+    private fun releaseHardwareDspAudioEffects() {
+        try { hwNoiseSuppressor?.release() } catch (_: Throwable) {}
+        hwNoiseSuppressor = null
+        try { hwEchoCanceler?.release() } catch (_: Throwable) {}
+        hwEchoCanceler = null
+        try { hwAutoGainControl?.release() } catch (_: Throwable) {}
+        hwAutoGainControl = null
     }
 
     /**

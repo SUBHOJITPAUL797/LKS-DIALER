@@ -1,7 +1,7 @@
 {
   "name": "lks-dialer-web",
   "private": true,
-  "version": "2.9.49",
+  "version": "2.9.91",
   "type": "module",
   "scripts": {
     "dev": "vite",
