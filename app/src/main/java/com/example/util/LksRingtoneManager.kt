@@ -254,7 +254,7 @@ object LksRingtoneManager {
             } else {
                 RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         }
     }
@@ -273,9 +273,9 @@ object LksRingtoneManager {
                     return title
                 }
             } finally {
-                ringtone?.stop()
+                try { ringtone?.stop() } catch (_: Throwable) {}
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
 
         // Check if it's a Content URI (MediaStore / DocumentFile from storage)
         if (uri.scheme == "content") {

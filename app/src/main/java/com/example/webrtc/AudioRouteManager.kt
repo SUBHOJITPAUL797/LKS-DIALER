@@ -622,7 +622,36 @@ class AudioRouteManager(
         com.example.util.SamsungVoiceFocusManager.updateRoute(isSpeaker = true, context = context)
     }
 
-    fun selectAudioDevice(device: AudioDeviceOption, updateDeviceList: Boolean = true, forceApply: Boolean = false) {
+    private fun isBluetoothHardwareConnected(): Boolean {
+        val activeBtListed = activePhaseOrNull()?.availableDevices?.any { it.type == AudioDeviceType.BLUETOOTH } == true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return try {
+                audioManager.availableCommunicationDevices.any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_HEARING_AID ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                }
+            } catch (_: Throwable) {
+                activeBtListed
+            }
+        }
+        return try {
+            val adapter = BluetoothAdapter.getDefaultAdapter()
+            val profileConnected = adapter != null &&
+                adapter.getProfileConnectionState(BluetoothProfile.HEADSET) == BluetoothProfile.STATE_CONNECTED
+            profileConnected || activeBtListed
+        } catch (_: Throwable) {
+            activeBtListed
+        }
+    }
+
+    fun selectAudioDevice(
+        device: AudioDeviceOption,
+        updateDeviceList: Boolean = true,
+        forceApply: Boolean = false,
+        isUserSelection: Boolean = updateDeviceList
+    ) {
         val currentPhase = phase
         if (currentPhase is AudioRoutePhase.Unconfigured) {
             Log.d(TAG, "🛡️ selectAudioDevice: Audio not yet configured (call not active). Storing preferred device ${device.type} without modifying hardware audioManager.")
@@ -633,8 +662,8 @@ class AudioRouteManager(
         val now = System.currentTimeMillis()
         updateActivePhase { active ->
             active.copy(
-                explicitOverride = if (updateDeviceList) device.type else active.explicitOverride,
-                explicitOverrideAtMs = if (updateDeviceList) now else active.explicitOverrideAtMs,
+                explicitOverride = if (isUserSelection) device.type else active.explicitOverride,
+                explicitOverrideAtMs = if (isUserSelection) now else active.explicitOverrideAtMs,
                 lastNonBtDevice = if (device.type != AudioDeviceType.BLUETOOTH) device.type else active.lastNonBtDevice
             )
         }
@@ -849,7 +878,7 @@ class AudioRouteManager(
         }
     }
 
-    fun selectAudioDeviceType(type: AudioDeviceType) {
+    fun selectAudioDeviceType(type: AudioDeviceType, isUserSelection: Boolean = true) {
         val target = currentAvailableDevices.firstOrNull { it.type == type }
             ?: AudioDeviceOption(
                 id = "${type.name.lowercase()}_default",
@@ -861,13 +890,15 @@ class AudioRouteManager(
                 },
                 type = type
             )
-        updateActivePhase {
-            it.copy(
-                explicitOverride = type,
-                explicitOverrideAtMs = System.currentTimeMillis()
-            )
+        if (isUserSelection) {
+            updateActivePhase {
+                it.copy(
+                    explicitOverride = type,
+                    explicitOverrideAtMs = System.currentTimeMillis()
+                )
+            }
         }
-        selectAudioDevice(target, updateDeviceList = true)
+        selectAudioDevice(target, updateDeviceList = true, isUserSelection = isUserSelection)
     }
 
     fun onTelecomAudioRouteChanged(targetType: AudioDeviceType) {
@@ -899,6 +930,27 @@ class AudioRouteManager(
             return
         }
 
+        // 🛡️ ACTIVE BLUETOOTH PROTECTION:
+        // Samsung One UI / Telecom occasionally emits a brief (~100ms) transient EARPIECE route glitch
+        // while Bluetooth HFP/BLE audio is renegotiating. Ignore EARPIECE while Bluetooth is still connected.
+        if ((current == AudioDeviceType.BLUETOOTH || explicit == AudioDeviceType.BLUETOOTH) &&
+            targetType == AudioDeviceType.EARPIECE &&
+            isBluetoothHardwareConnected()
+        ) {
+            Log.d(TAG, "🛡️ Ignoring transient Telecom transition to EARPIECE because BLUETOOTH is still connected")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    if (com.example.services.LksConnectionService.setAudioRoute(android.telecom.CallAudioState.ROUTE_BLUETOOTH)) {
+                        updateActivePhase { it.copy(lastTelecomRoute = android.telecom.CallAudioState.ROUTE_BLUETOOTH) }
+                    }
+                } catch (_: Exception) {}
+            }
+            val btTarget = active.availableDevices.firstOrNull { it.type == AudioDeviceType.BLUETOOTH }
+                ?: AudioDeviceOption(id = "bluetooth_default", name = "Bluetooth", type = AudioDeviceType.BLUETOOTH)
+            selectAudioDevice(btTarget, updateDeviceList = true, forceApply = true, isUserSelection = false)
+            return
+        }
+
         if (explicit == AudioDeviceType.EARPIECE && targetType == AudioDeviceType.BLUETOOTH) {
             Log.d(TAG, "Ignoring Telecom automatic transition to BLUETOOTH because user explicitly chose EARPIECE")
             return
@@ -914,7 +966,9 @@ class AudioRouteManager(
 
         if (current != targetType) {
             Log.i(TAG, "Syncing route from Telecom: $targetType")
-            selectAudioDeviceType(targetType)
+            // Passive Telecom sync MUST NOT mutate explicitOverride (prevents transient route glitches
+            // from locking out Bluetooth or other preferred routes).
+            selectAudioDeviceType(targetType, isUserSelection = false)
         }
     }
 
@@ -938,7 +992,7 @@ class AudioRouteManager(
                 explicitOverrideAtMs = System.currentTimeMillis()
             )
         }
-        selectAudioDevice(target, updateDeviceList = true)
+        selectAudioDevice(target, updateDeviceList = true, isUserSelection = true)
     }
 
     fun resetAudioRouting() {
@@ -1010,9 +1064,9 @@ class AudioRouteManager(
             Log.d(TAG, "🔊 Re-asserting current audio route: $selected")
             val target = currentAvailableDevices.firstOrNull { it.type == selected }
             if (target != null) {
-                selectAudioDevice(target, updateDeviceList = false, forceApply = true)
+                selectAudioDevice(target, updateDeviceList = false, forceApply = true, isUserSelection = false)
             } else {
-                selectAudioDeviceType(selected)
+                selectAudioDeviceType(selected, isUserSelection = false)
             }
         }
     }

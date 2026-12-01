@@ -49,13 +49,62 @@ object CallSoundEffectsManager {
     var audioPhase: OutgoingAudioPhase = OutgoingAudioPhase.IDLE
         private set
 
+    private val toneExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "LksToneEffects").apply { isDaemon = true }
+    }
+
     @Volatile
     private var connectingToneGenerator: ToneGenerator? = null
+    @Volatile
+    private var connectingGeneration: Long = 0L
     private var connectingRunnable: Runnable? = null
 
     @Volatile
     private var ringbackToneGenerator: ToneGenerator? = null
+    @Volatile
+    private var ringbackGeneration: Long = 0L
     private var ringbackRunnable: Runnable? = null
+
+    private fun safeReleaseToneGenerator(tg: ToneGenerator?) {
+        if (tg == null) return
+        try {
+            tg.stopTone()
+        } catch (_: Throwable) {}
+        try {
+            tg.release()
+        } catch (_: Throwable) {}
+    }
+
+    private fun createToneGenerator(streamOrder: IntArray, volume: Int, label: String): ToneGenerator? {
+        for (stream in streamOrder) {
+            try {
+                return ToneGenerator(stream, volume)
+            } catch (e: Throwable) {
+                Log.w(TAG, "$label ToneGenerator failed on stream=$stream: ${e.message}")
+            }
+        }
+        return null
+    }
+
+    private fun playOneShotTone(
+        streamOrder: IntArray,
+        volume: Int,
+        toneType: Int,
+        toneDurationMs: Int,
+        label: String
+    ) {
+        toneExecutor.execute {
+            val toneGen = createToneGenerator(streamOrder, volume, label) ?: return@execute
+            try {
+                toneGen.startTone(toneType, toneDurationMs)
+                Thread.sleep(toneDurationMs + 80L)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed to play $label tone: ${e.message}")
+            } finally {
+                safeReleaseToneGenerator(toneGen)
+            }
+        }
+    }
 
     private data class PendingTune(
         val audioBase64: String?,
@@ -105,44 +154,50 @@ object CallSoundEffectsManager {
         internalStopToneGenerator()
 
         audioPhase = OutgoingAudioPhase.CONNECTING
+        val gen = ++connectingGeneration
         Log.i(TAG, "Starting outgoing connecting tone (tuk... tuk...)")
 
-        try {
-            connectingToneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
-        } catch (e: Exception) {
-            Log.w(TAG, "Primary STREAM_MUSIC ToneGenerator error: ${e.message}")
-            try {
-                connectingToneGenerator = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 80)
-            } catch (e2: Exception) {
-                try {
-                    connectingToneGenerator = ToneGenerator(AudioManager.STREAM_RING, 75)
-                } catch (e3: Exception) {
-                    Log.e(TAG, "All ToneGenerator fallbacks failed: ${e3.message}")
-                }
+        toneExecutor.execute {
+            if (connectingGeneration != gen || audioPhase != OutgoingAudioPhase.CONNECTING) return@execute
+            val tg = createToneGenerator(
+                intArrayOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_RING),
+                80,
+                "Connecting"
+            )
+            if (connectingGeneration == gen && audioPhase == OutgoingAudioPhase.CONNECTING) {
+                connectingToneGenerator = tg
+            } else {
+                safeReleaseToneGenerator(tg)
             }
         }
 
         connectingRunnable = object : Runnable {
             override fun run() {
-                if (audioPhase != OutgoingAudioPhase.CONNECTING) return
-                try {
-                    // Pulse 1: "tuk" (65ms)
-                    connectingToneGenerator?.startTone(ToneGenerator.TONE_PROP_PROMPT, 65)
-
-                    // Pulse 2: "tuk" (65ms) after 160ms
-                    handler.postDelayed({
-                        if (audioPhase == OutgoingAudioPhase.CONNECTING) {
-                            try {
-                                connectingToneGenerator?.startTone(ToneGenerator.TONE_PROP_PROMPT, 65)
-                            } catch (_: Exception) {}
-                        }
-                    }, 160L)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Connecting pulse error: ${e.message}")
+                if (connectingGeneration != gen || audioPhase != OutgoingAudioPhase.CONNECTING) return
+                // Pulse 1: "tuk" (65ms)
+                toneExecutor.execute {
+                    if (connectingGeneration == gen && audioPhase == OutgoingAudioPhase.CONNECTING) {
+                        try {
+                            connectingToneGenerator?.startTone(ToneGenerator.TONE_PROP_PROMPT, 65)
+                        } catch (_: Throwable) {}
+                    }
                 }
 
+                // Pulse 2: "tuk" (65ms) after 160ms
+                handler.postDelayed({
+                    if (connectingGeneration == gen && audioPhase == OutgoingAudioPhase.CONNECTING) {
+                        toneExecutor.execute {
+                            if (connectingGeneration == gen && audioPhase == OutgoingAudioPhase.CONNECTING) {
+                                try {
+                                    connectingToneGenerator?.startTone(ToneGenerator.TONE_PROP_PROMPT, 65)
+                                } catch (_: Throwable) {}
+                            }
+                        }
+                    }
+                }, 160L)
+
                 // Repeat cadence every 1400ms: "tuk... tuk...      tuk... tuk..."
-                if (audioPhase == OutgoingAudioPhase.CONNECTING) {
+                if (connectingGeneration == gen && audioPhase == OutgoingAudioPhase.CONNECTING) {
                     handler.postDelayed(this, 1400L)
                 }
             }
@@ -158,15 +213,13 @@ object CallSoundEffectsManager {
             audioPhase = OutgoingAudioPhase.IDLE
         }
         Log.d(TAG, "Stopping outgoing connecting tone")
+        connectingGeneration++
         connectingRunnable?.let { handler.removeCallbacks(it) }
         connectingRunnable = null
-        try {
-            connectingToneGenerator?.stopTone()
-            connectingToneGenerator?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error stopping connecting tone: ${e.message}")
-        } finally {
-            connectingToneGenerator = null
+        val tg = connectingToneGenerator
+        connectingToneGenerator = null
+        if (tg != null) {
+            toneExecutor.execute { safeReleaseToneGenerator(tg) }
         }
     }
 
@@ -433,35 +486,39 @@ object CallSoundEffectsManager {
         internalStopToneGenerator()
 
         audioPhase = OutgoingAudioPhase.RINGING_RINGBACK
+        val gen = ++ringbackGeneration
         Log.i(TAG, "Starting outgoing supervisory ringback tone cadence (ring ring)")
 
-        try {
-            ringbackToneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to start ToneGenerator on STREAM_MUSIC: ${e.message}")
-            try {
-                ringbackToneGenerator = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 85)
-            } catch (e2: Exception) {
-                try {
-                    ringbackToneGenerator = ToneGenerator(AudioManager.STREAM_RING, 80)
-                } catch (e3: Exception) {
-                    Log.e(TAG, "All ringback ToneGenerators failed: ${e3.message}")
-                }
+        toneExecutor.execute {
+            if (ringbackGeneration != gen || audioPhase != OutgoingAudioPhase.RINGING_RINGBACK) return@execute
+            val tg = createToneGenerator(
+                intArrayOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_RING),
+                85,
+                "Ringback"
+            )
+            if (ringbackGeneration == gen && audioPhase == OutgoingAudioPhase.RINGING_RINGBACK) {
+                ringbackToneGenerator = tg
+            } else {
+                safeReleaseToneGenerator(tg)
             }
         }
 
         ringbackRunnable = object : Runnable {
             override fun run() {
-                if (audioPhase != OutgoingAudioPhase.RINGING_RINGBACK) return
-                try {
-                    // Play 1.6 second standard supervisory ring tone
-                    ringbackToneGenerator?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1600)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Ringback tone start error: ${e.message}")
+                if (ringbackGeneration != gen || audioPhase != OutgoingAudioPhase.RINGING_RINGBACK) return
+                toneExecutor.execute {
+                    if (ringbackGeneration == gen && audioPhase == OutgoingAudioPhase.RINGING_RINGBACK) {
+                        try {
+                            // Play 1.6 second standard supervisory ring tone
+                            ringbackToneGenerator?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1600)
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "Ringback tone start error: ${e.message}")
+                        }
+                    }
                 }
 
                 // Standard telecom supervisory cycle: 1.6s ring + 2.2s silence = 3.8s cadence
-                if (audioPhase == OutgoingAudioPhase.RINGING_RINGBACK) {
+                if (ringbackGeneration == gen && audioPhase == OutgoingAudioPhase.RINGING_RINGBACK) {
                     handler.postDelayed(this, 3800L)
                 }
             }
@@ -504,38 +561,30 @@ object CallSoundEffectsManager {
         if (audioPhase == OutgoingAudioPhase.RINGING_RINGBACK) {
             audioPhase = OutgoingAudioPhase.IDLE
         }
+        ringbackGeneration++
         ringbackRunnable?.let { handler.removeCallbacks(it) }
         ringbackRunnable = null
         Log.d(TAG, "Stopping outgoing ringback tone")
-        try {
-            ringbackToneGenerator?.stopTone()
-            ringbackToneGenerator?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error stopping ringback tone: ${e.message}")
-        } finally {
-            ringbackToneGenerator = null
+        val tg = ringbackToneGenerator
+        ringbackToneGenerator = null
+        if (tg != null) {
+            toneExecutor.execute { safeReleaseToneGenerator(tg) }
         }
     }
 
-    /**
-     * Play the professional Call Ended / Hangup tone (1 single crisp disconnect beep).
-     */
     /**
      * Play standard telecom busy tone ("tu-tu-tu...") when the callee is on another call.
      */
     fun playBusyTone(context: Context) {
         resetAll()
-
-        Thread {
-            try {
-                val toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 90)
-                toneGen.startTone(ToneGenerator.TONE_SUP_BUSY, 1200)
-                Thread.sleep(1300)
-                toneGen.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to play busy tone: ${e.message}")
-            }
-        }.start()
+        // Use STREAM_MUSIC/RING after call reset so ToneGenerator never stalls on closing STREAM_VOICE_CALL HAL
+        playOneShotTone(
+            streamOrder = intArrayOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_RING),
+            volume = 90,
+            toneType = ToneGenerator.TONE_SUP_BUSY,
+            toneDurationMs = 1200,
+            label = "busy"
+        )
     }
 
     /**
@@ -543,31 +592,29 @@ object CallSoundEffectsManager {
      * Does not interrupt ongoing speech or play through loud speaker.
      */
     fun playCallWaitingBeep(context: Context) {
-        Thread {
-            try {
-                val toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 70)
-                toneGen.startTone(ToneGenerator.TONE_SUP_CALL_WAITING, 250)
-                Thread.sleep(300)
-                toneGen.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to play call waiting beep: ${e.message}")
-            }
-        }.start()
+        playOneShotTone(
+            streamOrder = intArrayOf(AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_MUSIC),
+            volume = 70,
+            toneType = ToneGenerator.TONE_SUP_CALL_WAITING,
+            toneDurationMs = 250,
+            label = "call waiting"
+        )
     }
 
+    /**
+     * Play the professional Call Ended / Hangup tone (1 single crisp disconnect beep).
+     */
     fun playCallEndedTone(context: Context) {
         resetAll()
-
-        Thread {
-            try {
-                val toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 90)
-                toneGen.startTone(ToneGenerator.TONE_PROP_PROMPT, 220)
-                Thread.sleep(260)
-                toneGen.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to play call ended tone: ${e.message}")
-            }
-        }.start()
+        // Use STREAM_MUSIC/RING because resetAudioRouting() has already returned AudioManager to MODE_NORMAL;
+        // opening STREAM_VOICE_CALL during voice HAL teardown triggers AudioTrack::stop timeouts/deadlocks.
+        playOneShotTone(
+            streamOrder = intArrayOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_RING),
+            volume = 85,
+            toneType = ToneGenerator.TONE_PROP_PROMPT,
+            toneDurationMs = 220,
+            label = "call ended"
+        )
     }
 
     /**
@@ -579,27 +626,24 @@ object CallSoundEffectsManager {
         stopHoldReminder()
 
         // 1. Initial double-chime for hold
-        Thread {
-            try {
-                val toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 85)
-                toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
-                Thread.sleep(280)
-                toneGen.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to play hold tone: ${e.message}")
-            }
-        }.start()
+        playOneShotTone(
+            streamOrder = intArrayOf(AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_MUSIC),
+            volume = 85,
+            toneType = ToneGenerator.TONE_PROP_BEEP2,
+            toneDurationMs = 220,
+            label = "hold"
+        )
 
-        // 2. Periodic gentle reminder chime every 8 seconds
+        // 2. Periodic gentle reminder chime every 8 seconds (serialized on toneExecutor off Main thread)
         holdReminderRunnable = object : Runnable {
             override fun run() {
-                try {
-                    val toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 60)
-                    toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 80)
-                    handler.postDelayed({
-                        try { toneGen.release() } catch (_: Exception) {}
-                    }, 200)
-                } catch (_: Exception) {}
+                playOneShotTone(
+                    streamOrder = intArrayOf(AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_MUSIC),
+                    volume = 60,
+                    toneType = ToneGenerator.TONE_PROP_BEEP,
+                    toneDurationMs = 80,
+                    label = "hold reminder"
+                )
                 handler.postDelayed(this, 8000L)
             }
         }
@@ -612,16 +656,13 @@ object CallSoundEffectsManager {
     fun playUnholdTone(context: Context) {
         stopHoldReminder()
 
-        Thread {
-            try {
-                val toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 85)
-                toneGen.startTone(ToneGenerator.TONE_PROP_ACK, 250)
-                Thread.sleep(300)
-                toneGen.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to play unhold tone: ${e.message}")
-            }
-        }.start()
+        playOneShotTone(
+            streamOrder = intArrayOf(AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_MUSIC),
+            volume = 85,
+            toneType = ToneGenerator.TONE_PROP_ACK,
+            toneDurationMs = 250,
+            label = "unhold"
+        )
     }
 
     /**

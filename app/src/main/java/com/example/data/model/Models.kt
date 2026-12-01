@@ -82,7 +82,13 @@ data class CallDto(
     var iceRestartRequested: Long = 0L,
     val callerFilterConfig: String = "",
     val calleeFilterConfig: String = "",
-    val promotedToGroupRoomId: String? = null
+    val promotedToGroupRoomId: String? = null,
+    // Legacy/web compatibility fields present on Firestore `calls` docs (eliminates CustomClassMapper warnings):
+    @get:PropertyName("onHold") @set:PropertyName("onHold")
+    var onHold: Boolean? = null,
+    val offer: Map<String, String>? = null,
+    val answer: Map<String, String>? = null,
+    val timestamp: com.google.firebase.Timestamp? = null
 )
 
 enum class VideoFilterPreset(

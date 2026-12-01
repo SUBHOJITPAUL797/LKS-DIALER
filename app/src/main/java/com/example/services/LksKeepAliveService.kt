@@ -136,19 +136,26 @@ class LksKeepAliveService : Service() {
         startServiceForeground()
         scheduleTokenRefresh()
         schedulePeriodicWatchdog()
-        try {
-            val phone = getSharedPreferences("dialer_prefs", Context.MODE_PRIVATE).getString("user_phone", null)
-            if (!phone.isNullOrBlank()) {
-                val chatRepo = com.example.data.repository.ChatRepository.getInstance(applicationContext)
-                chatRepo.attachChatListeners(phone)
-                chatRepo.fetchPendingMessagesAndReceipts()
-                com.example.webrtc.WebRtcEngine.getInstance(applicationContext).listenForIncomingCalls(phone)
-            }
-        } catch (_: Exception) {}
+        // Defer Firebase/WebRTC singleton warmups off the synchronous FGS startup critical path
+        handler.post {
+            try {
+                val phone = getSharedPreferences("dialer_prefs", Context.MODE_PRIVATE).getString("user_phone", null)
+                if (!phone.isNullOrBlank()) {
+                    val chatRepo = com.example.data.repository.ChatRepository.getInstance(applicationContext)
+                    chatRepo.attachChatListeners(phone)
+                    chatRepo.fetchPendingMessagesAndReceipts()
+                    com.example.webrtc.WebRtcEngine.getInstance(applicationContext).listenForIncomingCalls(phone)
+                }
+            } catch (_: Throwable) {}
+        }
         Log.d(TAG, "LKS Keep-Alive Service started")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Always satisfy startForegroundService() contract on every onStartCommand invocation
+        createNotificationChannel()
+        startServiceForeground()
+
         when (intent?.action) {
             ACTION_START_RINGTONE -> {
                 val callerNumber = intent.getStringExtra("caller_number") ?: ""
@@ -163,19 +170,27 @@ class LksKeepAliveService : Service() {
             ACTION_RESURRECT_KEEP_ALIVE -> {
                 Log.d(TAG, "Resurrection intent received — keep-alive service is active")
                 schedulePeriodicWatchdog()
-                com.example.data.repository.FirebaseManager.getInstance(this).fetchAndUpdateFcmToken()
-                val phone = getSharedPreferences("dialer_prefs", Context.MODE_PRIVATE).getString("user_phone", null)
-                if (!phone.isNullOrBlank()) {
-                    com.example.webrtc.WebRtcEngine.getInstance(applicationContext).listenForIncomingCalls(phone)
+                handler.post {
+                    try {
+                        FirebaseManager.getInstance(this).fetchAndUpdateFcmToken()
+                        val phone = getSharedPreferences("dialer_prefs", Context.MODE_PRIVATE).getString("user_phone", null)
+                        if (!phone.isNullOrBlank()) {
+                            com.example.webrtc.WebRtcEngine.getInstance(applicationContext).listenForIncomingCalls(phone)
+                        }
+                    } catch (_: Throwable) {}
                 }
             }
             ACTION_WATCHDOG_HEARTBEAT -> {
                 Log.d(TAG, "Watchdog heartbeat received — refreshing token & scheduling next watchdog")
                 schedulePeriodicWatchdog()
-                FirebaseManager.getInstance(this).fetchAndUpdateFcmToken()
-                val phone = getSharedPreferences("dialer_prefs", Context.MODE_PRIVATE).getString("user_phone", null)
-                if (!phone.isNullOrBlank()) {
-                    com.example.webrtc.WebRtcEngine.getInstance(applicationContext).listenForIncomingCalls(phone)
+                handler.post {
+                    try {
+                        FirebaseManager.getInstance(this).fetchAndUpdateFcmToken()
+                        val phone = getSharedPreferences("dialer_prefs", Context.MODE_PRIVATE).getString("user_phone", null)
+                        if (!phone.isNullOrBlank()) {
+                            com.example.webrtc.WebRtcEngine.getInstance(applicationContext).listenForIncomingCalls(phone)
+                        }
+                    } catch (_: Throwable) {}
                 }
             }
         }
@@ -194,11 +209,15 @@ class LksKeepAliveService : Service() {
         ringState = KeepAliveRingState.Ringing(callerNumber)
 
         // Get the user's custom ringtone (per-contact → app-level → system default)
-        val ringtoneUri: Uri = try {
+        val ringtoneUri: Uri? = try {
             LksRingtoneManager.getRingtoneForIncomingCall(this, callerNumber)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "Failed to get custom ringtone, using system default: ${e.message}")
-            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            try {
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            } catch (_: Throwable) {
+                null
+            }
         }
 
         // 🔊 XIAOMI / MIUI FIX: Force loudspeaker BEFORE starting MediaPlayer.
@@ -214,46 +233,48 @@ class LksKeepAliveService : Service() {
         }
 
         // Try MediaPlayer first (better control: looping, volume)
-        try {
-            ringtonePlayer = MediaPlayer().apply {
-                val ringtonePath = if (ringtoneUri.scheme == "file") ringtoneUri.path else null
-                if (ringtonePath != null) {
-                    setDataSource(ringtonePath)
-                } else {
-                    setDataSource(this@LksKeepAliveService, ringtoneUri)
-                }
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        // 🔊 MIUI FIX: setLegacyStreamType is required for MIUI to route correctly.
-                        // AudioAttributes alone are ignored by Xiaomi's audio HAL — it needs explicit stream.
-                        .setLegacyStreamType(AudioManager.STREAM_RING)
-                        .build()
-                )
-                isLooping = true
-                prepare()
-                // Re-assert speaker AFTER prepare() — MIUI can flip routing during prepare()
-                try {
-                    @Suppress("DEPRECATION")
-                    am?.isSpeakerphoneOn = true
-                } catch (_: Exception) {}
-                start()
-            }
-            Log.d(TAG, "Ringtone playing via MediaPlayer: $ringtoneUri")
-        } catch (e: Exception) {
-            Log.w(TAG, "MediaPlayer failed, falling back to Ringtone API: ${e.message}")
-            // Fallback: Use Ringtone API
+        if (ringtoneUri != null) {
             try {
-                ringtoneObject = RingtoneManager.getRingtone(this, ringtoneUri)?.apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        isLooping = true
+                ringtonePlayer = MediaPlayer().apply {
+                    val ringtonePath = if (ringtoneUri.scheme == "file") ringtoneUri.path else null
+                    if (ringtonePath != null) {
+                        setDataSource(ringtonePath)
+                    } else {
+                        setDataSource(this@LksKeepAliveService, ringtoneUri)
                     }
-                    play()
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            // 🔊 MIUI FIX: setLegacyStreamType is required for MIUI to route correctly.
+                            // AudioAttributes alone are ignored by Xiaomi's audio HAL — it needs explicit stream.
+                            .setLegacyStreamType(AudioManager.STREAM_RING)
+                            .build()
+                    )
+                    isLooping = true
+                    prepare()
+                    // Re-assert speaker AFTER prepare() — MIUI can flip routing during prepare()
+                    try {
+                        @Suppress("DEPRECATION")
+                        am?.isSpeakerphoneOn = true
+                    } catch (_: Exception) {}
+                    start()
                 }
-                Log.d(TAG, "Ringtone playing via Ringtone API")
-            } catch (e2: Exception) {
-                Log.e(TAG, "Both ringtone methods failed: ${e2.message}")
+                Log.d(TAG, "Ringtone playing via MediaPlayer: $ringtoneUri")
+            } catch (e: Throwable) {
+                Log.w(TAG, "MediaPlayer failed, falling back to Ringtone API: ${e.message}")
+                // Fallback: Use Ringtone API
+                try {
+                    ringtoneObject = RingtoneManager.getRingtone(this, ringtoneUri)?.apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            isLooping = true
+                        }
+                        play()
+                    }
+                    Log.d(TAG, "Ringtone playing via Ringtone API")
+                } catch (e2: Throwable) {
+                    Log.e(TAG, "Both ringtone methods failed: ${e2.message}")
+                }
             }
         }
 
@@ -349,9 +370,9 @@ class LksKeepAliveService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "Failed to start foreground: ${e.message}")
-            try { startForeground(NOTIFICATION_ID, notification) } catch (_: Exception) {}
+            try { startForeground(NOTIFICATION_ID, notification) } catch (_: Throwable) {}
         }
     }
 

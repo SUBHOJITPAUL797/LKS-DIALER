@@ -201,4 +201,19 @@ class CallLogAndUpdatePolicyUnitTest {
             )
         )
     }
+
+    @Test
+    fun `CallDto supports legacy web Firestore compatibility fields safely`() {
+        val dto = CallDto(
+            callId = "call_legacy_1",
+            onHold = true,
+            offer = mapOf("type" to "offer", "sdp" to "v=0"),
+            answer = mapOf("type" to "answer", "sdp" to "v=0"),
+            timestamp = com.google.firebase.Timestamp(1700000000L, 0)
+        )
+        assertEquals(true, dto.onHold)
+        assertEquals("offer", dto.offer?.get("type"))
+        assertEquals("answer", dto.answer?.get("type"))
+        assertEquals(1700000000L, dto.timestamp?.seconds)
+    }
 }

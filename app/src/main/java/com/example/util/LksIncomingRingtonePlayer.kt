@@ -442,14 +442,22 @@ object LksIncomingRingtonePlayer {
         try {
             var r: Ringtone? = null
             if (uri.scheme != "file") {
-                r = RingtoneManager.getRingtone(appCtx, uri)
+                r = try {
+                    RingtoneManager.getRingtone(appCtx, uri)
+                } catch (_: Throwable) { null }
             }
             if (r == null) {
                 val fallbackUri = try {
                     RingtoneManager.getActualDefaultRingtoneUri(appCtx, RingtoneManager.TYPE_RINGTONE)
                 } catch (_: Throwable) { null }
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                r = RingtoneManager.getRingtone(appCtx, fallbackUri)
+                    ?: try {
+                        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    } catch (_: Throwable) { null }
+                if (fallbackUri != null) {
+                    r = try {
+                        RingtoneManager.getRingtone(appCtx, fallbackUri)
+                    } catch (_: Throwable) { null }
+                }
             }
 
             if (r != null) {
@@ -472,7 +480,7 @@ object LksIncomingRingtonePlayer {
             } else {
                 startToneGeneratorFallback()
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "RingtoneManager fallback also failed: ${e.message}, using ToneGenerator")
             startToneGeneratorFallback()
         }
@@ -487,7 +495,7 @@ object LksIncomingRingtonePlayer {
                 state = current.copy(backend = RingtonePlaybackBackend.TONE_GENERATOR)
                 Log.i(TAG, "✅ Continuous hardware ToneGenerator ringing active")
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "ToneGenerator fallback failed: ${e.message}")
         }
     }

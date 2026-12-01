@@ -502,7 +502,23 @@ class FloatingCallBubbleService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: return START_NOT_STICKY
+        createNotificationChannel()
+        try {
+            val fgsText = when (intent?.action) {
+                ACTION_SHOW_INCOMING -> "Incoming call"
+                ACTION_SHOW_ACTIVE -> "Call in progress"
+                else -> "Call in progress"
+            }
+            startServiceForeground(fgsText)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to ensure foreground in onStartCommand: ${t.message}")
+        }
+
+        val action = intent?.action
+        if (action == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         if (action == ACTION_HIDE) {
             val hideCallId = intent.getStringExtra(EXTRA_CALL_ID) ?: ""
@@ -553,7 +569,11 @@ class FloatingCallBubbleService : Service() {
                 isRingtoneSilenced = existingSilenced
             )
             val ringNumber = parsedNumber.ifBlank { currentCallerNumber }
-            startRinging(ringNumber)
+            try {
+                startRinging(ringNumber)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Non-fatal ringtone error in FloatingCallBubbleService: ${t.message}")
+            }
             try {
                 val engine = WebRtcEngine.getInstanceIfCreated() ?: WebRtcEngine.getInstance(applicationContext)
                 engine.attachToCall(
@@ -563,10 +583,14 @@ class FloatingCallBubbleService : Service() {
                     parsedNumber.ifBlank { null },
                     parsedType.name
                 )
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "Failed to pre-attach WebRtcEngine: ${e.message}")
             }
-            showIncomingCallPill()
+            try {
+                showIncomingCallPill()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to render incoming call pill: ${t.message}")
+            }
         } else if (action == ACTION_SHOW_ACTIVE) {
             _bubbleState.value = FloatingBubbleState.Active(
                 callId = incomingCallId,
@@ -575,9 +599,13 @@ class FloatingCallBubbleService : Service() {
                 callType = parsedType,
                 startedAtMs = System.currentTimeMillis()
             )
-            stopRinging()
-            promoteForegroundToMicrophoneIfPermitted()
-            showActiveCallPill()
+            try { stopRinging() } catch (_: Throwable) {}
+            try { promoteForegroundToMicrophoneIfPermitted() } catch (_: Throwable) {}
+            try {
+                showActiveCallPill()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to render active call pill: ${t.message}")
+            }
         }
 
         return START_NOT_STICKY
@@ -1412,15 +1440,15 @@ class FloatingCallBubbleService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "Failed to start foreground (isActive=$isActiveCall, mic=$canUseMicFgs): ${e.message}")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 try {
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                     currentFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
             } else {
-                try { startForeground(NOTIFICATION_ID, notification) } catch (_: Exception) {}
+                try { startForeground(NOTIFICATION_ID, notification) } catch (_: Throwable) {}
             }
         }
     }

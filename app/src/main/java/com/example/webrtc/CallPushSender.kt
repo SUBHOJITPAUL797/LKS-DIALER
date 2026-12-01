@@ -36,6 +36,7 @@ internal class CallPushSender(
     private val pushTokenCache: ConcurrentHashMap<String, Pair<String, String>>
 ) {
     private val pushHttpClient = OkHttpClient.Builder()
+        .dns(ResilientDns)
         .dispatcher(Dispatcher().apply {
             maxRequests = 32
             maxRequestsPerHost = 12
@@ -92,7 +93,8 @@ internal class CallPushSender(
         workerUrl: String,
         workerSecret: String,
         cachedMyFcmFallback: String,
-        isPushObsolete: (attemptIdx: Int) -> Boolean
+        isPushObsolete: (attemptIdx: Int) -> Boolean,
+        onTransportFailure: ((type: String, callId: String, hostUnreachable: Boolean) -> Unit)? = null
     ) {
         val distinctVariations = ContactsHelper.generateNumberVariations(calleeNumber)
 
@@ -149,11 +151,14 @@ internal class CallPushSender(
                     val maxAttempts = if (type in criticalTypes) 3 else 1
                     val retryDelays = longArrayOf(0L, 450L, 1100L)
                     var delivered = false
+                    var abortedByObsolescence = false
+                    var sawHostUnreachable = false
 
                     for (attempt in 0 until maxAttempts) {
                         if (retryDelays[attempt] > 0L) delay(retryDelays[attempt])
                         if (isPushObsolete(attempt)) {
                             Log.d("WebRtcEngine", "🛡️ Skipping obsolete push (type=$type, callId=$callId, attempt=${attempt + 1})")
+                            abortedByObsolescence = true
                             break
                         }
                         try {
@@ -176,10 +181,14 @@ internal class CallPushSender(
                             }
                             if (delivered) break
                         } catch (uhe: UnknownHostException) {
+                            sawHostUnreachable = true
                             Log.w("WebRtcEngine", "Push server host unreachable (attempt=${attempt + 1}): ${uhe.message}")
                         } catch (e: Exception) {
                             Log.w("WebRtcEngine", "Failed to trigger push (attempt=${attempt + 1}): ${e.message}")
                         }
+                    }
+                    if (!delivered && !abortedByObsolescence) {
+                        onTransportFailure?.invoke(type, callId, sawHostUnreachable)
                     }
                 } catch (e: Exception) {
                     Log.w("WebRtcEngine", "Unexpected error preparing push: ${e.message}")

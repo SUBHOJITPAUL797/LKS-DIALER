@@ -137,9 +137,27 @@ class WebRtcEngine private constructor(private val context: Context) {
     private var incomingCallListener: ListenerRegistration? = null
     private var incomingListenerRetryJob: Job? = null
     @Volatile private var globalNetworkCallbackRegistered = false
+    @Volatile private var lastNetworkValidated: Boolean? = null
     private var activeCallListener: ListenerRegistration? = null
     private var currentListeningCallId: String? = null
     private var iceCandidateListener: ListenerRegistration? = null
+
+    private fun refreshIncomingAndActiveAfterNetworkChange(reason: String) {
+        scope.launch {
+            val phone = myPhoneNumber.ifBlank { getEffectivePhoneNumber() }
+            if (phone.isNotBlank()) {
+                Log.d("WebRtcEngine", "🌐 $reason: refreshing incoming call listener & polling pending calls")
+                listenForIncomingCalls(phone)
+                pollPendingIncomingCalls(phone)
+                pollPendingIncomingCallsViaRest(phone)
+            }
+            val activeCall = _state.value.activeCall
+            val st = _state.value.callStatus
+            if (activeCall != null && (st == CallStatus.CALLING || st == CallStatus.RINGING || st == CallStatus.ANSWERED)) {
+                listenToActiveCall(activeCall.callId, _state.value.isCaller)
+            }
+        }
+    }
 
     private fun ensureGlobalNetworkRecovery() {
         if (globalNetworkCallbackRegistered) return
@@ -151,18 +169,23 @@ class WebRtcEngine private constructor(private val context: Context) {
                 .build()
             cm.registerNetworkCallback(request, object : android.net.ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: android.net.Network) {
-                    scope.launch {
-                        val phone = myPhoneNumber.ifBlank { getEffectivePhoneNumber() }
-                        if (phone.isNotBlank()) {
-                            Log.d("WebRtcEngine", "🌐 Network available: refreshing incoming call listener & polling pending calls")
-                            listenForIncomingCalls(phone)
-                            pollPendingIncomingCalls(phone)
-                        }
-                        val activeCall = _state.value.activeCall
-                        val st = _state.value.callStatus
-                        if (activeCall != null && (st == CallStatus.CALLING || st == CallStatus.RINGING || st == CallStatus.ANSWERED)) {
-                            listenToActiveCall(activeCall.callId, _state.value.isCaller)
-                        }
+                    val validatedNow = try {
+                        cm.getNetworkCapabilities(network)
+                            ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    } catch (_: Exception) { false }
+                    lastNetworkValidated = validatedNow
+                    refreshIncomingAndActiveAfterNetworkChange("Network available (validated=$validatedNow)")
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: android.net.Network,
+                    networkCapabilities: android.net.NetworkCapabilities
+                ) {
+                    val isValidated = networkCapabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    val prev = lastNetworkValidated
+                    lastNetworkValidated = isValidated
+                    if (isValidated && prev != true) {
+                        refreshIncomingAndActiveAfterNetworkChange("Network validated (recovered from unvalidated state)")
                     }
                 }
             })
@@ -2122,11 +2145,17 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
             }
             
-            // Timeout logic: if it stays in CALLING (offline) for 15s, or RINGING (no answer) for 45s, hang up.
+            // Timeout logic: if it stays in CALLING (offline) for 30s, or RINGING (no answer) for 45s, hang up.
             scope.launch {
                 delay(30000) // Wait 30 seconds for recipient device to wake up and acknowledge RINGING
                 if (_state.value.callStatus == CallStatus.CALLING && _state.value.activeCall?.callId == newCall.callId) {
-                    _state.value = _state.value.copy(connectionStatusText = "User Offline / Unavailable")
+                    val hasLocalInternet = ResilientDns.isNetworkInternetValidated(context)
+                    val timeoutText = if (!hasLocalInternet || _state.value.connectionStatusText.startsWith("No Internet")) {
+                        "No Internet / Connection Lost"
+                    } else {
+                        "User Offline / Unavailable"
+                    }
+                    _state.value = _state.value.copy(connectionStatusText = timeoutText)
                     delay(2000)
                     if (_state.value.callStatus == CallStatus.CALLING && _state.value.activeCall?.callId == newCall.callId) endCall()
                     return@launch
@@ -2283,7 +2312,8 @@ class WebRtcEngine private constructor(private val context: Context) {
             .whereIn("calleeNumber", distinctVariations)
             .addSnapshotListener { snapshot, e ->
                 if (e != null) {
-                    Log.w("WebRtcEngine", "Incoming call snapshot listener error (${e.code}): ${e.message} — scheduling re-attach")
+                    Log.w("WebRtcEngine", "Incoming call snapshot listener error (${e.code}): ${e.message} — polling REST & scheduling re-attach")
+                    pollPendingIncomingCallsViaRest(phoneNumber)
                     incomingListenerRetryJob?.cancel()
                     incomingListenerRetryJob = scope.launch {
                         delay(3000L)
@@ -2306,16 +2336,43 @@ class WebRtcEngine private constructor(private val context: Context) {
                 handleIncomingCallsSnapshot(snapshot, phoneNumber)
             }
             .addOnFailureListener { e ->
-                Log.w("WebRtcEngine", "One-shot pending incoming call poll failed: ${e.message}")
+                Log.w("WebRtcEngine", "One-shot pending incoming call poll failed: ${e.message} — trying REST fallback")
+                pollPendingIncomingCallsViaRest(phoneNumber)
             }
     }
 
+    private fun pollPendingIncomingCallsViaRest(phoneNumber: String) {
+        if (phoneNumber.isBlank()) return
+        val distinctVariations = com.example.util.ContactsHelper.generateNumberVariations(phoneNumber)
+        if (distinctVariations.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            val restCalls = restClient.queryPendingIncomingCallsViaRest(distinctVariations)
+            if (restCalls.isEmpty()) return@launch
+            val statusMap = restCalls.associate { it.callId to it.status.name }
+            withContext(Dispatchers.Main) {
+                handleIncomingCallsList(restCalls, phoneNumber, statusMap)
+            }
+        }
+    }
+
     private fun handleIncomingCallsSnapshot(snapshot: com.google.firebase.firestore.QuerySnapshot?, phoneNumber: String) {
-        val cleanDigits = phoneNumber.replace(Regex("[^0-9]"), "")
-        val now = System.currentTimeMillis()
         val activeCalls = snapshot?.documents?.mapNotNull { doc ->
             doc.toObject(CallDto::class.java)?.let { if (it.callId.isBlank()) it.copy(callId = doc.id) else it }
         } ?: emptyList()
+        val statusMap = snapshot?.documents?.mapNotNull { doc ->
+            val st = doc.getString("status")
+            if (st != null) doc.id to st else null
+        }?.toMap() ?: emptyMap()
+        handleIncomingCallsList(activeCalls, phoneNumber, statusMap)
+    }
+
+    private fun handleIncomingCallsList(
+        activeCalls: List<CallDto>,
+        phoneNumber: String,
+        snapshotStatusById: Map<String, String>
+    ) {
+        val cleanDigits = phoneNumber.replace(Regex("[^0-9]"), "")
+        val now = System.currentTimeMillis()
 
                 // Auto-cleanup finished calls (>5 minutes old) from Firestore to keep DB lean & fast
                 for (call in activeCalls) {
@@ -2331,13 +2388,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                 // If we are currently ringing/calling on a call that the caller ended/cancelled, end it immediately
                 val currentActive = _state.value.activeCall
                 if (currentActive != null && (_state.value.callStatus == CallStatus.RINGING || _state.value.callStatus == CallStatus.CALLING)) {
-                    val activeDoc = snapshot?.documents?.find { it.id == currentActive.callId }
-                    if (activeDoc != null) {
-                        val statusStr = activeDoc.getString("status")
-                        if (statusStr == CallStatus.ENDED.name || statusStr == CallStatus.DECLINED.name || statusStr == CallStatus.MISSED.name) {
-                            Log.d("WebRtcEngine", "Incoming call was terminated by caller: ${currentActive.callId} ($statusStr)")
-                            endCallInternalLocal(try { CallStatus.valueOf(statusStr) } catch (_: Exception) { CallStatus.MISSED })
-                        }
+                    val statusStr = snapshotStatusById[currentActive.callId]
+                    if (statusStr == CallStatus.ENDED.name || statusStr == CallStatus.DECLINED.name || statusStr == CallStatus.MISSED.name) {
+                        Log.d("WebRtcEngine", "Incoming call was terminated by caller: ${currentActive.callId} ($statusStr)")
+                        endCallInternalLocal(try { CallStatus.valueOf(statusStr) } catch (_: Exception) { CallStatus.MISSED })
                     }
                 }
 
@@ -2452,14 +2506,26 @@ class WebRtcEngine private constructor(private val context: Context) {
                     
                     if (!isCallTerminated(incomingCall.callId)) {
                         val myTune = com.example.services.CallMessagingService.resolveMyTune(context)
+                        val restRingStrings = mutableMapOf("status" to CallStatus.RINGING.name)
+                        val restRingLongs = mutableMapOf<String, Long>()
                         val ringUpdates = mutableMapOf<String, Any>("status" to CallStatus.RINGING.name)
                         if (myTune.isConfigured) {
                             ringUpdates["callerTuneTitle"] = myTune.title
-                            if (myTune.audioBase64.isNotBlank()) ringUpdates["callerTuneAudioBase64"] = myTune.audioBase64
-                            if (myTune.audioUrl.isNotBlank()) ringUpdates["callerTuneUrl"] = myTune.audioUrl
+                            restRingStrings["callerTuneTitle"] = myTune.title
+                            if (myTune.audioBase64.isNotBlank()) {
+                                ringUpdates["callerTuneAudioBase64"] = myTune.audioBase64
+                                restRingStrings["callerTuneAudioBase64"] = myTune.audioBase64
+                            }
+                            if (myTune.audioUrl.isNotBlank()) {
+                                ringUpdates["callerTuneUrl"] = myTune.audioUrl
+                                restRingStrings["callerTuneUrl"] = myTune.audioUrl
+                            }
                             ringUpdates["callerTuneStartMs"] = myTune.startMs
                             ringUpdates["callerTuneEndMs"] = myTune.endMs
+                            restRingLongs["callerTuneStartMs"] = myTune.startMs
+                            restRingLongs["callerTuneEndMs"] = myTune.endMs
                         }
+                        patchCallDocViaRest(incomingCall.callId, stringFields = restRingStrings, longFields = restRingLongs)
                         firestore.collection("calls").document(incomingCall.callId).update(ringUpdates)
 
                         val callerFcm = incomingCall.callerFcmToken.ifBlank { pushTokenCache[incomingCall.callerNumber]?.first ?: "" }
@@ -4106,7 +4172,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             }
 
             // Hold State synchronization (guarded by 2.5s cooldown after local hold/resume tap to prevent stale polling snapshots from reverting local resume)
-            val remoteHold = snapshot?.getBoolean("isOnHold") == true || snapshot?.getBoolean("onHold") == true || call.isOnHold
+            val remoteHold = snapshot?.getBoolean("isOnHold") == true || snapshot?.getBoolean("onHold") == true || call.isOnHold || call.onHold == true
             val heldBy = snapshot?.getString("heldBy") ?: call.heldBy ?: ""
             val myPhone = getEffectivePhoneNumber()
             val isHeldByMe = heldBy.isNotBlank() && (heldBy == myPhone || com.example.util.ContactsHelper.numbersMatch(heldBy, myPhone))
@@ -5286,6 +5352,19 @@ class WebRtcEngine private constructor(private val context: Context) {
                         isActiveMatch && isPeerOrIceConnected()
                     }
                     else -> false
+                }
+            },
+            onTransportFailure = { failedType, failedCallId, hostUnreachable ->
+                if ((failedType == "incoming_call" || failedType == "call_offer") && hostUnreachable) {
+                    scope.launch(Dispatchers.Main) {
+                        val cur = _state.value
+                        if (cur.activeCall?.callId == failedCallId &&
+                            cur.callStatus == CallStatus.CALLING &&
+                            !ResilientDns.isNetworkInternetValidated(context)
+                        ) {
+                            _state.value = cur.copy(connectionStatusText = "No Internet / Weak Signal")
+                        }
+                    }
                 }
             }
         )

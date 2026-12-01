@@ -56,6 +56,7 @@ internal class CallFirestoreRestClient(
     ) -> Unit
 ) {
     private val httpClient = OkHttpClient.Builder()
+        .dns(ResilientDns)
         .dispatcher(Dispatcher().apply {
             maxRequests = 32
             maxRequestsPerHost = 16
@@ -71,47 +72,7 @@ internal class CallFirestoreRestClient(
     private val latestCandidatePatchMap = ConcurrentHashMap<String, List<String>>()
 
     fun parseCallDtoFromRestBody(callId: String, body: String): CallDto? {
-        val fields = JSONObject(body).optJSONObject("fields") ?: return null
-        fun str(k: String) = fields.optJSONObject(k)?.optString("stringValue")?.takeIf { it.isNotBlank() }
-        fun num(k: String) = fields.optJSONObject(k)?.optString("integerValue")?.toLongOrNull() ?: 0L
-        fun boolVal(k: String) = fields.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
-        fun strList(k: String): List<String> {
-            val vals = fields.optJSONObject(k)?.optJSONObject("arrayValue")?.optJSONArray("values") ?: return emptyList()
-            return (0 until vals.length()).mapNotNull { i -> vals.optJSONObject(i)?.optString("stringValue")?.takeIf { it.isNotBlank() } }
-        }
-        val st = try { CallStatus.valueOf(str("status") ?: "IDLE") } catch (_: Exception) { CallStatus.IDLE }
-        val ct = try { CallType.valueOf(str("callType") ?: "AUDIO") } catch (_: Exception) { CallType.AUDIO }
-        val vUpgradeStatus = str("videoUpgradeStatus")?.let {
-            try { VideoUpgradeStatus.valueOf(it) } catch (_: Exception) { null }
-        }
-        val dto = CallDto(
-            callId = str("callId") ?: callId,
-            callerNumber = str("callerNumber") ?: "",
-            calleeNumber = str("calleeNumber") ?: "",
-            callerName = str("callerName") ?: "",
-            calleeName = str("calleeName") ?: "",
-            callType = ct,
-            status = st,
-            offerSdp = str("offerSdp"),
-            answerSdp = str("answerSdp"),
-            videoUpgradeStatus = vUpgradeStatus,
-            videoUpgradeRequestedBy = str("videoUpgradeRequestedBy"),
-            isOnHold = boolVal("isOnHold") || boolVal("onHold"),
-            heldBy = str("heldBy"),
-            callerCandidates = strList("callerCandidates"),
-            calleeCandidates = strList("calleeCandidates"),
-            callerTuneTitle = str("callerTuneTitle"),
-            callerTuneAudioBase64 = str("callerTuneAudioBase64"),
-            callerTuneUrl = str("callerTuneUrl"),
-            callerTuneStartMs = num("callerTuneStartMs"),
-            callerTuneEndMs = num("callerTuneEndMs"),
-            callerFcmToken = str("callerFcmToken") ?: "",
-            callerWebToken = str("callerWebToken") ?: "",
-            calleeFcmToken = str("calleeFcmToken") ?: "",
-            calleeWebToken = str("calleeWebToken") ?: "",
-            reason = str("reason"),
-            iceRestartRequested = num("iceRestartRequested")
-        )
+        val dto = parseCallDtoFromDocJson(callId, JSONObject(body)) ?: return null
         if (dto.callerNumber.isNotBlank()) {
             onCallerMetaDiscovered(
                 dto.callId,
@@ -123,6 +84,126 @@ internal class CallFirestoreRestClient(
             )
         }
         return dto
+    }
+
+    fun queryPendingIncomingCallsViaRest(calleeVariations: List<String>): List<CallDto> {
+        val cleanVars = calleeVariations.filter { it.isNotBlank() }.distinct().take(10)
+        if (cleanVars.isEmpty()) return emptyList()
+        return try {
+            val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents:runQuery"
+            val payload = buildIncomingCallRunQueryBody(cleanVars)
+            val req = Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val body = resp.body?.string() ?: return emptyList()
+                val docs = parseRunQueryCallDocs(body)
+                for (dto in docs) {
+                    if (dto.callerNumber.isNotBlank()) {
+                        onCallerMetaDiscovered(
+                            dto.callId,
+                            dto.callerNumber,
+                            dto.callerName,
+                            dto.callType.name,
+                            dto.callerFcmToken,
+                            dto.callerWebToken
+                        )
+                    }
+                }
+                docs
+            }
+        } catch (e: Exception) {
+            Log.d("WebRtcEngine", "REST incoming calls query error: ${e.message}")
+            emptyList()
+        }
+    }
+
+    companion object {
+        internal fun parseCallDtoFromDocJson(fallbackCallId: String, docObj: JSONObject): CallDto? {
+            val fields = docObj.optJSONObject("fields") ?: return null
+            val docNameId = docObj.optString("name").substringAfterLast('/').takeIf { it.isNotBlank() }
+            val resolvedFallbackId = fallbackCallId.ifBlank { docNameId ?: "" }
+            fun str(k: String) = fields.optJSONObject(k)?.optString("stringValue")?.takeIf { it.isNotBlank() }
+            fun num(k: String) = fields.optJSONObject(k)?.optString("integerValue")?.toLongOrNull() ?: 0L
+            fun boolVal(k: String) = fields.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
+            fun strList(k: String): List<String> {
+                val vals = fields.optJSONObject(k)?.optJSONObject("arrayValue")?.optJSONArray("values") ?: return emptyList()
+                return (0 until vals.length()).mapNotNull { i -> vals.optJSONObject(i)?.optString("stringValue")?.takeIf { it.isNotBlank() } }
+            }
+            val st = try { CallStatus.valueOf(str("status") ?: "IDLE") } catch (_: Exception) { CallStatus.IDLE }
+            val ct = try { CallType.valueOf(str("callType") ?: "AUDIO") } catch (_: Exception) { CallType.AUDIO }
+            val vUpgradeStatus = str("videoUpgradeStatus")?.let {
+                try { VideoUpgradeStatus.valueOf(it) } catch (_: Exception) { null }
+            }
+            return CallDto(
+                callId = str("callId") ?: resolvedFallbackId,
+                callerNumber = str("callerNumber") ?: "",
+                calleeNumber = str("calleeNumber") ?: "",
+                callerName = str("callerName") ?: "",
+                calleeName = str("calleeName") ?: "",
+                callType = ct,
+                status = st,
+                createdAt = num("createdAt"),
+                endedAt = num("endedAt"),
+                offerSdp = str("offerSdp"),
+                answerSdp = str("answerSdp"),
+                videoUpgradeStatus = vUpgradeStatus,
+                videoUpgradeRequestedBy = str("videoUpgradeRequestedBy"),
+                isOnHold = boolVal("isOnHold") || boolVal("onHold"),
+                heldBy = str("heldBy"),
+                callerCandidates = strList("callerCandidates"),
+                calleeCandidates = strList("calleeCandidates"),
+                callerTuneTitle = str("callerTuneTitle"),
+                callerTuneAudioBase64 = str("callerTuneAudioBase64"),
+                callerTuneUrl = str("callerTuneUrl"),
+                callerTuneStartMs = num("callerTuneStartMs"),
+                callerTuneEndMs = num("callerTuneEndMs"),
+                callerFcmToken = str("callerFcmToken") ?: "",
+                callerWebToken = str("callerWebToken") ?: "",
+                calleeFcmToken = str("calleeFcmToken") ?: "",
+                calleeWebToken = str("calleeWebToken") ?: "",
+                reason = str("reason"),
+                iceRestartRequested = num("iceRestartRequested")
+            )
+        }
+
+        internal fun buildIncomingCallRunQueryBody(calleeVariations: List<String>): String {
+            val cleanVars = calleeVariations.filter { it.isNotBlank() }.distinct().take(10)
+            val inValues = JSONArray().apply {
+                cleanVars.forEach { put(JSONObject().put("stringValue", it)) }
+            }
+            val query = JSONObject().put(
+                "structuredQuery",
+                JSONObject()
+                    .put("from", JSONArray().put(JSONObject().put("collectionId", "calls")))
+                    .put(
+                        "where",
+                        JSONObject().put(
+                            "fieldFilter",
+                            JSONObject()
+                                .put("field", JSONObject().put("fieldPath", "calleeNumber"))
+                                .put("op", "IN")
+                                .put("value", JSONObject().put("arrayValue", JSONObject().put("values", inValues)))
+                        )
+                    )
+            )
+            return query.toString()
+        }
+
+        internal fun parseRunQueryCallDocs(body: String): List<CallDto> {
+            if (body.isBlank()) return emptyList()
+            val results = JSONArray(body)
+            val out = mutableListOf<CallDto>()
+            for (i in 0 until results.length()) {
+                val docObj = results.optJSONObject(i)?.optJSONObject("document") ?: continue
+                val docId = docObj.optString("name").substringAfterLast('/')
+                val dto = parseCallDtoFromDocJson(docId, docObj) ?: continue
+                out.add(dto)
+            }
+            return out
+        }
     }
 
     fun fetchCallDocViaRest(callId: String): CallDto? {

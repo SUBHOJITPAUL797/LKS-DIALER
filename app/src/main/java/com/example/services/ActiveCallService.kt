@@ -55,6 +55,17 @@ class ActiveCallService : Service() {
         val callId = intent?.getStringExtra("callId") ?: ""
         val callType = intent?.getStringExtra("callType") ?: "Audio"
 
+        // Satisfy startForegroundService() contract immediately before acquiring locks or touching WebRtcEngine
+        createNotificationChannel()
+        currentCallId = callId
+        currentCallType = callType
+        val initialEngine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
+        val activeCall = initialEngine?.state?.value?.activeCall
+        val isCaller = initialEngine?.state?.value?.isCaller == true
+        currentPeerName = if (isCaller) activeCall?.calleeName else activeCall?.callerName
+        currentPeerNumber = if (isCaller) activeCall?.calleeNumber else activeCall?.callerNumber
+        startForegroundImmediately(callType, initialEngine?.state?.value?.callStartedAtMillis ?: 0L)
+
         if (headsetButtonManager == null) {
             headsetButtonManager = HeadsetButtonManager(this).also { it.startListening() }
         } else {
@@ -152,18 +163,11 @@ class ActiveCallService : Service() {
             }
         }
 
-        createNotificationChannel()
+        return START_NOT_STICKY
+    }
 
-        currentCallId = callId
-        currentCallType = callType
-        val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
-        val activeCall = engine?.state?.value?.activeCall
-        val isCaller = engine?.state?.value?.isCaller == true
-        currentPeerName = if (isCaller) activeCall?.calleeName else activeCall?.callerName
-        currentPeerNumber = if (isCaller) activeCall?.calleeNumber else activeCall?.callerNumber
-
-        val notification = buildOngoingNotification(callStartedAtMillis = engine?.state?.value?.callStartedAtMillis ?: 0L)
-
+    private fun startForegroundImmediately(callType: String, callStartedAtMillis: Long) {
+        val notification = buildOngoingNotification(callStartedAtMillis = callStartedAtMillis)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -177,11 +181,21 @@ class ActiveCallService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (t: Throwable) {
+            android.util.Log.e("ActiveCallService", "Failed typed startForeground, trying fallback: ${t.message}")
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } catch (_: Throwable) {}
         }
-
-        return START_NOT_STICKY
     }
 
     private var currentCallId: String = ""
