@@ -260,7 +260,7 @@ class CallMessagingService : FirebaseMessagingService() {
                     )
                 }
                 val reason = remoteMessage.data["reason"]
-                val currentActiveCallId = engine?.state?.value?.activeCall?.callId
+                val currentActiveCallId = engine?.state?.value?.activeCall?.callId?.takeIf { it.isNotBlank() }
                 val isCurrentCall = currentActiveCallId == null || currentActiveCallId == callId
 
                 if (isCurrentCall) {

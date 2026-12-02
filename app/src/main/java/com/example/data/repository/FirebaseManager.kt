@@ -180,10 +180,20 @@ class FirebaseManager private constructor(private val context: Context) {
                 val users = snapshot.toObjects(UserDto::class.java).filter { it.phoneNumber.isNotBlank() }
                 _registeredUsers.value = users
                 
-                // Update current user if it was updated remotely
+                // Update current user if it was updated remotely, while strictly preserving local E2EE publicKey
                 _currentUser.value?.let { current ->
                     users.find { it.phoneNumber == current.phoneNumber }?.let { updated ->
-                        _currentUser.value = updated
+                        val localPublicKey = try {
+                            com.example.data.crypto.ChatCryptoManager.getInstance(context).getMyPublicKeyBase64()
+                        } catch (_: Exception) {
+                            current.publicKey
+                        }
+                        if (localPublicKey.isNotBlank() && updated.publicKey != localPublicKey) {
+                            _currentUser.value = updated.copy(publicKey = localPublicKey)
+                            syncChatPublicKey(localPublicKey)
+                        } else {
+                            _currentUser.value = updated
+                        }
                         syncCallerTuneToLocal(updated)
                     }
                 }
@@ -700,6 +710,21 @@ class FirebaseManager private constructor(private val context: Context) {
 
         // Fetch & update FCM token asynchronously
         fetchAndUpdateFcmToken()
+    }
+
+    fun syncChatPublicKey(publicKey: String) {
+        if (publicKey.isBlank() || !_isFirebaseConfigured.value) return
+        val currentPhone = _currentUser.value?.phoneNumber
+            ?: prefs.getString("user_phone", null)
+            ?: return
+        if (currentPhone.isBlank()) return
+        try {
+            FirebaseFirestore.getInstance().collection("users")
+                .document(currentPhone)
+                .set(mapOf("publicKey" to publicKey), com.google.firebase.firestore.SetOptions.merge())
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to sync chat public key: ${e.message}")
+        }
     }
 
     fun updateProfile(displayName: String, statusMessage: String, profilePicUrl: String = "") {

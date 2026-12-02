@@ -1454,9 +1454,15 @@ class WebRtcEngine private constructor(private val context: Context) {
                             startCallTimer()
                         }
                     }
+                } else if (newState == PeerConnection.PeerConnectionState.DISCONNECTED) {
+                    Log.i("WebRtcEngine", "PeerConnectionState=DISCONNECTED for $callId — immediately checking if remote peer hung up")
+                    verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
+                } else if (newState == PeerConnection.PeerConnectionState.CLOSED) {
+                    Log.i("WebRtcEngine", "PeerConnectionState=CLOSED for $callId — checking remote hangup")
+                    verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
                 } else if (newState == PeerConnection.PeerConnectionState.FAILED) {
-                    // Do NOT immediately drop the call on PeerConnectionState.FAILED:
-                    // allow onIceConnectionChange(FAILED) to run triggerSeamlessIceRestart() and its 20s recovery window!
+                    // Check immediately if remote peer ended the call before attempting seamless ICE restart
+                    verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
                     Log.w("WebRtcEngine", "PeerConnectionState=FAILED for $callId — delegating to seamless ICE restart recovery")
                     triggerSeamlessIceRestart(callId, isCaller)
                 }
@@ -1505,6 +1511,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                             "ICE_DISCONNECTED_RECOVERING",
                             mapOf("callId" to callId, "isCaller" to isCaller)
                         )
+                        // Immediately check whether the peer just cut the call (0ms, 350ms, 900ms)
+                        // so we hang up in <200ms instead of showing Reconnecting for 25s!
+                        verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
                         if (_state.value.callStatus == CallStatus.ANSWERED) {
                             _state.value = _state.value.copy(connectionStatusText = "Reconnecting...")
                         }
@@ -1516,21 +1525,23 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     _state.value.callStatus == CallStatus.ANSWERED &&
                                     (peerConnection?.iceConnectionState() == PeerConnection.IceConnectionState.DISCONNECTED ||
                                      peerConnection?.iceConnectionState() == PeerConnection.IceConnectionState.FAILED)) {
+                                    verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
                                     Log.i("WebRtcEngine", "ICE DISCONNECTED for 3.5s ── triggering proactive ICE restart")
                                     triggerSeamlessIceRestart(callId, isCaller)
                                 }
-                                delay(21500)
+                                delay(10500)
                                 if (_state.value.activeCall?.callId == callId &&
                                     _state.value.callStatus == CallStatus.ANSWERED &&
                                     peerConnection?.iceConnectionState() != PeerConnection.IceConnectionState.CONNECTED &&
                                     peerConnection?.iceConnectionState() != PeerConnection.IceConnectionState.COMPLETED) {
-                                    Log.w("WebRtcEngine", "ICE DISCONNECTED 25s timeout — ending call")
+                                    Log.w("WebRtcEngine", "ICE DISCONNECTED 14s timeout — ending call")
                                     endCallInternalLocal(CallStatus.ENDED)
                                 }
                             }
                         }
                     }
                     PeerConnection.IceConnectionState.FAILED -> {
+                        verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
                         com.example.util.logging.LksLogger.mutateCallDiagnostic(callId) {
                             it.iceFailureCount += 1
                         }
@@ -1546,7 +1557,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                         triggerSeamlessIceRestart(callId, isCaller)
                         if (reconnectJob == null || reconnectJob?.isActive == false) {
                             reconnectJob = scope.launch {
-                                delay(20000)
+                                delay(15000)
                                 if (_state.value.activeCall?.callId == callId &&
                                     _state.value.callStatus == CallStatus.ANSWERED &&
                                     !isPeerOrIceConnected()) {
@@ -1559,6 +1570,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     PeerConnection.IceConnectionState.CLOSED -> {
                         reconnectJob?.cancel()
                         reconnectJob = null
+                        verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
                     }
                     else -> {}
                 }
@@ -4035,7 +4047,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val connectedNow = isPeerOrIceConnected()
                     val (serverCall, serverDoc) = fetchCallDocRaceServerAndRest(
                         callId = callId,
-                        timeoutMs = if (connectedNow) 2500L else 3800L
+                        timeoutMs = if (connectedNow) 2000L else 3800L
                     ) { dto ->
                         val isTerminal = dto.status == CallStatus.ENDED ||
                             dto.status == CallStatus.DECLINED ||
@@ -4053,6 +4065,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                             !isCaller && !connectedNow ->
                                 dto.callerCandidates.any { it !in processedCandidateStrings } ||
                                     dto.callerCandidates.any { it.contains("typ relay") }
+                            connectedNow ->
+                                dto.videoUpgradeStatus != null ||
+                                    dto.iceRestartRequested > lastProcessedIceRestartTimestamp
                             else -> true
                         }
                     }
@@ -4077,7 +4092,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     Log.d("WebRtcEngine", "Active call polling error: ${e.message}")
                 }
                 val pollDelay = when {
-                    _state.value.callStatus == CallStatus.ANSWERED && isPeerOrIceConnected() -> 1200L
+                    _state.value.callStatus == CallStatus.ANSWERED && isPeerOrIceConnected() -> 650L
                     _state.value.callStatus == CallStatus.ANSWERED -> 180L
                     else -> 320L
                 }
@@ -4106,13 +4121,13 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
         val safeCall = if (call.callId.isBlank() && effectiveCallId.isNotBlank()) call.copy(callId = effectiveCallId) else call
         // ⚡ Priority Terminal Status Check: If call was ended remotely, hang up immediately!
-        if (call.status == CallStatus.ENDED || call.status == CallStatus.DECLINED || call.status == CallStatus.MISSED) {
+        if (safeCall.status == CallStatus.ENDED || safeCall.status == CallStatus.DECLINED || safeCall.status == CallStatus.MISSED) {
             activeCallPollingJob?.cancel()
             activeCallPollingJob = null
-            Log.i("WebRtcEngine", "⚡ handleCallDocumentUpdate: call ${call.callId} remote status is ${call.status} (reason=${call.reason}) ── hanging up immediately!")
-            markCallTerminated(call.callId)
+            Log.i("WebRtcEngine", "⚡ handleCallDocumentUpdate: call ${safeCall.callId} remote status is ${safeCall.status} (reason=${safeCall.reason}) ── hanging up immediately!")
+            markCallTerminated(safeCall.callId)
             if (_state.value.callStatus != CallStatus.ENDED && _state.value.callStatus != CallStatus.DECLINED) {
-                endCallInternalLocal(call.status, call.reason)
+                endCallInternalLocal(safeCall.status, safeCall.reason)
             }
             return
         }
@@ -4812,12 +4827,67 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         timerJob = scope.launch {
             while (_state.value.callStatus == CallStatus.ANSWERED) {
-                val elapsed = ((System.currentTimeMillis() - startMillis) / 1000).toInt().coerceAtLeast(0)
-                _state.value = _state.value.copy(callDurationSeconds = elapsed)
-                if (elapsed % 2 == 0) {
-                    monitorCallQuality()
+                val iceState = peerConnection?.iceConnectionState()
+                val pcState = try { peerConnection?.connectionState() } catch (_: Throwable) { null }
+                val isTransportDisconnected = iceState == PeerConnection.IceConnectionState.DISCONNECTED ||
+                    iceState == PeerConnection.IceConnectionState.CLOSED ||
+                    iceState == PeerConnection.IceConnectionState.FAILED ||
+                    pcState == PeerConnection.PeerConnectionState.DISCONNECTED ||
+                    pcState == PeerConnection.PeerConnectionState.CLOSED ||
+                    pcState == PeerConnection.PeerConnectionState.FAILED
+                if (!isTransportDisconnected) {
+                    val elapsed = ((System.currentTimeMillis() - startMillis) / 1000).toInt().coerceAtLeast(0)
+                    _state.value = _state.value.copy(callDurationSeconds = elapsed)
+                    if (elapsed % 2 == 0) {
+                        monitorCallQuality()
+                    }
                 }
                 delay(1000)
+            }
+        }
+    }
+
+    /**
+     * Immediately queries Firestore Server + HTTP REST when WebRTC transport drops (DISCONNECTED / CLOSED / FAILED)
+     * during an active call. When the remote peer cuts the call, their PeerConnection closes and sends a DTLS
+     * close_notify / ICE disconnect packet over the live media path; verifying remote call status at 0ms, 350ms,
+     * and 900ms terminates the local call screen in <200ms instead of lingering in "Connected"/"Reconnecting".
+     */
+    private fun verifyRemoteHangupOnTransportDisconnect(callId: String, isCaller: Boolean) {
+        if (callId.isBlank() || isCallTerminated(callId)) return
+        scope.launch(Dispatchers.IO) {
+            val checkDelays = longArrayOf(0L, 350L, 900L)
+            for (waitMs in checkDelays) {
+                if (waitMs > 0L) delay(waitMs)
+                if (_state.value.activeCall?.callId != callId ||
+                    _state.value.callStatus == CallStatus.IDLE ||
+                    _state.value.callStatus == CallStatus.ENDED ||
+                    _state.value.callStatus == CallStatus.DECLINED ||
+                    isCallTerminated(callId)
+                ) {
+                    return@launch
+                }
+                val (remoteCall, remoteDoc) = try {
+                    fetchCallDocRaceServerAndRest(callId = callId, timeoutMs = 1400L) { dto ->
+                        dto.status == CallStatus.ENDED ||
+                            dto.status == CallStatus.DECLINED ||
+                            dto.status == CallStatus.MISSED
+                    }
+                } catch (_: Exception) {
+                    null to null
+                }
+                if (remoteCall != null && (
+                        remoteCall.status == CallStatus.ENDED ||
+                            remoteCall.status == CallStatus.DECLINED ||
+                            remoteCall.status == CallStatus.MISSED
+                        )
+                ) {
+                    Log.i("WebRtcEngine", "⚡ verifyRemoteHangupOnTransportDisconnect: peer ended call $callId (${remoteCall.status}) — ending immediately!")
+                    withContext(Dispatchers.Main) {
+                        handleCallDocumentUpdate(remoteCall, remoteDoc, isCaller)
+                    }
+                    return@launch
+                }
             }
         }
     }
@@ -5197,23 +5267,39 @@ class WebRtcEngine private constructor(private val context: Context) {
                     )
                 }
 
-                if (call != null) {
-                    val otherPartyNumber = if (isCaller) call.calleeNumber else call.callerNumber
-                    val currentName = FirebaseManager.getInstance(context).currentUser.value?.displayName ?: currentPhone
-                    val targetFcm = if (isCaller) call.calleeFcmToken else call.callerFcmToken
-                    val targetWeb = if (isCaller) call.calleeWebToken else call.callerWebToken
-                    if (otherPartyNumber.isNotBlank()) {
-                        triggerPushNotification(
-                            calleeNumber = otherPartyNumber,
-                            callerName = currentName,
-                            callerNumber = currentPhone,
-                            callType = call.callType.name,
-                            callId = callId,
-                            type = "call_ended",
-                            explicitFcmToken = targetFcm.ifBlank { pushTokenCache[otherPartyNumber]?.first },
-                            explicitWebToken = targetWeb.ifBlank { pushTokenCache[otherPartyNumber]?.second }
-                        )
+                val otherPartyNumber = if (isCaller) {
+                    call?.calleeNumber?.takeIf { it.isNotBlank() } ?: ""
+                } else {
+                    resolveCallerNumberForCall(callId, call?.callerNumber)
+                }
+                val currentName = FirebaseManager.getInstance(context).currentUser.value?.displayName ?: currentPhone
+                val (resolvedFcm, resolvedWeb) = if (isCaller) {
+                    var fcm = call?.calleeFcmToken ?: ""
+                    var web = call?.calleeWebToken ?: ""
+                    if ((fcm.isBlank() || web.isBlank()) && otherPartyNumber.isNotBlank()) {
+                        for (v in com.example.util.ContactsHelper.generateNumberVariations(otherPartyNumber)) {
+                            val cached = pushTokenCache[v]
+                            if (cached != null) {
+                                if (fcm.isBlank()) fcm = cached.first
+                                if (web.isBlank()) web = cached.second
+                            }
+                        }
                     }
+                    Pair(fcm, web)
+                } else {
+                    resolveCallerTokensForCall(callId, otherPartyNumber, call)
+                }
+                if (otherPartyNumber.isNotBlank()) {
+                    triggerPushNotification(
+                        calleeNumber = otherPartyNumber,
+                        callerName = currentName,
+                        callerNumber = currentPhone,
+                        callType = (call?.callType ?: _state.value.callType).name,
+                        callId = callId,
+                        type = "call_ended",
+                        explicitFcmToken = resolvedFcm.ifBlank { null },
+                        explicitWebToken = resolvedWeb.ifBlank { null }
+                    )
                 }
             }
 
@@ -5229,7 +5315,7 @@ class WebRtcEngine private constructor(private val context: Context) {
     fun declineCall(targetCallId: String? = null, targetCallerNumber: String? = null, reason: String? = null) {
         val call = _state.value.activeCall
         val callId = targetCallId?.takeIf { it.isNotBlank() } ?: call?.callId
-        val callerNumber = targetCallerNumber?.takeIf { it.isNotBlank() } ?: call?.callerNumber ?: ""
+        val callerNumber = resolveCallerNumberForCall(callId ?: "", targetCallerNumber?.takeIf { it.isNotBlank() } ?: call?.callerNumber)
         val callType = call?.callType ?: CallType.VIDEO
 
         if (!callId.isNullOrBlank()) {
@@ -5265,8 +5351,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             if (callerNumber.isNotBlank()) {
                 val currentPhone = getEffectivePhoneNumber()
                 val currentName = FirebaseManager.getInstance(context).currentUser.value?.displayName ?: currentPhone
-                val targetFcm = call?.callerFcmToken ?: ""
-                val targetWeb = call?.callerWebToken ?: ""
+                val (resolvedFcm, resolvedWeb) = resolveCallerTokensForCall(callId, callerNumber, call)
                 triggerPushNotification(
                     calleeNumber = callerNumber,
                     callerName = currentName,
@@ -5275,8 +5360,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                     callId = callId,
                     type = "call_declined",
                     reason = reason,
-                    explicitFcmToken = targetFcm.ifBlank { pushTokenCache[callerNumber]?.first },
-                    explicitWebToken = targetWeb.ifBlank { pushTokenCache[callerNumber]?.second }
+                    explicitFcmToken = resolvedFcm.ifBlank { null },
+                    explicitWebToken = resolvedWeb.ifBlank { null }
                 )
             }
 
@@ -5300,13 +5385,13 @@ class WebRtcEngine private constructor(private val context: Context) {
     fun forceEndCallFromPush(callId: String, status: CallStatus = CallStatus.MISSED, reason: String? = null) {
         markCallTerminated(callId)
         scope.launch {
-            val activeCallId = _state.value.activeCall?.callId
+            val activeCallId = _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }
             // Industry Standard: ONLY end the call if the push callId matches the active call.
             // Prevents stale pushes from a previous call killing a live call with a different person.
             if (activeCallId != null && activeCallId == callId) {
                 Log.d("WebRtcEngine", "⚡ forceEndCallFromPush: ending active call $activeCallId for push $callId with status $status, reason $reason")
                 endCallInternalLocal(status, reason)
-            } else if (activeCallId == null && (currentListeningCallId == callId || _state.value.callStatus != CallStatus.IDLE)) {
+            } else if (activeCallId == null && (currentListeningCallId == callId || activeCallSessionId == callId || _state.value.callStatus != CallStatus.IDLE)) {
                 Log.d("WebRtcEngine", "⚡ forceEndCallFromPush: terminating unattached call (status=${_state.value.callStatus}) for push $callId")
                 endCallInternalLocal(status, reason)
             } else {

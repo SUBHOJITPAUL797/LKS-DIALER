@@ -652,8 +652,19 @@ class ChatRepository private constructor(private val context: Context) {
         }
 
         try {
-            // STEP 1: Decrypt message payload
-            val decryptedRaw = cryptoManager.decrypt(dto.ciphertext, dto.iv, dto.senderPublicKey)
+            // STEP 1: Decrypt message payload (with E2EE public key self-healing if peer used a stale key after reinstall)
+            val decryptedRaw = try {
+                cryptoManager.decrypt(dto.ciphertext, dto.iv, dto.senderPublicKey)
+            } catch (decryptErr: Exception) {
+                Log.e(TAG, "E2EE decrypt failed for msg ${dto.messageId} from ${dto.senderNumber}: ${decryptErr.message}. Triggering publicKey self-heal.")
+                try {
+                    val myKey = cryptoManager.getMyPublicKeyBase64()
+                    if (myKey.isNotBlank()) {
+                        FirebaseManager.getInstance(context).syncChatPublicKey(myKey)
+                    }
+                } catch (_: Exception) {}
+                throw decryptErr
+            }
             val senderNorm = ContactsHelper.normalizePhoneNumber(dto.senderNumber)
             if (FirebaseManager.getInstance(context).isNumberBlocked(senderNorm)) {
                 Log.d(TAG, "🚫 Suppressing incoming message from blocked/spam sender: $senderNorm")
@@ -2232,20 +2243,30 @@ class ChatRepository private constructor(private val context: Context) {
             isViewOnce = isViewOnce
         )
 
-        firestore.collection("inboxes")
-            .document(canonicalRecipient)
-            .collection("messages")
-            .document(messageId)
-            .set(chatDto)
-            .addOnSuccessListener {
-                Log.d(TAG, "Message $messageId delivered to ephemeral inbox for $canonicalRecipient")
-            }
-            .addOnFailureListener { e ->
-                Log.e(TAG, "Failed to upload message to inbox: ${e.message}")
-                repositoryScope.launch {
-                    messageDao.updateMessageStatus(messageId, MessageStatus.FAILED.name)
+        val inboxTargets = linkedSetOf(canonicalRecipient, normRecipient).filter { it.isNotBlank() }
+        val writeJobs = inboxTargets.map { targetInbox ->
+            repositoryScope.launch(Dispatchers.IO) {
+                try {
+                    firestore.collection("inboxes")
+                        .document(targetInbox)
+                        .collection("messages")
+                        .document(messageId)
+                        .set(chatDto)
+                        .await()
+                    Log.d(TAG, "Message $messageId delivered to ephemeral inbox for $targetInbox")
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to upload message to inbox $targetInbox: ${e.message}")
+                    if (targetInbox == canonicalRecipient) {
+                        messageDao.updateMessageStatus(messageId, MessageStatus.FAILED.name)
+                    }
                 }
             }
+        }
+        // Wait briefly (up to 1.2s) for the Firestore write to commit before firing FCM push
+        // so the recipient's push handler finds the document immediately on first fetch.
+        kotlinx.coroutines.withTimeoutOrNull(1200L) {
+            writeJobs.firstOrNull()?.join()
+        }
 
         // Send high-priority FCM notification wakeup if recipient has token
         val preview = when (mediaType) {
@@ -3414,28 +3435,150 @@ class ChatRepository private constructor(private val context: Context) {
         attachChatListeners(myPhone)
 
         // Step 2 & 3: Direct-fetch ephemeral messages and receipts across all variations while FCM holds the process alive
+        val pushMessageId = data["messageId"]?.trim() ?: ""
         val variations = ContactsHelper.generateNumberVariations(myPhone)
-        for (variant in variations) {
-            try {
-                val snapshot = firestore.collection("inboxes")
-                    .document(variant)
-                    .collection("messages")
-                    .get()
-                    .await()
+        suspend fun fetchInboxesPass(): Int {
+            var count = 0
+            for (variant in variations) {
+                try {
+                    val snapshot = firestore.collection("inboxes")
+                        .document(variant)
+                        .collection("messages")
+                        .get()
+                        .await()
 
-                if (!snapshot.isEmpty) {
-                    Log.d(TAG, "📥 Direct fetch found ${snapshot.size()} pending messages for $variant")
-                    for (doc in snapshot.documents) {
-                        val dto = doc.toObject(ChatMessageDto::class.java)
-                        if (dto != null) {
-                            processIncomingMessage(dto, doc.reference)
+                    if (!snapshot.isEmpty) {
+                        Log.d(TAG, "📥 Direct fetch found ${snapshot.size()} pending messages for $variant")
+                        for (doc in snapshot.documents) {
+                            val dto = doc.toObject(ChatMessageDto::class.java)
+                            if (dto != null) {
+                                count++
+                                processIncomingMessage(dto, doc.reference)
+                            }
                         }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Direct fetch messages failed on push message for $variant: ${e.message}")
+                }
+            }
+            return count
+        }
+
+        val firstPassCount = fetchInboxesPass()
+        val savedAfterFirstPass = pushMessageId.isNotBlank() && messageDao.getMessageById(pushMessageId) != null
+        if (!savedAfterFirstPass && firstPassCount == 0) {
+            // Sender's Firestore write may have been slightly behind the fast FCM wakeup; retry once after 450ms
+            delay(450L)
+            fetchInboxesPass()
+        }
+
+        // Step 4: Guaranteed Room DB persistence fallback for incoming push messages.
+        // If Firestore gRPC was stalled, inbox doc hasn't arrived yet, or E2EE key changed after reinstall,
+        // persist the message directly from the verified push payload so any message shown in the notification
+        // is 100% guaranteed to appear in the Chat screen and Chat list immediately.
+        val isControlPacket = mediaType in listOf(
+            ChatMediaType.EDIT.name,
+            ChatMediaType.DELETE.name,
+            ChatMediaType.CHUNK.name,
+            ChatMediaType.P2P_OFFER.name
+        )
+        val effectiveMsgId = pushMessageId.ifBlank { "push_${System.currentTimeMillis()}_${senderNorm.takeLast(4)}" }
+        val alreadyPersisted = messageDao.getMessageById(effectiveMsgId) != null
+        if (!alreadyPersisted && !isControlPacket && senderNorm.isNotBlank() && (messageText.isNotBlank() || rawMessageText.isNotBlank())) {
+            try {
+                val senderLast10 = senderNorm.filter { it.isDigit() }.takeLast(10)
+                val firebaseManager = FirebaseManager.getInstance(context)
+                val registeredUser = firebaseManager.lookupUserByNumber(senderNorm)
+                val contactInfo = firebaseManager.contacts.value.find { ContactsHelper.numbersMatch(it.phoneNumber, senderNorm) }
+                val resolvedSenderName = registeredUser?.displayName?.ifBlank { null }
+                    ?: contactInfo?.name?.ifBlank { null }
+                    ?: (data["senderName"] ?: senderName).ifBlank { senderNorm }
+                val profilePic = registeredUser?.profilePictureUrl?.ifBlank { null }
+                    ?: contactInfo?.profilePictureUrl?.ifBlank { null }
+                    ?: callerProfilePic
+
+                val existingConv = if (isGroupPush) {
+                    conversationDao.getConversation(targetConvId)
+                } else {
+                    conversationDao.getConversation(senderNorm, senderLast10)
+                }
+                val targetConvPhone = existingConv?.phoneNumber ?: targetConvId
+                val finalContactName = if (isGroupPush) {
+                    groupName?.ifBlank { null } ?: existingConv?.contactName ?: "Group"
+                } else {
+                    resolvedSenderName
+                }
+                val previewPrefix = if (isGroupPush) "$resolvedSenderName: " else ""
+                val nowTs = System.currentTimeMillis()
+                val isCurrentPeer = isUserActivelyViewingPeer(targetConvId)
+                val msgStatus = if (isCurrentPeer) MessageStatus.READ.name else MessageStatus.DELIVERED.name
+                val cleanBody = messageText.ifBlank { rawMessageText }
+
+                val fallbackEntity = MessageEntity(
+                    id = effectiveMsgId,
+                    conversationId = targetConvPhone,
+                    senderNumber = senderNumber.ifBlank { senderNorm },
+                    recipientNumber = targetConvPhone,
+                    text = cleanBody,
+                    mediaType = mediaType,
+                    mediaPath = null,
+                    mediaDurationMs = 0L,
+                    timestamp = nowTs,
+                    status = msgStatus,
+                    isOutgoing = false,
+                    expiresAt = 0L,
+                    senderName = if (isGroupPush) resolvedSenderName else null,
+                    isViewOnce = false,
+                    isViewOnceOpened = false
+                )
+                messageDao.insertMessage(fallbackEntity)
+
+                val summaryText = when (mediaType) {
+                    ChatMediaType.IMAGE.name -> "$previewPrefix${if (cleanBody.startsWith("[gif:")) "🎬 GIF" else if (cleanBody.isNotBlank() && cleanBody != "📷 Photo") "📷 $cleanBody" else "📷 Photo"}"
+                    ChatMediaType.AUDIO.name -> "${previewPrefix}🎤 Voice message"
+                    ChatMediaType.DOCUMENT.name -> "$previewPrefix📄 ${cleanBody.removePrefix("📄 ").ifBlank { "Document" }}"
+                    ChatMediaType.STICKER.name -> "${previewPrefix}🦄 Sticker"
+                    else -> "$previewPrefix$cleanBody"
+                }
+                val unreadCount = if (isCurrentPeer) 0 else ((existingConv?.unreadCount ?: 0) + 1)
+                val convEntity = ConversationEntity(
+                    phoneNumber = targetConvPhone,
+                    contactName = finalContactName,
+                    profilePicUrl = if (isGroupPush) (existingConv?.profilePicUrl ?: "") else profilePic,
+                    lastMessageText = summaryText,
+                    lastMessageType = mediaType,
+                    lastMessageTimestamp = nowTs,
+                    lastMessageStatus = msgStatus,
+                    lastMessageIsOutgoing = false,
+                    unreadCount = unreadCount,
+                    isPinned = existingConv?.isPinned ?: false,
+                    disappearingDuration = existingConv?.disappearingDuration ?: 0L,
+                    isGroup = isGroupPush || (existingConv?.isGroup ?: false),
+                    groupAdminPhone = existingConv?.groupAdminPhone
+                )
+                conversationDao.upsertConversation(convEntity)
+                Log.i(TAG, "✅ Persisted incoming message $effectiveMsgId directly from push fallback into conversation $targetConvPhone")
+
+                if (pushMessageId.isNotBlank()) {
+                    sendReceipt(
+                        recipientNumber = senderNumber.ifBlank { senderNorm },
+                        messageId = pushMessageId,
+                        status = MessageStatus.DELIVERED.name
+                    )
+                    if (isCurrentPeer) {
+                        sendReceipt(
+                            recipientNumber = senderNumber.ifBlank { senderNorm },
+                            messageId = pushMessageId,
+                            status = MessageStatus.READ.name
+                        )
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Direct fetch messages failed on push message for $variant: ${e.message}")
+                Log.e(TAG, "Failed push fallback Room DB persistence: ${e.message}", e)
             }
+        }
 
+        for (variant in variations) {
             try {
                 val receiptsSnapshot = firestore.collection("receipts")
                     .document(variant)

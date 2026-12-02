@@ -347,60 +347,82 @@ internal class CallFirestoreRestClient(
                 }
             }
         }
-        val mutexToUse = if (isCandidateOnlyPatch) candidatePatchMutex else priorityPatchMutex
+        val statusVal = stringFields["status"]
+        val isTerminalStatusPatch = statusVal == CallStatus.ENDED.name ||
+            statusVal == CallStatus.DECLINED.name ||
+            statusVal == CallStatus.MISSED.name
+        val mutexToUse = when {
+            isTerminalStatusPatch -> null
+            isCandidateOnlyPatch -> candidatePatchMutex
+            else -> priorityPatchMutex
+        }
         scope.launch(Dispatchers.IO) {
-            mutexToUse.withLock {
-                val startMs = System.currentTimeMillis()
-                try {
-                    val effectiveListFields = mutableMapOf<String, List<String>>()
-                    for ((k, list) in snapshotLists) {
-                        if (k == "callerCandidates" || k == "calleeCandidates") {
-                            val latest = latestCandidatePatchMap["$callId:$k"] ?: list
-                            effectiveListFields[k] = latest
-                        } else {
-                            effectiveListFields[k] = list
-                        }
+            suspend fun executePatchBlock() {
+                val effectiveListFields = mutableMapOf<String, List<String>>()
+                for ((k, list) in snapshotLists) {
+                    if (k == "callerCandidates" || k == "calleeCandidates") {
+                        val latest = latestCandidatePatchMap["$callId:$k"] ?: list
+                        effectiveListFields[k] = latest
+                    } else {
+                        effectiveListFields[k] = list
                     }
-                    if (isCandidateOnlyPatch && effectiveListFields.isEmpty()) return@withLock
-
-                    val allKeys = mutableListOf<String>()
-                    val fieldsObj = JSONObject()
-                    for ((k, v) in stringFields) {
-                        allKeys.add(k)
-                        fieldsObj.put(k, JSONObject().put("stringValue", v))
-                    }
-                    for ((k, v) in longFields) {
-                        allKeys.add(k)
-                        fieldsObj.put(k, JSONObject().put("integerValue", v.toString()))
-                    }
-                    for ((k, list) in effectiveListFields) {
-                        allKeys.add(k)
-                        val arr = JSONArray()
-                        for (item in list) {
-                            arr.put(JSONObject().put("stringValue", item))
-                        }
-                        fieldsObj.put(k, JSONObject().put("arrayValue", JSONObject().put("values", arr)))
-                    }
-                    val maskQuery = allKeys.joinToString("&") { "updateMask.fieldPaths=${URLEncoder.encode(it, "UTF-8")}" }
-                    val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId?$maskQuery"
-                    val bodyJson = JSONObject().put("fields", fieldsObj).toString()
-                    val req = Request.Builder()
-                        .url(url)
-                        .patch(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                        .build()
-                    httpClient.newCall(req).execute().use { resp ->
-                        val ms = System.currentTimeMillis() - startMs
-                        if (resp.isSuccessful) {
-                            Log.d("WebRtcEngine", "⚡ REST PATCH succeeded in ${ms}ms for call $callId (fields=${allKeys.joinToString(",")})")
-                        } else {
-                            val errBody = try { resp.body?.string()?.take(200) ?: "" } catch (_: Exception) { "" }
-                            Log.w("WebRtcEngine", "⚠️ REST PATCH HTTP ${resp.code} in ${ms}ms for $callId (fields=${allKeys.joinToString(",")}): $errBody")
-                        }
-                    }
-                } catch (e: Exception) {
-                    val ms = System.currentTimeMillis() - startMs
-                    logRestWarningThrottled(callId, "REST PATCH error in ${ms}ms for $callId: ${e.javaClass.simpleName}: ${e.message}", countTimeout = true)
                 }
+                if (isCandidateOnlyPatch && effectiveListFields.isEmpty()) return
+
+                val allKeys = mutableListOf<String>()
+                val fieldsObj = JSONObject()
+                for ((k, v) in stringFields) {
+                    allKeys.add(k)
+                    fieldsObj.put(k, JSONObject().put("stringValue", v))
+                }
+                for ((k, v) in longFields) {
+                    allKeys.add(k)
+                    fieldsObj.put(k, JSONObject().put("integerValue", v.toString()))
+                }
+                for ((k, list) in effectiveListFields) {
+                    allKeys.add(k)
+                    val arr = JSONArray()
+                    for (item in list) {
+                        arr.put(JSONObject().put("stringValue", item))
+                    }
+                    fieldsObj.put(k, JSONObject().put("arrayValue", JSONObject().put("values", arr)))
+                }
+                val maskQuery = allKeys.joinToString("&") { "updateMask.fieldPaths=${URLEncoder.encode(it, "UTF-8")}" }
+                val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId?$maskQuery"
+                val bodyJson = JSONObject().put("fields", fieldsObj).toString()
+                val maxAttempts = if (isTerminalStatusPatch) 2 else 1
+                var attempt = 0
+                while (attempt < maxAttempts) {
+                    attempt++
+                    val startMs = System.currentTimeMillis()
+                    var succeeded = false
+                    try {
+                        val req = Request.Builder()
+                            .url(url)
+                            .patch(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                            .build()
+                        httpClient.newCall(req).execute().use { resp ->
+                            val ms = System.currentTimeMillis() - startMs
+                            if (resp.isSuccessful) {
+                                succeeded = true
+                                Log.d("WebRtcEngine", "⚡ REST PATCH succeeded in ${ms}ms for call $callId (fields=${allKeys.joinToString(",")})")
+                            } else {
+                                val errBody = try { resp.body?.string()?.take(200) ?: "" } catch (_: Exception) { "" }
+                                Log.w("WebRtcEngine", "⚠️ REST PATCH HTTP ${resp.code} in ${ms}ms for $callId (fields=${allKeys.joinToString(",")}): $errBody")
+                            }
+                        }
+                    } catch (e: Exception) {
+                        val ms = System.currentTimeMillis() - startMs
+                        logRestWarningThrottled(callId, "REST PATCH error in ${ms}ms for $callId: ${e.javaClass.simpleName}: ${e.message}", countTimeout = true)
+                    }
+                    if (succeeded || attempt >= maxAttempts) break
+                    kotlinx.coroutines.delay(150L)
+                }
+            }
+            if (mutexToUse != null) {
+                mutexToUse.withLock { executePatchBlock() }
+            } else {
+                executePatchBlock()
             }
         }
     }
