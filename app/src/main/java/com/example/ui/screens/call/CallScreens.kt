@@ -1713,7 +1713,11 @@ fun ActiveAudioCallScreen(
                         state.networkQualityBars == 3 -> com.example.ui.theme.SignalAmber
                         else -> com.example.ui.theme.CrimsonAlert
                     }
+                    val isStillConnectingAudio = state.callStartedAtMillis == 0L &&
+                        state.callDurationSeconds == 0 &&
+                        state.connectionStatusText.contains("Connecting", ignoreCase = true)
                     val qualityText = when {
+                        isStillConnectingAudio -> "Connecting audio..."
                         state.callQualityBadge.isNotBlank() && state.callQualityBadge != "Connecting..." -> state.callQualityBadge
                         state.networkQualityBars >= 4 -> "HD Audio"
                         state.networkQualityBars == 3 -> "Good"

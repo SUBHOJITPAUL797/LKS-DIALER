@@ -61,8 +61,8 @@ fun ShakeReportDialog(
     val isUploading = uploadState is CloudReportUploadState.Uploading
     val uploadedReportId = (uploadState as? CloudReportUploadState.Uploaded)?.reportId
 
-    val recentLogs = remember { LksLogger.getRecentLogs(800) }
-    val errorDigest = remember { LksLogger.getErrorDigest(60) }
+    val recentLogs = remember { LksLogger.getRecentLogs(2500) }
+    val errorDigest = remember { LksLogger.getErrorDigest(150) }
     val scheduledPending = remember { ScheduledMessageManager.scheduledMessages.value.size }
 
     Dialog(
@@ -438,7 +438,7 @@ fun LiveLogViewerDialog(
     val isUploadingCloud = cloudUploadState is CloudReportUploadState.Uploading
     val lastUploadedReportId = (cloudUploadState as? CloudReportUploadState.Uploaded)?.reportId
 
-    val allLogs = remember(refreshTick) { LksLogger.getRecentLogs(1500) }
+    val allLogs = remember(refreshTick) { LksLogger.getRecentLogs(2500) }
 
     val filteredLogs = remember(allLogs, searchQuery, selectedFilter) {
         allLogs.filter { line ->

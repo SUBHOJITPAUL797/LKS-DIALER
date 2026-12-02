@@ -7,6 +7,7 @@ import com.example.data.model.CallType
 import com.example.data.model.VideoUpgradeStatus
 import com.example.util.CallerTuneInfo
 import com.example.util.ContactsHelper
+import com.example.util.logging.LksLogger
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Source
@@ -62,14 +63,28 @@ internal class CallFirestoreRestClient(
             maxRequestsPerHost = 16
         })
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-        .connectTimeout(2200, TimeUnit.MILLISECONDS)
-        .readTimeout(2500, TimeUnit.MILLISECONDS)
-        .writeTimeout(2500, TimeUnit.MILLISECONDS)
+        .connectTimeout(3500, TimeUnit.MILLISECONDS)
+        .readTimeout(4500, TimeUnit.MILLISECONDS)
+        .writeTimeout(4000, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
-    private val restPatchMutex = Mutex()
+    private val priorityPatchMutex = Mutex()
+    private val candidatePatchMutex = Mutex()
     private val latestCandidatePatchMap = ConcurrentHashMap<String, List<String>>()
+    @Volatile
+    private var lastRestWarnMs: Long = 0L
+
+    private fun logRestWarningThrottled(callId: String, msg: String, countTimeout: Boolean = false) {
+        if (countTimeout && callId.isNotBlank()) {
+            LksLogger.recordCallRestTimeout(callId)
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastRestWarnMs >= 2500L) {
+            lastRestWarnMs = now
+            Log.w("WebRtcEngine", msg)
+        }
+    }
 
     fun parseCallDtoFromRestBody(callId: String, body: String): CallDto? {
         val dto = parseCallDtoFromDocJson(callId, JSONObject(body)) ?: return null
@@ -204,6 +219,47 @@ internal class CallFirestoreRestClient(
             }
             return out
         }
+        internal suspend fun <T> raceWithGrace(
+            firstDeferred: kotlinx.coroutines.Deferred<T?>,
+            secondDeferred: kotlinx.coroutines.Deferred<T?>,
+            isDesired: (T) -> Boolean,
+            nonDesiredGraceMs: Long = 250L
+        ): T? {
+            return select {
+                firstDeferred.onAwait { firstVal ->
+                    if (firstVal != null && isDesired(firstVal)) {
+                        secondDeferred.cancel()
+                        firstVal
+                    } else if (firstVal != null) {
+                        val secondVal = withTimeoutOrNull(nonDesiredGraceMs) { secondDeferred.await() }
+                        if (secondVal != null && isDesired(secondVal)) {
+                            secondVal
+                        } else {
+                            secondDeferred.cancel()
+                            firstVal
+                        }
+                    } else {
+                        secondDeferred.await()
+                    }
+                }
+                secondDeferred.onAwait { secondVal ->
+                    if (secondVal != null && isDesired(secondVal)) {
+                        firstDeferred.cancel()
+                        secondVal
+                    } else if (secondVal != null) {
+                        val firstVal = withTimeoutOrNull(nonDesiredGraceMs) { firstDeferred.await() }
+                        if (firstVal != null && isDesired(firstVal)) {
+                            firstVal
+                        } else {
+                            firstDeferred.cancel()
+                            secondVal
+                        }
+                    } else {
+                        firstDeferred.await()
+                    }
+                }
+            }
+        }
     }
 
     fun fetchCallDocViaRest(callId: String): CallDto? {
@@ -225,20 +281,31 @@ internal class CallFirestoreRestClient(
             val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId"
             val req = Request.Builder().url(url).get().build()
             val call = httpClient.newCall(req)
+            val startMs = System.currentTimeMillis()
             cont.invokeOnCancellation {
                 try { call.cancel() } catch (_: Exception) {}
             }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    if (!call.isCanceled()) {
+                        val ms = System.currentTimeMillis() - startMs
+                        logRestWarningThrottled(callId, "REST GET failed for $callId in ${ms}ms: ${e.javaClass.simpleName}: ${e.message}", countTimeout = true)
+                    }
                     if (cont.isActive) cont.resume(null) {}
                 }
                 override fun onResponse(call: Call, response: Response) {
                     val dto = try {
                         response.use { resp ->
-                            if (!resp.isSuccessful) null
-                            else resp.body?.string()?.let { parseCallDtoFromRestBody(callId, it) }
+                            if (!resp.isSuccessful) {
+                                val ms = System.currentTimeMillis() - startMs
+                                logRestWarningThrottled(callId, "REST GET HTTP ${resp.code} for $callId in ${ms}ms", countTimeout = resp.code >= 500)
+                                null
+                            } else {
+                                resp.body?.string()?.let { parseCallDtoFromRestBody(callId, it) }
+                            }
                         }
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        logRestWarningThrottled(callId, "REST GET parse error for $callId: ${e.message}")
                         null
                     }
                     if (cont.isActive) cont.resume(dto) {}
@@ -280,8 +347,10 @@ internal class CallFirestoreRestClient(
                 }
             }
         }
+        val mutexToUse = if (isCandidateOnlyPatch) candidatePatchMutex else priorityPatchMutex
         scope.launch(Dispatchers.IO) {
-            restPatchMutex.withLock {
+            mutexToUse.withLock {
+                val startMs = System.currentTimeMillis()
                 try {
                     val effectiveListFields = mutableMapOf<String, List<String>>()
                     for ((k, list) in snapshotLists) {
@@ -320,12 +389,17 @@ internal class CallFirestoreRestClient(
                         .patch(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
                     httpClient.newCall(req).execute().use { resp ->
+                        val ms = System.currentTimeMillis() - startMs
                         if (resp.isSuccessful) {
-                            Log.d("WebRtcEngine", "⚡ REST PATCH succeeded for call $callId (fields=${allKeys.joinToString(",")})")
+                            Log.d("WebRtcEngine", "⚡ REST PATCH succeeded in ${ms}ms for call $callId (fields=${allKeys.joinToString(",")})")
+                        } else {
+                            val errBody = try { resp.body?.string()?.take(200) ?: "" } catch (_: Exception) { "" }
+                            Log.w("WebRtcEngine", "⚠️ REST PATCH HTTP ${resp.code} in ${ms}ms for $callId (fields=${allKeys.joinToString(",")}): $errBody")
                         }
                     }
                 } catch (e: Exception) {
-                    Log.d("WebRtcEngine", "REST PATCH fallback non-fatal error for $callId: ${e.message}")
+                    val ms = System.currentTimeMillis() - startMs
+                    logRestWarningThrottled(callId, "REST PATCH error in ${ms}ms for $callId: ${e.javaClass.simpleName}: ${e.message}", countTimeout = true)
                 }
             }
         }
@@ -333,7 +407,7 @@ internal class CallFirestoreRestClient(
 
     suspend fun fetchCallDocRaceServerAndRest(
         callId: String,
-        timeoutMs: Long = 1400L,
+        timeoutMs: Long = 3200L,
         isDesired: (CallDto) -> Boolean = { true }
     ): Pair<CallDto?, DocumentSnapshot?> = coroutineScope {
         val serverDeferred = async(Dispatchers.IO) {
@@ -366,7 +440,7 @@ internal class CallFirestoreRestClient(
         val restDeferred = async(Dispatchers.IO) {
             try {
                 withTimeoutOrNull(timeoutMs) {
-                    fetchCallDocViaRestSuspend(callId)
+                    fetchCallDocViaRestSuspend(callId)?.let { it to null }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -375,36 +449,12 @@ internal class CallFirestoreRestClient(
             }
         }
 
-        select {
-            serverDeferred.onAwait { serverRes ->
-                val serverDto = serverRes?.first
-                if (serverDto != null && isDesired(serverDto)) {
-                    restDeferred.cancel()
-                    serverRes
-                } else {
-                    val restDto = restDeferred.await()
-                    if (restDto != null && isDesired(restDto)) {
-                        restDto to serverRes?.second
-                    } else {
-                        (serverDto ?: restDto) to serverRes?.second
-                    }
-                }
-            }
-            restDeferred.onAwait { restDto ->
-                if (restDto != null && isDesired(restDto)) {
-                    serverDeferred.cancel()
-                    restDto to null
-                } else {
-                    val serverRes = serverDeferred.await()
-                    val serverDto = serverRes?.first
-                    if (serverDto != null && isDesired(serverDto)) {
-                        serverRes
-                    } else {
-                        (restDto ?: serverDto) to serverRes?.second
-                    }
-                }
-            }
-        }
+        raceWithGrace(
+            firstDeferred = serverDeferred,
+            secondDeferred = restDeferred,
+            isDesired = { pair -> pair.first?.let(isDesired) == true },
+            nonDesiredGraceMs = 250L
+        ) ?: (null to null)
     }
 
     fun fetchUserTuneViaRest(calleeNumber: String): CallerTuneInfo? {

@@ -103,9 +103,20 @@ class CallMessagingService : FirebaseMessagingService() {
         Log.d("FCM", "Message received from: ${remoteMessage.from}")
 
         if (remoteMessage.data.isNotEmpty()) {
-            Log.d("FCM", "Data payload: ${remoteMessage.data}")
-            val type = remoteMessage.data["type"]
-            com.example.util.logging.LksLogger.breadcrumb("FCM", "Push received: type=$type, keys=${remoteMessage.data.keys}")
+            val data = remoteMessage.data
+            val type = data["type"]
+            val summaryCallId = data["callId"] ?: "-"
+            val offerLen = data["offerSdp"]?.length ?: 0
+            val answerLen = data["answerSdp"]?.length ?: 0
+            val candCount = data["candidates"]?.split(";;;")?.count { it.isNotBlank() } ?: 0
+            Log.d(
+                "FCM",
+                "Push received: type=$type, callId=$summaryCallId, from=${data["callerNumber"] ?: "-"}, offerLen=$offerLen, answerLen=$answerLen, cands=$candCount, keys=${data.keys}"
+            )
+            com.example.util.logging.LksLogger.breadcrumb(
+                "FCM",
+                "Push received: type=$type, callId=$summaryCallId, offerLen=$offerLen, answerLen=$answerLen, cands=$candCount"
+            )
 
             if (type == "chat_message") {
                 Log.d("FCM", "Received chat_message push notification, dispatching async via ChatRepository")
@@ -232,13 +243,23 @@ class CallMessagingService : FirebaseMessagingService() {
             }
 
             if (type == "cancel_call" || type == "missed_call" || type == "call_declined" || type == "call_ended") {
-                val endStatus = when (type) {
-                    "call_declined" -> com.example.data.model.CallStatus.DECLINED
-                    "missed_call", "cancel_call" -> com.example.data.model.CallStatus.MISSED
+                val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
+                val wasLocallyAnswered = engine?.wasCallAnsweredLocally(callId) == true
+                val isFalseMissed = wasLocallyAnswered && (type == "missed_call" || type == "cancel_call")
+                val endStatus = when {
+                    isFalseMissed -> com.example.data.model.CallStatus.ENDED
+                    type == "call_declined" -> com.example.data.model.CallStatus.DECLINED
+                    type == "missed_call" || type == "cancel_call" -> com.example.data.model.CallStatus.MISSED
                     else -> com.example.data.model.CallStatus.ENDED
                 }
+                if (isFalseMissed) {
+                    com.example.util.logging.LksLogger.event(
+                        "CALL_ENGINE",
+                        "SUPPRESSED_FALSE_MISSED_CALL",
+                        mapOf("callId" to callId, "pushType" to type)
+                    )
+                }
                 val reason = remoteMessage.data["reason"]
-                val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
                 val currentActiveCallId = engine?.state?.value?.activeCall?.callId
                 val isCurrentCall = currentActiveCallId == null || currentActiveCallId == callId
 
@@ -266,7 +287,7 @@ class CallMessagingService : FirebaseMessagingService() {
                     com.example.webrtc.WebRtcEngine.markCallTerminated(callId)
                 }
                 
-                if (type == "cancel_call" || type == "missed_call") {
+                if ((type == "cancel_call" || type == "missed_call") && !wasLocallyAnswered) {
                     val fbMgrMissed = com.example.data.repository.FirebaseManager.getInstance(this)
                     val callerNumber = com.example.data.model.CallIdentitySanitizer.cleanNumber(remoteMessage.data["callerNumber"])
                     val rawCallerName = com.example.data.model.CallIdentitySanitizer.cleanName(remoteMessage.data["callerName"])
@@ -306,6 +327,9 @@ class CallMessagingService : FirebaseMessagingService() {
                         callId = callId
                     )
                 }
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {}
                 return
             }
             
@@ -645,6 +669,9 @@ class CallMessagingService : FirebaseMessagingService() {
                 if (!isCallAlreadyAnsweredOrDone(callId)) {
                     showIncomingCallNotification(callerName, rawCallerNumber, callType, callId, callerProfilePic)
                 }
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {}
             }
         }
     }

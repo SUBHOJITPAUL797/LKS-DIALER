@@ -42,7 +42,7 @@ object LksLogUploader {
     private const val COLLECTION_APP_LOGS = "app_logs"
 
     /** Max log lines stored inline in the main document (safe < 1 MB margin) */
-    private const val MAX_INLINE_LOGS = 80
+    private const val MAX_INLINE_LOGS = 120
 
     /** Max log lines per sub-document chunk */
     private const val LOGS_PER_CHUNK = 200
@@ -177,8 +177,10 @@ object LksLogUploader {
                 }
             )
 
-            val errorDigest = LksLogger.getErrorDigest(45)
-            val breadcrumbs = LksLogger.getBreadcrumbs(45)
+            summary["recentCallSummaries"] = LksLogger.getRecentCallSummaries()
+
+            val errorDigest = LksLogger.getErrorDigest(150)
+            val breadcrumbs = LksLogger.getBreadcrumbs(150)
             summary["errorDigestCount"] = errorDigest.size
             summary["errorDigest"] = errorDigest
             summary["recentBreadcrumbs"] = breadcrumbs
@@ -281,8 +283,8 @@ object LksLogUploader {
 
             val deviceState = captureDeviceState(context)
             val aiSummary = buildAiDiagnosticSummary(context)
-            val errorDigest = LksLogger.getErrorDigest(60)
-            val breadcrumbs = LksLogger.getBreadcrumbs(60)
+            val errorDigest = LksLogger.getErrorDigest(150)
+            val breadcrumbs = LksLogger.getBreadcrumbs(150)
 
             val payload = hashMapOf<String, Any?>(
                 "reportId" to reportId,
@@ -339,7 +341,7 @@ object LksLogUploader {
                 "deviceState" to deviceState,
                 "aiDiagnosticSummary" to aiSummary,
                 "errorDigest" to errorDigest,
-                "recentLogsSummary" to logs.takeLast(80)
+                "recentLogsSummary" to logs.takeLast(MAX_INLINE_LOGS)
             )
             db.collection(COLLECTION_APP_LOGS)
                 .document(logDocId)

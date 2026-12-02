@@ -91,6 +91,13 @@ internal class ActiveCallSessionContext(
 ) {
     @Volatile var hasProcessedOffer: Boolean = false
     @Volatile var hasProcessedAnswer: Boolean = false
+    @Volatile var lastProcessedOfferSdp: String? = null
+    @Volatile var lastProcessedOfferIceUfrag: String? = null
+    @Volatile var lastProcessedOfferHasVideo: Boolean = false
+    @Volatile var lastProcessedAnswerSdp: String? = null
+    @Volatile var lastProcessedAnswerIceUfrag: String? = null
+    @Volatile var lastProcessedAnswerHasVideo: Boolean = false
+    @Volatile var lastLoggedUnmutedTrackKey: String? = null
     @Volatile var isDirectVideoCall: Boolean = false
     @Volatile var lastProcessedIceRestartTimestamp: Long = 0L
     @Volatile var prebuiltAnswerSdp: String? = null
@@ -111,6 +118,13 @@ internal class ActiveCallSessionContext(
         sessionId = newSessionId
         hasProcessedOffer = false
         hasProcessedAnswer = false
+        lastProcessedOfferSdp = null
+        lastProcessedOfferIceUfrag = null
+        lastProcessedOfferHasVideo = false
+        lastProcessedAnswerSdp = null
+        lastProcessedAnswerIceUfrag = null
+        lastProcessedAnswerHasVideo = false
+        lastLoggedUnmutedTrackKey = null
         isDirectVideoCall = false
         lastProcessedIceRestartTimestamp = 0L
         prebuiltAnswerSdp = null

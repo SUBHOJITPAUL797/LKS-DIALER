@@ -13,27 +13,13 @@ import java.net.URL
 internal object IceTurnConfigManager {
 
     fun buildDefaultGlobalIceServers(): List<PeerConnection.IceServer> = listOf(
-        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun4.l.google.com:19302").createIceServer(),
         PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
+        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
         PeerConnection.IceServer.builder(
             listOf(
                 "turn:a.relay.metered.ca:80",
-                "turn:a.relay.metered.ca:80?transport=tcp",
-                "turn:a.relay.metered.ca:443",
                 "turn:a.relay.metered.ca:443?transport=tcp",
                 "turns:a.relay.metered.ca:443?transport=tcp"
-            )
-        ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer(),
-        PeerConnection.IceServer.builder(
-            listOf(
-                "turn:openrelay.metered.ca:80",
-                "turn:openrelay.metered.ca:443",
-                "turn:openrelay.metered.ca:443?transport=tcp",
-                "turns:openrelay.metered.ca:443?transport=tcp"
             )
         ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer()
     )
@@ -64,23 +50,18 @@ internal object IceTurnConfigManager {
                 for (j in 0 until urls.length()) {
                     urlList.add(urls.getString(j))
                 }
-                // When Cloudflare Realtime TURN (`turn.cloudflare.com`) is present, ensure standard
-                // firewall-piercing ports 80 and 443 (UDP, TCP, TLS) are also included alongside 3478/5349
-                // so mobile carrier CGNATs and restrictive routers that block port 3478/5349 connect in 0ms.
+                // Keep 3 crisp Cloudflare Anycast TURN transports (UDP 3478 fast-path, TCP 3478, TLS 443 CGNAT bypass)
+                // instead of allocating 6+ redundant ports (:80, :5349) that multiply ICE connectivity check latency.
                 if (username != null && credential != null && urlList.any { it.contains("turn.cloudflare.com", ignoreCase = true) }) {
-                    val cfExtras = listOf(
+                    val cfCore = listOf(
                         "turn:turn.cloudflare.com:3478?transport=udp",
-                        "turn:turn.cloudflare.com:80?transport=udp",
                         "turn:turn.cloudflare.com:3478?transport=tcp",
-                        "turn:turn.cloudflare.com:80?transport=tcp",
-                        "turns:turn.cloudflare.com:5349?transport=tcp",
                         "turns:turn.cloudflare.com:443?transport=tcp"
                     )
-                    for (extra in cfExtras) {
-                        if (urlList.none { it.equals(extra, ignoreCase = true) }) {
-                            urlList.add(extra)
-                        }
-                    }
+                    val nonCf = urlList.filterNot { it.contains("turn.cloudflare.com", ignoreCase = true) }
+                    urlList.clear()
+                    urlList.addAll(nonCf)
+                    urlList.addAll(cfCore)
                 }
                 if (urlList.isNotEmpty()) {
                     val builder = PeerConnection.IceServer.builder(urlList)
@@ -237,5 +218,52 @@ internal object IceTurnConfigManager {
         }
 
         return lines.joinToString("\r\n")
+    }
+
+    internal fun extractIceUfrag(sdp: String?): String? {
+        if (sdp.isNullOrBlank()) return null
+        val match = Regex("""(?m)^a=ice-ufrag:([^\r\n]+)""").find(sdp)
+        return match?.groupValues?.getOrNull(1)?.trim()?.ifBlank { null }
+    }
+
+    internal fun extractIcePwd(sdp: String?): String? {
+        if (sdp.isNullOrBlank()) return null
+        val match = Regex("""(?m)^a=ice-pwd:([^\r\n]+)""").find(sdp)
+        return match?.groupValues?.getOrNull(1)?.trim()?.ifBlank { null }
+    }
+
+    internal fun hasVideoMediaSection(sdp: String?): Boolean {
+        if (sdp.isNullOrBlank()) return false
+        return Regex("""(?m)^m=video\s""").containsMatchIn(sdp)
+    }
+
+    /**
+     * Returns true if [newRawSdp] represents the SAME signaling offer/answer already processed
+     * (either identical raw SDP, or identical `a=ice-ufrag` and identical media layout `m=video`).
+     * Prevents normalized WebRTC `pc.remoteDescription.description` formatting diffs from
+     * re-triggering `setRemoteDescription` or wiping gathered ICE candidates on push retries.
+     */
+    internal fun isSameSdpIceSession(
+        prevRawSdp: String?,
+        prevIceUfrag: String?,
+        prevHasVideo: Boolean,
+        newRawSdp: String
+    ): Boolean {
+        if (prevRawSdp != null && prevRawSdp == newRawSdp) return true
+        val newUfrag = extractIceUfrag(newRawSdp)
+        if (!prevIceUfrag.isNullOrBlank() && !newUfrag.isNullOrBlank()) {
+            return prevIceUfrag == newUfrag && prevHasVideo == hasVideoMediaSection(newRawSdp)
+        }
+        return false
+    }
+
+    /**
+     * Returns true strictly when [newRawSdp] carries a NEW `a=ice-ufrag` relative to [prevIceUfrag],
+     * indicating an intentional ICE restart rather than an initial offer retry or video-only renegotiation.
+     */
+    internal fun isIceRestartSdp(prevIceUfrag: String?, newRawSdp: String): Boolean {
+        if (prevIceUfrag.isNullOrBlank()) return false
+        val newUfrag = extractIceUfrag(newRawSdp) ?: return false
+        return newUfrag != prevIceUfrag
     }
 }

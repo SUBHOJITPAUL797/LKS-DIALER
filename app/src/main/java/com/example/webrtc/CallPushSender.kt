@@ -5,6 +5,7 @@ import android.util.Base64
 import android.util.Log
 import com.example.data.repository.FirebaseManager
 import com.example.util.ContactsHelper
+import com.example.util.logging.LksLogger
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -161,6 +162,7 @@ internal class CallPushSender(
                             abortedByObsolescence = true
                             break
                         }
+                        val attemptStartMs = System.currentTimeMillis()
                         try {
                             val request = Request.Builder()
                                 .url(workerUrl)
@@ -170,21 +172,76 @@ internal class CallPushSender(
                                 .build()
 
                             pushHttpClient.newCall(request).execute().use { response ->
+                                val elapsedMs = System.currentTimeMillis() - attemptStartMs
                                 val respBody = try { response.body?.string() ?: "" } catch (_: Exception) { "" }
-                                Log.d("WebRtcEngine", "⚡ OkHttp Push Trigger Response: ${response.code} (type=$type, callId=$callId, attempt=${attempt + 1})")
-                                if (response.isSuccessful && !respBody.contains("UNREGISTERED", ignoreCase = true) && !respBody.contains("Requested entity was not found", ignoreCase = true)) {
+                                val outcome = parseWorkerPushResponse(response.code, respBody)
+                                val hasAndroidTarget = fcmToken.isNotBlank()
+                                val hasWebTarget = webToken.isNotBlank()
+                                val targetSatisfied = outcome.httpOk && (
+                                    (hasAndroidTarget && outcome.androidDelivered) ||
+                                    (!hasAndroidTarget && hasWebTarget && outcome.webDelivered) ||
+                                    (!hasAndroidTarget && !hasWebTarget)
+                                )
+                                Log.d(
+                                    "WebRtcEngine",
+                                    "⚡ Push HTTP ${response.code} in ${elapsedMs}ms (type=$type, callId=$callId, attempt=${attempt + 1}, androidOk=${outcome.androidDelivered}, androidErr=${outcome.androidErrorStatus ?: "-"}, msgId=${outcome.androidMessageId?.substringAfterLast('/') ?: "-"})"
+                                )
+                                if (targetSatisfied) {
                                     delivered = true
-                                } else if (respBody.contains("UNREGISTERED", ignoreCase = true) || respBody.contains("Requested entity was not found", ignoreCase = true)) {
-                                    Log.w("WebRtcEngine", "Push token stale/unregistered for $calleeNumber; evicting cache")
-                                    for (v in distinctVariations) pushTokenCache.remove(v)
+                                    LksLogger.recordCallPushOutcome(callId, type, ok = true)
+                                    if (type != "call_candidates") {
+                                        LksLogger.event(
+                                            "FCM_PUSH",
+                                            "PUSH_SENT",
+                                            mapOf(
+                                                "type" to type,
+                                                "callId" to callId,
+                                                "ms" to elapsedMs,
+                                                "attempt" to (attempt + 1),
+                                                "reqId" to (outcome.requestId ?: ""),
+                                                "androidMsgId" to (outcome.androidMessageId?.substringAfterLast('/') ?: "")
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    val errDetail = outcome.androidErrorMsg
+                                        ?: outcome.androidErrorStatus
+                                        ?: outcome.webErrorMsg
+                                        ?: "http_${response.code}"
+                                    LksLogger.recordCallPushOutcome(callId, type, ok = false, errorSummary = errDetail)
+                                    LksLogger.errorEvent(
+                                        subsystem = "FCM_PUSH",
+                                        errorName = "PUSH_DELIVERY_FAILED",
+                                        details = mapOf(
+                                            "type" to type,
+                                            "callId" to callId,
+                                            "http" to response.code,
+                                            "ms" to elapsedMs,
+                                            "attempt" to (attempt + 1),
+                                            "androidStatus" to (outcome.androidErrorStatus ?: "none"),
+                                            "androidErrCode" to (outcome.androidErrorCode ?: ""),
+                                            "androidMsg" to (outcome.androidErrorMsg ?: ""),
+                                            "webErr" to (outcome.webErrorMsg ?: ""),
+                                            "unregistered" to outcome.shouldEvictToken
+                                        ),
+                                        autoUploadToCloud = false
+                                    )
+                                    if (outcome.shouldEvictToken) {
+                                        Log.w("WebRtcEngine", "Push token stale/unregistered for $calleeNumber; evicting cache")
+                                        for (v in distinctVariations) pushTokenCache.remove(v)
+                                    }
                                 }
                             }
                             if (delivered) break
                         } catch (uhe: UnknownHostException) {
                             sawHostUnreachable = true
-                            Log.w("WebRtcEngine", "Push server host unreachable (attempt=${attempt + 1}): ${uhe.message}")
+                            val elapsedMs = System.currentTimeMillis() - attemptStartMs
+                            LksLogger.recordCallPushOutcome(callId, type, ok = false, errorSummary = "UnknownHostException")
+                            Log.w("WebRtcEngine", "Push server host unreachable in ${elapsedMs}ms (attempt=${attempt + 1}): ${uhe.message}")
                         } catch (e: Exception) {
-                            Log.w("WebRtcEngine", "Failed to trigger push (attempt=${attempt + 1}): ${e.message}")
+                            val elapsedMs = System.currentTimeMillis() - attemptStartMs
+                            LksLogger.recordCallPushOutcome(callId, type, ok = false, errorSummary = "${e.javaClass.simpleName}:${e.message}")
+                            Log.w("WebRtcEngine", "Failed to trigger push in ${elapsedMs}ms (attempt=${attempt + 1}): ${e.message}")
                         }
                     }
                     if (!delivered && !abortedByObsolescence) {
@@ -257,6 +314,82 @@ internal class CallPushSender(
             }
         }.addOnFailureListener {
             tryDirectLookup(0)
+        }
+    }
+
+    internal data class PushWorkerOutcome(
+        val httpOk: Boolean,
+        val requestId: String? = null,
+        val androidDelivered: Boolean = false,
+        val webDelivered: Boolean = false,
+        val androidMessageId: String? = null,
+        val androidErrorStatus: String? = null,
+        val androidErrorCode: String? = null,
+        val androidErrorMsg: String? = null,
+        val webErrorMsg: String? = null,
+        val shouldEvictToken: Boolean = false
+    )
+
+    companion object {
+        internal fun parseWorkerPushResponse(httpCode: Int, respBody: String): PushWorkerOutcome {
+            val httpOk = httpCode in 200..299
+            if (respBody.isBlank()) {
+                return PushWorkerOutcome(httpOk = httpOk)
+            }
+            return try {
+                val root = JSONObject(respBody)
+                val reqId = root.optString("requestId").takeIf { it.isNotBlank() }
+                val androidObj = root.optJSONObject("androidResult")
+                val webObj = root.optJSONObject("webResult")
+
+                val androidMsgId = androidObj?.optString("name")?.takeIf { it.isNotBlank() }
+                val androidErr = androidObj?.optJSONObject("error")
+                val androidErrStatus = androidErr?.optString("status")?.takeIf { it.isNotBlank() }
+                val androidErrMsg = androidErr?.optString("message")?.takeIf { it.isNotBlank() }
+                var androidErrCode: String? = null
+                val detailsArr = androidErr?.optJSONArray("details")
+                if (detailsArr != null) {
+                    for (i in 0 until detailsArr.length()) {
+                        val code = detailsArr.optJSONObject(i)?.optString("errorCode")?.takeIf { it.isNotBlank() }
+                        if (code != null) {
+                            androidErrCode = code
+                            break
+                        }
+                    }
+                }
+                val androidDelivered = httpOk && androidMsgId != null && androidErr == null
+
+                val webMsgId = webObj?.optString("name")?.takeIf { it.isNotBlank() }
+                val webErr = webObj?.optJSONObject("error")
+                val webErrMsg = webErr?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: webErr?.optString("status")?.takeIf { it.isNotBlank() }
+                val webDelivered = httpOk && webMsgId != null && webErr == null
+
+                val isUnregistered = androidErrCode.equals("UNREGISTERED", ignoreCase = true) ||
+                    respBody.contains("UNREGISTERED", ignoreCase = true) ||
+                    respBody.contains("Requested entity was not found", ignoreCase = true)
+
+                PushWorkerOutcome(
+                    httpOk = httpOk,
+                    requestId = reqId,
+                    androidDelivered = androidDelivered,
+                    webDelivered = webDelivered,
+                    androidMessageId = androidMsgId,
+                    androidErrorStatus = androidErrStatus,
+                    androidErrorCode = androidErrCode,
+                    androidErrorMsg = androidErrMsg,
+                    webErrorMsg = webErrMsg,
+                    shouldEvictToken = isUnregistered
+                )
+            } catch (_: Exception) {
+                val isUnreg = respBody.contains("UNREGISTERED", ignoreCase = true) ||
+                    respBody.contains("Requested entity was not found", ignoreCase = true)
+                PushWorkerOutcome(
+                    httpOk = httpOk,
+                    androidDelivered = httpOk && !isUnreg,
+                    shouldEvictToken = isUnreg
+                )
+            }
         }
     }
 }

@@ -41,6 +41,9 @@ object LksLogger {
     private val ringBuffer = ArrayDeque<String>(MAX_BUFFER_LINES)
     private val errorDigestBuffer = ArrayDeque<String>(MAX_ERROR_DIGEST_LINES)
     private val breadcrumbBuffer = ArrayDeque<String>(MAX_BREADCRUMB_LINES)
+    private val pendingDiskFlush = ArrayList<String>(32)
+    private val recentDirectSignatures = ArrayDeque<Pair<Long, String>>(64)
+    private val callDiagnostics = LinkedHashMap<String, CallDiagnosticRecord>(16)
     private val bufferLock = Any()
 
     private val isLogcatCollectorRunning = AtomicBoolean(false)
@@ -50,7 +53,127 @@ object LksLogger {
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     private var appContext: Context? = null
     private var persistentLogFile: File? = null
-    private var linesSinceDiskFlush = 0
+
+    data class CallDiagnosticRecord(
+        val callId: String,
+        var role: String = "UNKNOWN",
+        var peer: String = "",
+        var callType: String = "AUDIO",
+        var startedAtMs: Long = 0L,
+        var ringingAtMs: Long = 0L,
+        var answeredAtMs: Long = 0L,
+        var localAnswerSetAtMs: Long = 0L,
+        var remoteAnswerSetAtMs: Long = 0L,
+        var iceConnectedAtMs: Long = 0L,
+        var endedAtMs: Long = 0L,
+        var finalStatus: String = "IN_PROGRESS",
+        var endReason: String = "",
+        var offerTransport: String = "",
+        var answerTransport: String = "",
+        var localCandsCount: Int = 0,
+        var localRelayCount: Int = 0,
+        var remoteCandsCount: Int = 0,
+        var remoteRelayCount: Int = 0,
+        var pushSuccessCount: Int = 0,
+        var pushErrorCount: Int = 0,
+        var lastPushError: String = "",
+        var restTimeoutCount: Int = 0,
+        var iceFailureCount: Int = 0,
+        var iceRestartCount: Int = 0,
+        var duplicateOfferSkippedCount: Int = 0
+    ) {
+        fun toSummaryMap(): Map<String, Any?> = mapOf(
+            "callId" to callId,
+            "role" to role,
+            "peer" to peer,
+            "callType" to callType,
+            "startedAtMs" to startedAtMs,
+            "ringDelayMs" to if (startedAtMs > 0L && ringingAtMs >= startedAtMs) (ringingAtMs - startedAtMs) else -1L,
+            "answerDelayMs" to if (startedAtMs > 0L && answeredAtMs >= startedAtMs) (answeredAtMs - startedAtMs) else -1L,
+            "postAnswerLocalSdpMs" to if (answeredAtMs > 0L && localAnswerSetAtMs >= answeredAtMs) (localAnswerSetAtMs - answeredAtMs) else -1L,
+            "postAnswerRemoteSdpMs" to if (answeredAtMs > 0L && remoteAnswerSetAtMs >= answeredAtMs) (remoteAnswerSetAtMs - answeredAtMs) else -1L,
+            "iceConnectDelayMs" to if (answeredAtMs > 0L && iceConnectedAtMs >= answeredAtMs) (iceConnectedAtMs - answeredAtMs) else -1L,
+            "endedAtMs" to endedAtMs,
+            "finalStatus" to finalStatus,
+            "endReason" to endReason,
+            "offerTransport" to offerTransport,
+            "answerTransport" to answerTransport,
+            "localCands" to "$localCandsCount (relay=$localRelayCount)",
+            "remoteCands" to "$remoteCandsCount (relay=$remoteRelayCount)",
+            "pushOk" to pushSuccessCount,
+            "pushErr" to pushErrorCount,
+            "lastPushError" to lastPushError,
+            "restTimeouts" to restTimeoutCount,
+            "iceFailures" to iceFailureCount,
+            "iceRestarts" to iceRestartCount,
+            "dupOffersSkipped" to duplicateOfferSkippedCount
+        )
+    }
+
+    fun recordCallStart(callId: String, role: String, peer: String, callType: String) {
+        if (callId.isBlank()) return
+        synchronized(bufferLock) {
+            val existing = callDiagnostics[callId]
+            if (existing != null) {
+                if (existing.role == "UNKNOWN") existing.role = role
+                if (existing.peer.isBlank() && peer.isNotBlank()) existing.peer = peer
+                if (callType.isNotBlank()) existing.callType = callType
+                return
+            }
+            if (callDiagnostics.size >= 10) {
+                val oldestKey = callDiagnostics.keys.firstOrNull()
+                if (oldestKey != null) callDiagnostics.remove(oldestKey)
+            }
+            callDiagnostics[callId] = CallDiagnosticRecord(
+                callId = callId,
+                role = role,
+                peer = peer,
+                callType = callType,
+                startedAtMs = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun mutateCallDiagnostic(callId: String, mutator: (CallDiagnosticRecord) -> Unit) {
+        if (callId.isBlank()) return
+        synchronized(bufferLock) {
+            val rec = callDiagnostics[callId] ?: CallDiagnosticRecord(
+                callId = callId,
+                startedAtMs = System.currentTimeMillis()
+            ).also {
+                if (callDiagnostics.size >= 10) {
+                    val oldestKey = callDiagnostics.keys.firstOrNull()
+                    if (oldestKey != null) callDiagnostics.remove(oldestKey)
+                }
+                callDiagnostics[callId] = it
+            }
+            mutator(rec)
+        }
+    }
+
+    fun recordCallPushOutcome(callId: String, pushType: String, ok: Boolean, errorSummary: String? = null) {
+        mutateCallDiagnostic(callId) { rec ->
+            if (ok) {
+                rec.pushSuccessCount += 1
+            } else {
+                rec.pushErrorCount += 1
+                if (!errorSummary.isNullOrBlank()) {
+                    rec.lastPushError = "$pushType:$errorSummary".take(120)
+                }
+            }
+        }
+    }
+
+    fun recordCallRestTimeout(callId: String) {
+        if (callId.isBlank()) return
+        mutateCallDiagnostic(callId) { it.restTimeoutCount += 1 }
+    }
+
+    fun getRecentCallSummaries(): List<Map<String, Any?>> {
+        synchronized(bufferLock) {
+            return callDiagnostics.values.map { it.toSummaryMap() }.reversed()
+        }
+    }
 
     /**
      * Initializes the logger at app launch (called from Application.onCreate).
@@ -99,6 +222,73 @@ object LksLogger {
         startLogcatCollector(pid)
     }
 
+    internal fun shouldFilterNoiseLine(line: String): Boolean {
+        if (line.isBlank()) return true
+        // Never re-ingest our own custom log tags that append directly to ringBuffer
+        if (line.contains(" LksBreadcrumb:") || line.contains(" LksTelemetry:") ||
+            line.contains(" LksBreadcrumb/") || line.contains(" LksTelemetry/") ||
+            line.contains("LksLogger:")
+        ) {
+            return true
+        }
+        // High-frequency UI/OEM framework chatter that wastes ring buffer capacity
+        val noiseTokens = arrayOf(
+            "BLASTBufferQueue",
+            "VRI[",
+            "InsetsController",
+            "InsetsSourceConsumer",
+            "Choreographer",
+            "OpenGLRenderer",
+            "BufferQueueProducer",
+            "ViewRootImpl",
+            "SurfaceControl",
+            "InputMethodManager",
+            "ProfileInstaller",
+            "NotificationManager: BOOTING",
+            "AudioTrack: stop(",
+            "AudioTrackShared: obtainBuffer",
+            "MediaAnalytics",
+            "logcat:"
+        )
+        if (noiseTokens.any { line.contains(it) }) return true
+
+        // Verbose raw SDP attribute lines (allow m=audio/m=video/a=ice-ufrag/a=candidate/error lines)
+        val trimmed = line.trimStart()
+        val sdpNoisePrefixes = arrayOf(
+            "a=rtpmap:",
+            "a=fmtp:",
+            "a=extmap:",
+            "a=rtcp-fb:",
+            "a=ssrc:",
+            "a=msid:",
+            "a=group:",
+            "a=fingerprint:",
+            "a=ice-options:",
+            "a=setup:",
+            "a=mid:",
+            "a=rtcp:",
+            "a=sendrecv",
+            "a=extmap-allow-mixed"
+        )
+        if (sdpNoisePrefixes.any { trimmed.startsWith(it) || line.contains(": $it") }) return true
+        return false
+    }
+
+    private fun extractLogcatTagAndPrefix(logcatLine: String): String? {
+        // threadtime format: "MM-DD HH:MM:SS.mmm  PID  TID L TAG     : message"
+        val colonIdx = logcatLine.indexOf(": ")
+        if (colonIdx <= 0) return null
+        val header = logcatLine.substring(0, colonIdx)
+        val tagStart = header.lastIndexOf(' ')
+        // Walk backwards skipping padding spaces before ':'
+        val trimmedHeader = header.trimEnd()
+        val lastSpace = trimmedHeader.lastIndexOf(' ')
+        if (lastSpace < 0) return null
+        val tag = trimmedHeader.substring(lastSpace + 1).trim()
+        val msgPrefix = logcatLine.substring(colonIdx + 2).take(80)
+        return "$tag|$msgPrefix"
+    }
+
     /**
      * Spawns a background worker that streams logcat output of this process into the buffer.
      */
@@ -120,7 +310,7 @@ object LksLogger {
                 var line: String? = null
                 while (isLogcatCollectorRunning.get() && reader.readLine().also { line = it } != null) {
                     val currentLine = line ?: continue
-                    if (currentLine.contains("logcat:") || currentLine.contains("LksLogger: [BUFFER]")) continue
+                    if (shouldFilterNoiseLine(currentLine)) continue
                     appendRawLine(currentLine, fromLogcat = true)
                 }
             } catch (e: Exception) {
@@ -133,9 +323,30 @@ object LksLogger {
         }
     }
 
+    private fun recordDirectSignature(tag: String, message: String) {
+        val now = System.currentTimeMillis()
+        val sig = "$tag|${message.take(80)}"
+        synchronized(bufferLock) {
+            if (recentDirectSignatures.size >= 64) recentDirectSignatures.pollFirst()
+            recentDirectSignatures.addLast(now to sig)
+        }
+    }
+
+    private fun isDuplicateOfRecentDirectLog(logcatLine: String): Boolean {
+        val sig = extractLogcatTagAndPrefix(logcatLine) ?: return false
+        val cutoff = System.currentTimeMillis() - 2500L
+        while (recentDirectSignatures.isNotEmpty() && (recentDirectSignatures.peekFirst()?.first ?: 0L) < cutoff) {
+            recentDirectSignatures.pollFirst()
+        }
+        return recentDirectSignatures.any { it.second == sig }
+    }
+
     private fun appendRawLine(line: String, isErrorOrWarn: Boolean = false, isBreadcrumb: Boolean = false, fromLogcat: Boolean = false) {
         var shouldFlushChunk: List<String>? = null
         synchronized(bufferLock) {
+            if (fromLogcat && isDuplicateOfRecentDirectLog(line)) {
+                return
+            }
             if (ringBuffer.size >= MAX_BUFFER_LINES) {
                 ringBuffer.pollFirst()
             }
@@ -143,7 +354,9 @@ object LksLogger {
 
             val detectedErr = isErrorOrWarn ||
                 line.contains(" E/") ||
+                line.contains(" E ") ||
                 line.contains(" W/") ||
+                line.contains(" W ") ||
                 line.contains("CRITICAL") ||
                 line.contains("Exception") ||
                 line.contains("ICE FAILED")
@@ -162,10 +375,10 @@ object LksLogger {
             }
 
             if (!fromLogcat || detectedErr || isBreadcrumb) {
-                linesSinceDiskFlush++
-                if (linesSinceDiskFlush >= 25 || isErrorOrWarn) {
-                    linesSinceDiskFlush = 0
-                    shouldFlushChunk = ringBuffer.toList().takeLast(25)
+                pendingDiskFlush.add(line)
+                if (pendingDiskFlush.size >= 20 || isErrorOrWarn) {
+                    shouldFlushChunk = pendingDiskFlush.toList()
+                    pendingDiskFlush.clear()
                 }
             }
         }
@@ -198,21 +411,25 @@ object LksLogger {
     }
 
     fun v(tag: String, message: String) {
+        recordDirectSignature(tag, message)
         Log.v(tag, message)
         appendRawLine(formatLog("V", tag, message))
     }
 
     fun d(tag: String, message: String) {
+        recordDirectSignature(tag, message)
         Log.d(tag, message)
         appendRawLine(formatLog("D", tag, message))
     }
 
     fun i(tag: String, message: String) {
+        recordDirectSignature(tag, message)
         Log.i(tag, message)
         appendRawLine(formatLog("I", tag, message))
     }
 
     fun w(tag: String, message: String, throwable: Throwable? = null) {
+        recordDirectSignature(tag, message)
         if (throwable != null) {
             Log.w(tag, message, throwable)
             appendRawLine(formatLog("W", tag, "$message\n${Log.getStackTraceString(throwable)}"), isErrorOrWarn = true)
@@ -223,6 +440,7 @@ object LksLogger {
     }
 
     fun e(tag: String, message: String, throwable: Throwable? = null) {
+        recordDirectSignature(tag, message)
         if (throwable != null) {
             Log.e(tag, message, throwable)
             appendRawLine(formatLog("E", tag, "$message\n${Log.getStackTraceString(throwable)}"), isErrorOrWarn = true)
@@ -233,6 +451,7 @@ object LksLogger {
     }
 
     fun critical(tag: String, message: String, throwable: Throwable? = null) {
+        recordDirectSignature(tag, "🚨 CRITICAL: $message")
         val formatted = if (throwable != null) {
             "$message\n${Log.getStackTraceString(throwable)}"
         } else message
@@ -362,6 +581,8 @@ object LksLogger {
             ringBuffer.clear()
             errorDigestBuffer.clear()
             breadcrumbBuffer.clear()
+            pendingDiskFlush.clear()
+            recentDirectSignatures.clear()
         }
         try {
             persistentLogFile?.writeText("")

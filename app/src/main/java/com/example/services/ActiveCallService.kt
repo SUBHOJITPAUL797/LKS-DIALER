@@ -137,7 +137,16 @@ class ActiveCallService : Service() {
                             try { if (proximityWakeLock?.isHeld == true) proximityWakeLock?.release() } catch (_: Exception) {}
                         }
 
-                        // Update notification with live chronometer when answered
+                        // Refresh peer metadata if resolved after service launch, then update notification ONLY when visible fields change
+                        s.activeCall?.let { ac ->
+                            val resolvedName = if (s.isCaller) ac.calleeName else ac.callerName
+                            val resolvedNum = if (s.isCaller) ac.calleeNumber else ac.callerNumber
+                            if (resolvedName.isNotBlank()) currentPeerName = resolvedName
+                            if (resolvedNum.isNotBlank()) currentPeerNumber = resolvedNum
+                            if (ac.callId.isNotBlank()) currentCallId = ac.callId
+                        }
+                        currentCallType = s.callType.name.lowercase().replaceFirstChar { it.uppercase() }
+
                         if (s.callStatus == com.example.data.model.CallStatus.ANSWERED && s.callStartedAtMillis > 0L) {
                             updateOngoingNotification(s.callStartedAtMillis)
                         }
@@ -167,6 +176,7 @@ class ActiveCallService : Service() {
     }
 
     private fun startForegroundImmediately(callType: String, callStartedAtMillis: Long) {
+        lastNotifiedSignature = computeNotificationSignature(callStartedAtMillis)
         val notification = buildOngoingNotification(callStartedAtMillis = callStartedAtMillis)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -202,6 +212,11 @@ class ActiveCallService : Service() {
     private var currentCallType: String = "Audio"
     private var currentPeerName: String? = null
     private var currentPeerNumber: String? = null
+    private var lastNotifiedSignature: String? = null
+
+    private fun computeNotificationSignature(callStartedAtMillis: Long): String {
+        return "$currentCallId|$currentCallType|${currentPeerName.orEmpty()}|${currentPeerNumber.orEmpty()}|$callStartedAtMillis"
+    }
 
     private fun buildOngoingNotification(callStartedAtMillis: Long = 0L): android.app.Notification {
         val fullScreenIntent = Intent(this, MainActivity::class.java).apply {
@@ -248,6 +263,9 @@ class ActiveCallService : Service() {
     }
 
     private fun updateOngoingNotification(callStartedAtMillis: Long) {
+        val signature = computeNotificationSignature(callStartedAtMillis)
+        if (signature == lastNotifiedSignature) return
+        lastNotifiedSignature = signature
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.notify(NOTIFICATION_ID, buildOngoingNotification(callStartedAtMillis))
