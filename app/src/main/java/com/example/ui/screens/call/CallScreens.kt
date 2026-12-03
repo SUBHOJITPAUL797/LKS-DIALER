@@ -1710,7 +1710,7 @@ fun ActiveAudioCallScreen(
                     Spacer(modifier = Modifier.width(10.dp))
                     val qualityColor = when {
                         state.networkQualityBars >= 4 -> com.example.ui.theme.CyberMint
-                        state.networkQualityBars == 3 -> com.example.ui.theme.SignalAmber
+                        state.networkQualityBars >= 2 -> com.example.ui.theme.SignalAmber
                         else -> com.example.ui.theme.CrimsonAlert
                     }
                     val isStillConnectingAudio = state.callStartedAtMillis == 0L &&
@@ -1721,6 +1721,7 @@ fun ActiveAudioCallScreen(
                         state.callQualityBadge.isNotBlank() && state.callQualityBadge != "Connecting..." -> state.callQualityBadge
                         state.networkQualityBars >= 4 -> "HD Audio"
                         state.networkQualityBars == 3 -> "Good"
+                        state.networkQualityBars == 2 -> "Fair Connection"
                         else -> "Weak Network"
                     }
                     Surface(
@@ -2590,13 +2591,14 @@ fun ActiveVideoCallScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     val qualityColor = when {
                                         state.networkQualityBars >= 4 -> com.example.ui.theme.CyberMint
-                                        state.networkQualityBars == 3 -> com.example.ui.theme.SignalAmber
+                                        state.networkQualityBars >= 2 -> com.example.ui.theme.SignalAmber
                                         else -> com.example.ui.theme.CrimsonAlert
                                     }
                                     val qualityText = when {
                                         state.callQualityBadge.isNotBlank() && state.callQualityBadge != "Connecting..." -> state.callQualityBadge
                                         state.networkQualityBars >= 4 -> "HD"
                                         state.networkQualityBars == 3 -> "Good"
+                                        state.networkQualityBars == 2 -> "Fair"
                                         else -> "Weak"
                                     }
                                     Surface(

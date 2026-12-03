@@ -5,15 +5,11 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="sharedpref" path="lks_chat_crypto_prefs.xml"/>
+        <exclude domain="sharedpref" path="dialer_prefs.xml"/>
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="lks_chat_crypto_prefs.xml"/>
+        <exclude domain="sharedpref" path="dialer_prefs.xml"/>
     </device-transfer>
-    -->
 </data-extraction-rules>

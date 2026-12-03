@@ -238,7 +238,7 @@ object LksLogUploader {
                 "crashingThread" to thread.name,
                 "deviceState" to captureDeviceState(context),
                 "aiDiagnosticSummary" to buildAiDiagnosticSummary(context),
-                "recentLogsSummary" to logs.takeLast(MAX_INLINE_LOGS),
+                "recentLogsSummary" to logs.takeLast(MAX_INLINE_LOGS).map { LksLogger.redactSensitive(it) },
                 "totalLogLines" to logs.size,
                 "status" to "UNRESOLVED"
             )
@@ -308,7 +308,7 @@ object LksLogUploader {
                 "aiDiagnosticSummary" to aiSummary,
                 "errorDigest" to errorDigest,
                 "recentBreadcrumbs" to breadcrumbs,
-                "recentLogsSummary" to logs.takeLast(MAX_INLINE_LOGS),
+                "recentLogsSummary" to logs.takeLast(MAX_INLINE_LOGS).map { LksLogger.redactSensitive(it) },
                 "totalLogLines" to logs.size,
                 "status" to "NEW"
             )
@@ -341,7 +341,7 @@ object LksLogUploader {
                 "deviceState" to deviceState,
                 "aiDiagnosticSummary" to aiSummary,
                 "errorDigest" to errorDigest,
-                "recentLogsSummary" to logs.takeLast(MAX_INLINE_LOGS)
+                "recentLogsSummary" to logs.takeLast(MAX_INLINE_LOGS).map { LksLogger.redactSensitive(it) }
             )
             db.collection(COLLECTION_APP_LOGS)
                 .document(logDocId)
@@ -463,11 +463,12 @@ object LksLogUploader {
         try {
             val chunks = logs.chunked(LOGS_PER_CHUNK)
             chunks.forEachIndexed { index, chunk ->
+                val sanitizedChunk = chunk.map { LksLogger.redactSensitive(it) }
                 val chunkDoc = hashMapOf<String, Any>(
                     "chunkIndex" to index,
                     "totalChunks" to chunks.size,
-                    "lineCount" to chunk.size,
-                    "lines" to chunk
+                    "lineCount" to sanitizedChunk.size,
+                    "lines" to sanitizedChunk
                 )
                 parentRef.collection("log_chunks")
                     .document("chunk_$index")

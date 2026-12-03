@@ -201,6 +201,13 @@ class GroupCallEngine(
         try {
             PeerConnectionFactory.initialize(
                 PeerConnectionFactory.InitializationOptions.builder(context)
+                    .setFieldTrials(
+                        "WebRTC-Audio-Red-For-Opus/Enabled-2/" +
+                            "WebRTC-Audio-AdaptivePtime/enabled:true,min_payload_bitrate_bps:16000,use_slow_adaptation:true/" +
+                            "WebRTC-Audio-ABWENoTWCC/Enabled/" +
+                            "WebRTC-Bwe-LossBasedBweV2/Enabled:true/" +
+                            "WebRTC-SendSideBwe-WithOverhead/Enabled/"
+                    )
                     .setEnableInternalTracer(false)
                     .createInitializationOptions()
             )
@@ -217,7 +224,7 @@ class GroupCallEngine(
             val adm = JavaAudioDeviceModule.builder(context)
                 .setUseHardwareAcousticEchoCanceler(isAecSupported)
                 .setUseHardwareNoiseSuppressor(isNsSupported)
-                .setUseLowLatency(true)
+                .setUseLowLatency(false)
                 .createAudioDeviceModule()
             val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
             val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)

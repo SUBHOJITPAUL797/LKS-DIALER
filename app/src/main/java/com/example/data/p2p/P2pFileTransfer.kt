@@ -80,9 +80,12 @@ class P2pFileTransfer(private val context: Context) {
 
     companion object {
         private const val TAG = "P2pFileTransfer"
-        private const val CHUNK_SIZE = 16 * 1024            // 16 KB per DataChannel send
-        private const val BUFFER_LOW_THRESHOLD = 512 * 1024L // 512 KB backpressure threshold for high throughput
-        private const val ICE_TIMEOUT_MS = 30000L           // 30s handshake timeout before seamless relay fallback
+        internal const val CHUNK_SIZE = 64 * 1024            // 64 KB per DataChannel send (safe < 256 KB SCTP max, 4x fewer JNI calls)
+        private const val BUFFER_HIGH_THRESHOLD = 4 * 1024 * 1024L // 4 MB high-water mark to saturate fast Wi-Fi/5G pipes
+        private const val BUFFER_LOW_THRESHOLD = 1536 * 1024L      // 1.5 MB resume threshold
+        private const val NO_ANSWER_TIMEOUT_MS = 8_000L      // 8s fast failover if peer is offline / didn't publish answerSdp
+        private const val ICE_TIMEOUT_MS = 14_000L           // 14s total handshake timeout if answer arrived
+        private const val PROGRESS_EMIT_INTERVAL_MS = 150L   // Throttle UI StateFlow progress updates to ~6-7 Hz
         private const val WAKELOCK_TIMEOUT_MS = 30 * 60 * 1000L // 30 minutes max for heavy files
         private const val COLLECTION = "p2p_transfers"
 
@@ -119,15 +122,24 @@ class P2pFileTransfer(private val context: Context) {
         )
 
         suspend fun getEffectiveIceServers(context: Context? = null): List<PeerConnection.IceServer> {
+            // Fast path (0ms): use already-warmed ICE/TURN servers from WebRtcEngine without blocking on network
+            val cachedEngineServers = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()?.getIceServers()
+            if (!cachedEngineServers.isNullOrEmpty() && cachedEngineServers.any { srv ->
+                    srv.urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
+                }
+            ) {
+                return cachedEngineServers
+            }
             if (context != null) {
                 try {
-                    val fresh = com.example.webrtc.WebRtcEngine.getInstance(context).getFreshIceServers()
-                    if (fresh.isNotEmpty()) return fresh
+                    val fresh = withTimeoutOrNull(1200L) {
+                        com.example.webrtc.WebRtcEngine.getInstance(context).getFreshIceServers()
+                    }
+                    if (!fresh.isNullOrEmpty()) return fresh
                 } catch (_: Exception) {}
             }
-            val engineServers = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()?.getIceServers()
-            if (!engineServers.isNullOrEmpty()) {
-                return engineServers
+            if (!cachedEngineServers.isNullOrEmpty()) {
+                return cachedEngineServers
             }
             return com.example.webrtc.WebRtcEngine.buildDefaultGlobalIceServers()
         }
@@ -178,9 +190,20 @@ class P2pFileTransfer(private val context: Context) {
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-            iceCandidatePoolSize = 5
+            iceCandidatePoolSize = 2
             pruneTurnPorts = true
         }
+
+    private fun parseCompactCandidate(raw: String): IceCandidate? {
+        val p1 = raw.indexOf('|')
+        val p2 = if (p1 >= 0) raw.indexOf('|', p1 + 1) else -1
+        if (p1 < 0 || p2 <= p1) return null
+        val sdpMid = raw.substring(0, p1)
+        val mLine = raw.substring(p1 + 1, p2).toIntOrNull() ?: 0
+        val sdp = raw.substring(p2 + 1)
+        if (sdp.isBlank()) return null
+        return IceCandidate(sdpMid, mLine, sdp)
+    }
 
     // --- Helper: coroutine SdpObserver wrappers ---
     private suspend fun PeerConnection.createOfferSuspend(): SessionDescription? =
@@ -265,10 +288,28 @@ class P2pFileTransfer(private val context: Context) {
 
             val factory = getOrCreateFactory(context)
             val rtcConfig = buildRtcConfig()
+            val localCandidatesBatch = java.util.Collections.synchronizedList(mutableListOf<String>())
+            var localCandFlushJob: Job? = null
+            fun scheduleSenderCandidateBatchFlush() {
+                if (localCandFlushJob?.isActive == true) return
+                localCandFlushJob = scope.launch {
+                    delay(40L)
+                    val snapshot = synchronized(localCandidatesBatch) { localCandidatesBatch.toList() }
+                    if (snapshot.isNotEmpty() && !isCancelled) {
+                        try {
+                            firestore.collection(COLLECTION).document(sessionId)
+                                .set(mapOf("senderCandidates" to snapshot), SetOptions.merge())
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
 
             val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
                 override fun onIceCandidate(candidate: IceCandidate?) {
                     candidate ?: return
+                    val compact = "${candidate.sdpMid ?: ""}|${candidate.sdpMLineIndex}|${candidate.sdp}"
+                    localCandidatesBatch.add(compact)
+                    scheduleSenderCandidateBatchFlush()
                     firestore.collection(COLLECTION).document(sessionId)
                         .collection("sender_ice")
                         .add(mapOf(
@@ -328,6 +369,7 @@ class P2pFileTransfer(private val context: Context) {
             dataChannel = dc
 
             senderStage = P2pSenderStage.INITIALIZING
+            val bufferDrainSignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
 
             fun startStreaming() {
                 synchronized(pc) {
@@ -344,6 +386,7 @@ class P2pFileTransfer(private val context: Context) {
                         sessionId = sessionId, fileName = fileName,
                         totalBytes = totalBytes,
                         ackDeferred = ackDeferred,
+                        bufferDrainSignal = bufferDrainSignal,
                         onProgress = onProgress
                     )
                     if (!senderStage.isTerminal) {
@@ -354,12 +397,17 @@ class P2pFileTransfer(private val context: Context) {
             }
 
             dc.registerObserver(object : DataChannel.Observer {
-                override fun onBufferedAmountChange(prev: Long) {}
+                override fun onBufferedAmountChange(prev: Long) {
+                    if (dc.bufferedAmount() <= BUFFER_LOW_THRESHOLD) {
+                        bufferDrainSignal.trySend(Unit)
+                    }
+                }
                 override fun onStateChange() {
                     Log.d(TAG, "Sender DC state: ${dc.state()}")
                     when (dc.state()) {
                         DataChannel.State.OPEN -> startStreaming()
                         DataChannel.State.CLOSED, DataChannel.State.CLOSING -> {
+                            bufferDrainSignal.trySend(Unit)
                             if (!ackDeferred.isCompleted) ackDeferred.complete(false)
                             if (!deferred.isCompleted) deferred.complete(false)
                         }
@@ -418,33 +466,53 @@ class P2pFileTransfer(private val context: Context) {
             // 2. Listen for answer SDP and queue early candidates to prevent race condition
             senderStage = P2pSenderStage.OFFER_PUBLISHED
             val pendingCandidates = mutableListOf<IceCandidate>()
+            val seenRemoteCandidates = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+            fun addRemoteCandidateDedup(cand: IceCandidate) {
+                val key = "${cand.sdpMid}|${cand.sdpMLineIndex}|${cand.sdp}"
+                if (!seenRemoteCandidates.add(key)) return
+                synchronized(pendingCandidates) {
+                    if (senderStage >= P2pSenderStage.ANSWER_APPLIED && pc.remoteDescription != null) {
+                        try { pc.addIceCandidate(cand) } catch (_: Exception) {}
+                    } else {
+                        pendingCandidates.add(cand)
+                    }
+                }
+            }
+
+            fun applyAnswerSdpOnce(answerSdp: String) {
+                if (answerSdp.isBlank() || isCancelled) return
+                synchronized(pc) {
+                    if (senderStage >= P2pSenderStage.ANSWER_APPLIED) return
+                    senderStage = P2pSenderStage.ANSWER_APPLIED
+                }
+                pc.setRemoteDescription(object : SdpObserver {
+                    override fun onSetSuccess() {
+                        Log.d(TAG, "Sender: answer applied, draining ${pendingCandidates.size} queued ICE candidates")
+                        synchronized(pendingCandidates) {
+                            for (cand in pendingCandidates) {
+                                try { pc.addIceCandidate(cand) } catch (_: Exception) {}
+                            }
+                            pendingCandidates.clear()
+                        }
+                    }
+                    override fun onSetFailure(e: String?) { Log.w(TAG, "Sender set remote fail: $e") }
+                    override fun onCreateSuccess(s: SessionDescription?) {}
+                    override fun onCreateFailure(e: String?) {}
+                }, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
+            }
 
             val answerListener = firestore.collection(COLLECTION).document(sessionId)
                 .addSnapshotListener { snap, err ->
                     if (err != null || snap == null || isCancelled) return@addSnapshotListener
-                    val answerSdp = snap.getString("answerSdp") ?: return@addSnapshotListener
-                    if (senderStage >= P2pSenderStage.ANSWER_APPLIED || answerSdp.isBlank()) return@addSnapshotListener
-                    if (senderStage < P2pSenderStage.ANSWER_APPLIED) {
-                        senderStage = P2pSenderStage.ANSWER_APPLIED
-                    }
-                    pc.setRemoteDescription(object : SdpObserver {
-                        override fun onSetSuccess() {
-                            Log.d(TAG, "Sender: answer applied, draining ${pendingCandidates.size} queued ICE candidates")
-                            synchronized(pendingCandidates) {
-                                for (cand in pendingCandidates) {
-                                    try { pc.addIceCandidate(cand) } catch (_: Exception) {}
-                                }
-                                pendingCandidates.clear()
-                            }
-                        }
-                        override fun onSetFailure(e: String?) { Log.w(TAG, "Sender set remote fail: $e") }
-                        override fun onCreateSuccess(s: SessionDescription?) {}
-                        override fun onCreateFailure(e: String?) {}
-                    }, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
+                    snap.getString("answerSdp")?.let { applyAnswerSdpOnce(it) }
+                    @Suppress("UNCHECKED_CAST")
+                    val rxBatch = snap.get("receiverCandidates") as? List<String>
+                    rxBatch?.forEach { raw -> parseCompactCandidate(raw)?.let { addRemoteCandidateDedup(it) } }
                 }
             listeners.add(answerListener)
 
-            // 3. Listen for receiver ICE candidates
+            // 3. Listen for receiver ICE candidates subcollection (backwards compatible)
             val rxIceListener = firestore.collection(COLLECTION).document(sessionId)
                 .collection("receiver_ice")
                 .addSnapshotListener { snap, err ->
@@ -452,22 +520,55 @@ class P2pFileTransfer(private val context: Context) {
                     for (ch in snap.documentChanges) {
                         if (ch.type == com.google.firebase.firestore.DocumentChange.Type.ADDED) {
                             val d = ch.document
-                            val cand = IceCandidate(
-                                d.getString("sdpMid") ?: "",
-                                (d.getLong("sdpMLineIndex") ?: 0).toInt(),
-                                d.getString("candidate") ?: ""
+                            addRemoteCandidateDedup(
+                                IceCandidate(
+                                    d.getString("sdpMid") ?: "",
+                                    (d.getLong("sdpMLineIndex") ?: 0).toInt(),
+                                    d.getString("candidate") ?: ""
+                                )
                             )
-                            synchronized(pendingCandidates) {
-                                if (senderStage >= P2pSenderStage.ANSWER_APPLIED && pc.remoteDescription != null) {
-                                    try { pc.addIceCandidate(cand) } catch (_: Exception) {}
-                                } else {
-                                    pendingCandidates.add(cand)
-                                }
-                            }
                         }
                     }
                 }
             listeners.add(rxIceListener)
+
+            // 3b. Active Source.SERVER handshake polling (400ms) so stalled cellular gRPC never freezes on "Connecting..."
+            val handshakePollJob = scope.launch {
+                delay(250L)
+                while (isActive && !isCancelled && !deferred.isCompleted && dc.state() != DataChannel.State.OPEN) {
+                    try {
+                        val doc = withTimeoutOrNull(1800L) {
+                            firestore.collection(COLLECTION).document(sessionId)
+                                .get(com.google.firebase.firestore.Source.SERVER)
+                                .await()
+                        }
+                        if (doc != null && doc.exists()) {
+                            doc.getString("answerSdp")?.let { applyAnswerSdpOnce(it) }
+                            @Suppress("UNCHECKED_CAST")
+                            val rxBatch = doc.get("receiverCandidates") as? List<String>
+                            rxBatch?.forEach { raw -> parseCompactCandidate(raw)?.let { addRemoteCandidateDedup(it) } }
+                        }
+                        if (senderStage >= P2pSenderStage.ANSWER_APPLIED) {
+                            val rxSub = withTimeoutOrNull(1500L) {
+                                firestore.collection(COLLECTION).document(sessionId)
+                                    .collection("receiver_ice")
+                                    .get(com.google.firebase.firestore.Source.SERVER)
+                                    .await()
+                            }
+                            rxSub?.documents?.forEach { d ->
+                                addRemoteCandidateDedup(
+                                    IceCandidate(
+                                        d.getString("sdpMid") ?: "",
+                                        (d.getLong("sdpMLineIndex") ?: 0).toInt(),
+                                        d.getString("candidate") ?: ""
+                                    )
+                                )
+                            }
+                        }
+                    } catch (_: Exception) {}
+                    delay(400L)
+                }
+            }
 
             // 4. NOW that listeners and session doc are completely armed, dispatch P2P_OFFER to recipient inbox
             try {
@@ -476,17 +577,41 @@ class P2pFileTransfer(private val context: Context) {
                 Log.w(TAG, "onOfferReady callback failed: ${e.message}")
             }
 
-            // ICE connection timeout (extended to 30s for cellular handshakes)
+            // Smart two-phase handshake timeout:
+            // - 8s if peer hasn't answered at all (offline/sleeping -> instant failover to fast parallel relay)
+            // - 14s total if peer answered and ICE/TURN is negotiating
             scope.launch {
-                delay(ICE_TIMEOUT_MS)
+                delay(NO_ANSWER_TIMEOUT_MS)
+                if (!deferred.isCompleted && dc.state() != DataChannel.State.OPEN && senderStage < P2pSenderStage.ANSWER_APPLIED) {
+                    Log.w(TAG, "P2P receiver did not answer within ${NO_ANSWER_TIMEOUT_MS}ms -- fast failover to encrypted relay")
+                    com.example.util.logging.LksLogger.selfHealEvent(
+                        subsystem = "P2P_TRANSFER",
+                        actionName = "FAST_RELAY_FALLBACK_NO_ANSWER",
+                        details = mapOf("sessionId" to sessionId, "fileSize" to totalBytes, "timeoutMs" to NO_ANSWER_TIMEOUT_MS)
+                    )
+                    if (!ackDeferred.isCompleted) ackDeferred.complete(false)
+                    deferred.complete(false)
+                    return@launch
+                }
+                delay((ICE_TIMEOUT_MS - NO_ANSWER_TIMEOUT_MS).coerceAtLeast(1000L))
                 if (!deferred.isCompleted && dc.state() != DataChannel.State.OPEN) {
-                    Log.w(TAG, "ICE timeout -- falling back to relay")
+                    Log.w(TAG, "P2P ICE timeout (${ICE_TIMEOUT_MS}ms) -- falling back to encrypted relay")
+                    com.example.util.logging.LksLogger.selfHealEvent(
+                        subsystem = "P2P_TRANSFER",
+                        actionName = "FAST_RELAY_FALLBACK_ICE_TIMEOUT",
+                        details = mapOf("sessionId" to sessionId, "fileSize" to totalBytes, "stage" to senderStage.name)
+                    )
                     if (!ackDeferred.isCompleted) ackDeferred.complete(false)
                     deferred.complete(false)
                 }
             }
 
-            deferred.await()
+            try {
+                deferred.await()
+            } finally {
+                handshakePollJob.cancel()
+                localCandFlushJob?.cancel()
+            }
 
         } catch (ce: kotlinx.coroutines.CancellationException) {
             false
@@ -509,6 +634,7 @@ class P2pFileTransfer(private val context: Context) {
         fileName: String,
         totalBytes: Long,
         ackDeferred: CompletableDeferred<Boolean>,
+        bufferDrainSignal: kotlinx.coroutines.channels.Channel<Unit>,
         onProgress: (FileTransferProgress) -> Unit
     ): Boolean {
         return try {
@@ -522,13 +648,21 @@ class P2pFileTransfer(private val context: Context) {
             }.toString().toByteArray(Charsets.UTF_8)
             dc.send(DataChannel.Buffer(ByteBuffer.wrap(header), false))
 
+            onProgress(FileTransferProgress(
+                messageId = sessionId, fileName = fileName,
+                totalBytes = totalBytes, transferredBytes = 0L,
+                speedBytesPerSec = 0L,
+                mode = TransferMode.P2P, status = TransferStatus.TRANSFERRING
+            ))
+
             var sentBytes = 0L
             var lastSpeedTs = System.currentTimeMillis()
             var lastSpeedBytes = 0L
+            var lastProgressEmitTs = lastSpeedTs
             var currentSpeed = 0L
 
-            // 2. Stream file in 16KB binary chunks
-            file.inputStream().buffered(64 * 1024).use { fis ->
+            // 2. Stream file in 64KB binary chunks with 256KB buffered I/O & event-driven backpressure
+            file.inputStream().buffered(256 * 1024).use { fis ->
                 val buf = ByteArray(CHUNK_SIZE)
                 var chunkIndex = 0
 
@@ -538,50 +672,59 @@ class P2pFileTransfer(private val context: Context) {
                     val read = fis.read(buf)
                     if (read <= 0) break
 
-                    // Backpressure: wait until buffer drains below threshold
-                    var waited = 0
-                    while (dc.bufferedAmount() > BUFFER_LOW_THRESHOLD) {
-                        delay(2)
-                        waited += 2
-                        if (waited > 30_000 || isCancelled || dc.state() != DataChannel.State.OPEN) {
-                            Log.w(TAG, "Sender: Backpressure wait timeout or disconnect at chunk $chunkIndex")
-                            return false
+                    // High-water / low-water backpressure woken immediately by onBufferedAmountChange
+                    if (dc.bufferedAmount() > BUFFER_HIGH_THRESHOLD) {
+                        val waitStart = System.currentTimeMillis()
+                        while (dc.bufferedAmount() > BUFFER_LOW_THRESHOLD) {
+                            if (isCancelled || dc.state() != DataChannel.State.OPEN ||
+                                System.currentTimeMillis() - waitStart > 30_000L
+                            ) {
+                                Log.w(TAG, "Sender: Backpressure wait timeout or disconnect at chunk $chunkIndex")
+                                return false
+                            }
+                            withTimeoutOrNull(15L) { bufferDrainSignal.receive() }
                         }
                     }
 
-                    val chunk = if (read == CHUNK_SIZE) buf.clone() else buf.copyOf(read)
-                    dc.send(DataChannel.Buffer(ByteBuffer.wrap(chunk), true))
+                    val chunk = if (read == CHUNK_SIZE) buf.copyOf() else buf.copyOf(read)
+                    val enqueued = dc.send(DataChannel.Buffer(ByteBuffer.wrap(chunk), true))
+                    if (!enqueued) {
+                        Log.w(TAG, "Sender: DataChannel.send returned false at chunk $chunkIndex (buffered=${dc.bufferedAmount()})")
+                        return false
+                    }
                     sentBytes += read
                     chunkIndex++
 
-                    // Speed calculation (every ~200ms)
                     val now = System.currentTimeMillis()
-                    if (now - lastSpeedTs >= 200) {
+                    if (now - lastSpeedTs >= 200L) {
                         currentSpeed = ((sentBytes - lastSpeedBytes) * 1000L) / (now - lastSpeedTs).coerceAtLeast(1)
                         lastSpeedTs = now
                         lastSpeedBytes = sentBytes
                     }
 
-                    onProgress(FileTransferProgress(
-                        messageId = sessionId, fileName = fileName,
-                        totalBytes = totalBytes, transferredBytes = sentBytes,
-                        speedBytesPerSec = currentSpeed,
-                        mode = TransferMode.P2P, status = TransferStatus.TRANSFERRING
-                    ))
+                    // Throttled UI progress update (max ~6-7 times/sec) so Compose never starves SCTP
+                    if (now - lastProgressEmitTs >= PROGRESS_EMIT_INTERVAL_MS || sentBytes >= totalBytes) {
+                        lastProgressEmitTs = now
+                        onProgress(FileTransferProgress(
+                            messageId = sessionId, fileName = fileName,
+                            totalBytes = totalBytes, transferredBytes = sentBytes,
+                            speedBytesPerSec = currentSpeed,
+                            mode = TransferMode.P2P, status = TransferStatus.TRANSFERRING
+                        ))
+                    }
                 }
             }
 
             Log.d(TAG, "Sender: All bytes read from disk ($sentBytes/$totalBytes). Draining DataChannel buffer...")
 
             // 3. Drain SCTP buffer until all chunks leave the sender
-            var drainWaited = 0
+            val drainStart = System.currentTimeMillis()
             while (dc.bufferedAmount() > 0L) {
-                delay(10)
-                drainWaited += 10
-                if (drainWaited > 60_000 || isCancelled || dc.state() != DataChannel.State.OPEN) {
-                    Log.w(TAG, "Sender: drain timeout or DC closed while draining ($drainWaited ms)")
+                if (System.currentTimeMillis() - drainStart > 60_000L || isCancelled || dc.state() != DataChannel.State.OPEN) {
+                    Log.w(TAG, "Sender: drain timeout or DC closed while draining")
                     return false
                 }
+                withTimeoutOrNull(20L) { bufferDrainSignal.receive() }
             }
             Log.d(TAG, "Sender: DataChannel buffer fully drained for $sessionId ($sentBytes bytes). Sending FILE_COMPLETE control message...")
 
@@ -595,11 +738,11 @@ class P2pFileTransfer(private val context: Context) {
             }.toString().toByteArray(Charsets.UTF_8)
             dc.send(DataChannel.Buffer(ByteBuffer.wrap(completeMsg), false))
 
-            // 5. Wait for FILE_ACK from receiver (up to 30s)
+            // 5. Wait for FILE_ACK from receiver (up to 25s)
             if (senderStage == P2pSenderStage.STREAMING) {
                 senderStage = P2pSenderStage.AWAITING_ACK
             }
-            val acked = withTimeoutOrNull(30_000L) {
+            val acked = withTimeoutOrNull(25_000L) {
                 ackDeferred.await()
             } ?: false
 
@@ -610,20 +753,22 @@ class P2pFileTransfer(private val context: Context) {
 
             Log.i(TAG, "Sender: Transfer confirmed by receiver via FILE_ACK for $sessionId!")
 
-            // Mark done in Firestore
-            try {
-                firestore.collection(COLLECTION).document(sessionId)
-                    .update("status", "DONE").await()
-            } catch (_: Exception) {}
+            // Mark done in Firestore asynchronously (do not block completion UI)
+            scope.launch {
+                try {
+                    firestore.collection(COLLECTION).document(sessionId)
+                        .update("status", "DONE").await()
+                } catch (_: Exception) {}
+            }
 
             onProgress(FileTransferProgress(
                 messageId = sessionId, fileName = fileName,
                 totalBytes = totalBytes, transferredBytes = totalBytes,
+                speedBytesPerSec = currentSpeed,
                 mode = TransferMode.P2P, status = TransferStatus.DONE
             ))
 
-            // Short grace delay so socket finishes final ACK lifecycle
-            delay(1000)
+            delay(250)
             true
 
         } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -700,14 +845,30 @@ class P2pFileTransfer(private val context: Context) {
                 val tempOutputFile = File(outputDir, "tmp_${sessionId}.bin")
                 if (tempOutputFile.exists()) tempOutputFile.delete()
 
-                val fileOutputStream = java.io.BufferedOutputStream(FileOutputStream(tempOutputFile, true), 64 * 1024)
+                val fileOutputStream = java.io.BufferedOutputStream(FileOutputStream(tempOutputFile, true), 256 * 1024)
                 receiverStage = P2pReceiverStage.CONNECTING
                 var totalChunks = -1
                 var receivedChunkCount = 0
                 var receivedBytes = 0L
                 var lastSpeedTs = System.currentTimeMillis()
                 var lastSpeedBytes = 0L
+                var lastProgressEmitTs = lastSpeedTs
                 var currentSpeed = 0L
+                val rxCandidatesBatch = java.util.Collections.synchronizedList(mutableListOf<String>())
+                var rxCandFlushJob: Job? = null
+                fun scheduleReceiverCandidateBatchFlush() {
+                    if (rxCandFlushJob?.isActive == true) return
+                    rxCandFlushJob = scope.launch {
+                        delay(40L)
+                        val snapshot = synchronized(rxCandidatesBatch) { rxCandidatesBatch.toList() }
+                        if (snapshot.isNotEmpty() && !isCancelled && !receiverStage.isTerminal) {
+                            try {
+                                firestore.collection(COLLECTION).document(sessionId)
+                                    .set(mapOf("receiverCandidates" to snapshot), SetOptions.merge())
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
 
                 fun checkAndFinalize() {
                     val bytesMatched = totalBytes > 0 && receivedBytes >= totalBytes
@@ -764,12 +925,13 @@ class P2pFileTransfer(private val context: Context) {
                                     messageId = sessionId, fileName = fileName,
                                     totalBytes = if (totalBytes > 0) totalBytes else receivedBytes,
                                     transferredBytes = if (totalBytes > 0) totalBytes else receivedBytes,
+                                    speedBytesPerSec = currentSpeed,
                                     mode = TransferMode.P2P, status = TransferStatus.DONE, isIncoming = true
                                 ))
                                 onComplete(resultFile, sessionId)
 
-                                // Keep connection open 4 seconds so sender receives FILE_ACK and drains gracefully
-                                delay(4000)
+                                // Keep connection open briefly so sender receives FILE_ACK and drains gracefully
+                                delay(1500)
                                 cleanup(sessionId)
                             } catch (e: Exception) {
                                 receiverStage = P2pReceiverStage.FAILED
@@ -785,6 +947,9 @@ class P2pFileTransfer(private val context: Context) {
                 val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
                     override fun onIceCandidate(candidate: IceCandidate?) {
                         candidate ?: return
+                        val compact = "${candidate.sdpMid ?: ""}|${candidate.sdpMLineIndex}|${candidate.sdp}"
+                        rxCandidatesBatch.add(compact)
+                        scheduleReceiverCandidateBatchFlush()
                         firestore.collection(COLLECTION).document(sessionId)
                             .collection("receiver_ice")
                             .add(mapOf(
@@ -885,19 +1050,23 @@ class P2pFileTransfer(private val context: Context) {
                                     receivedBytes += data.size
 
                                     val now = System.currentTimeMillis()
-                                    if (now - lastSpeedTs >= 200) {
+                                    if (now - lastSpeedTs >= 200L) {
                                         currentSpeed = ((receivedBytes - lastSpeedBytes) * 1000L) / (now - lastSpeedTs).coerceAtLeast(1)
                                         lastSpeedTs = now
                                         lastSpeedBytes = receivedBytes
                                     }
 
-                                    onProgress(FileTransferProgress(
-                                        messageId = sessionId, fileName = fileName,
-                                        totalBytes = totalBytes, transferredBytes = receivedBytes,
-                                        speedBytesPerSec = currentSpeed,
-                                        mode = TransferMode.P2P, status = TransferStatus.TRANSFERRING,
-                                        isIncoming = true
-                                    ))
+                                    // Throttle UI progress updates to ~6-7 Hz so Main thread never stalls DataChannel callbacks
+                                    if (now - lastProgressEmitTs >= PROGRESS_EMIT_INTERVAL_MS || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+                                        lastProgressEmitTs = now
+                                        onProgress(FileTransferProgress(
+                                            messageId = sessionId, fileName = fileName,
+                                            totalBytes = totalBytes, transferredBytes = receivedBytes,
+                                            speedBytesPerSec = currentSpeed,
+                                            mode = TransferMode.P2P, status = TransferStatus.TRANSFERRING,
+                                            isIncoming = true
+                                        ))
+                                    }
 
                                     checkAndFinalize()
                                 }
@@ -944,7 +1113,23 @@ class P2pFileTransfer(private val context: Context) {
                 }
                 pc.setLocalSuspend(answerSdp)
 
-                // Listen for sender ICE candidates immediately in parallel with writing answer to Firestore
+                val seenSenderCandidates = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+                fun addSenderCandidateDedup(cand: IceCandidate) {
+                    val key = "${cand.sdpMid}|${cand.sdpMLineIndex}|${cand.sdp}"
+                    if (!seenSenderCandidates.add(key)) return
+                    try { pc.addIceCandidate(cand) } catch (_: Exception) {}
+                }
+
+                // Listen for sender ICE candidates (both coalesced doc field and legacy subcollection)
+                val txDocListener = firestore.collection(COLLECTION).document(sessionId)
+                    .addSnapshotListener { snap, err ->
+                        if (err != null || snap == null) return@addSnapshotListener
+                        @Suppress("UNCHECKED_CAST")
+                        val txBatch = snap.get("senderCandidates") as? List<String>
+                        txBatch?.forEach { raw -> parseCompactCandidate(raw)?.let { addSenderCandidateDedup(it) } }
+                    }
+                listeners.add(txDocListener)
+
                 val txIceListener = firestore.collection(COLLECTION).document(sessionId)
                     .collection("sender_ice")
                     .addSnapshotListener { snap, err ->
@@ -952,24 +1137,61 @@ class P2pFileTransfer(private val context: Context) {
                         for (ch in snap.documentChanges) {
                             if (ch.type == com.google.firebase.firestore.DocumentChange.Type.ADDED) {
                                 val d = ch.document
-                                pc.addIceCandidate(IceCandidate(
-                                    d.getString("sdpMid") ?: "",
-                                    (d.getLong("sdpMLineIndex") ?: 0).toInt(),
-                                    d.getString("candidate") ?: ""
-                                ))
+                                addSenderCandidateDedup(
+                                    IceCandidate(
+                                        d.getString("sdpMid") ?: "",
+                                        (d.getLong("sdpMLineIndex") ?: 0).toInt(),
+                                        d.getString("candidate") ?: ""
+                                    )
+                                )
                             }
                         }
                     }
                 listeners.add(txIceListener)
 
-                // Write answer back to Firestore session
+                // Write answer back to Firestore session immediately
                 firestore.collection(COLLECTION).document(sessionId)
                     .set(mapOf("answerSdp" to answerSdp.description, "status" to "ANSWERING"), SetOptions.merge())
                     .await()
 
-                // ICE connection & stream timeout (35s) for receiver safety
+                // Active Source.SERVER polling for sender ICE candidates while connecting (prevents mobile-data gRPC stall)
                 scope.launch {
-                    delay(35000L)
+                    while (isActive && !isCancelled && !receiverStage.isTerminal &&
+                        (dataChannel == null || dataChannel?.state() != DataChannel.State.OPEN)
+                    ) {
+                        try {
+                            val doc = withTimeoutOrNull(1800L) {
+                                firestore.collection(COLLECTION).document(sessionId)
+                                    .get(com.google.firebase.firestore.Source.SERVER)
+                                    .await()
+                            }
+                            @Suppress("UNCHECKED_CAST")
+                            val txBatch = doc?.get("senderCandidates") as? List<String>
+                            txBatch?.forEach { raw -> parseCompactCandidate(raw)?.let { addSenderCandidateDedup(it) } }
+
+                            val txSub = withTimeoutOrNull(1500L) {
+                                firestore.collection(COLLECTION).document(sessionId)
+                                    .collection("sender_ice")
+                                    .get(com.google.firebase.firestore.Source.SERVER)
+                                    .await()
+                            }
+                            txSub?.documents?.forEach { d ->
+                                addSenderCandidateDedup(
+                                    IceCandidate(
+                                        d.getString("sdpMid") ?: "",
+                                        (d.getLong("sdpMLineIndex") ?: 0).toInt(),
+                                        d.getString("candidate") ?: ""
+                                    )
+                                )
+                            }
+                        } catch (_: Exception) {}
+                        delay(400L)
+                    }
+                }
+
+                // ICE connection & stream timeout (18s) for receiver safety
+                scope.launch {
+                    delay(18_000L)
                     if (!receiverStage.isTerminal && (dataChannel == null || dataChannel?.state() != DataChannel.State.OPEN)) {
                         Log.w(TAG, "Receiver handshake timeout -- cleaning up sessionId=$sessionId")
                         receiverStage = P2pReceiverStage.FAILED

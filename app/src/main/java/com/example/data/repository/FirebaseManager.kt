@@ -191,6 +191,11 @@ class FirebaseManager private constructor(private val context: Context) {
                         if (localPublicKey.isNotBlank() && updated.publicKey != localPublicKey) {
                             _currentUser.value = updated.copy(publicKey = localPublicKey)
                             syncChatPublicKey(localPublicKey)
+                            com.example.util.logging.LksLogger.selfHealEvent(
+                                subsystem = "CHAT_E2EE",
+                                actionName = "PUBLIC_KEY_RESYNCED",
+                                details = mapOf("hadRemoteKey" to updated.publicKey.isNotBlank())
+                            )
                         } else {
                             _currentUser.value = updated
                         }

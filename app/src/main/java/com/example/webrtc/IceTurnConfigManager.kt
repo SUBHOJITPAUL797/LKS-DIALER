@@ -33,6 +33,19 @@ internal object IceTurnConfigManager {
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
             iceCandidatePoolSize = 5
             pruneTurnPorts = true
+            // QoS & Voice Continuity Optimization:
+            // - enableDscp: Marks voice RTP packets with DiffServ Expedited Forwarding (EF) so Wi-Fi WMM & LTE/5G prioritize speech
+            // - audioJitterBufferMaxPackets = 150 & FastAccelerate = false: Gives NetEq headroom to absorb 4G/5G jitter spikes without cracking/robotic voice
+            // - suspendBelowMinBitrate = false: Never mute/suspend audio on weak cellular signal
+            // - Backup ICE pings & fast weak-link checks switch seamlessly to healthier paths before audio breaks
+            enableDscp = true
+            audioJitterBufferMaxPackets = 150
+            audioJitterBufferFastAccelerate = false
+            suspendBelowMinBitrate = false
+            presumeWritableWhenFullyRelayed = true
+            iceBackupCandidatePairPingInterval = 15_000
+            iceUnwritableTimeMs = 5_000
+            iceUnwritableMinChecks = 5
         }
     }
 
@@ -149,17 +162,29 @@ internal object IceTurnConfigManager {
     fun preferOpusAndEnableFec(sdp: String): String {
         val lines = sdp.split("\r\n").toMutableList()
         var opusPayloadType: String? = null
+        var redPayloadType: String? = null
 
         for (line in lines) {
             if (line.startsWith("a=rtpmap:") && line.contains("opus/48000", ignoreCase = true)) {
                 opusPayloadType = line.substringAfter("a=rtpmap:").substringBefore(" ").trim()
-                break
+            } else if (line.startsWith("a=rtpmap:") && line.contains("red/48000", ignoreCase = true)) {
+                redPayloadType = line.substringAfter("a=rtpmap:").substringBefore(" ").trim()
             }
         }
 
         if (opusPayloadType == null) return sdp
 
-        // 1. Prioritize Opus as the #1 preferred codec on the m=audio line
+        // Verify RED payload actually wraps Opus (e.g., a=fmtp:63 111/111) before prioritizing it
+        val validRedPayloadType = if (redPayloadType != null) {
+            val redFmtp = lines.firstOrNull { it.startsWith("a=fmtp:$redPayloadType ") }
+            if (redFmtp == null || redFmtp.contains("$opusPayloadType/$opusPayloadType")) redPayloadType else null
+        } else {
+            null
+        }
+
+        // 1. Prioritize RFC 2198 Audio RED (wrapping Opus) + Opus on the m=audio line.
+        // Audio RED automatically transmits full-quality redundant audio copies during packet loss bursts,
+        // recovering up to 20-40% burst loss on shaky mobile networks without voice breaking.
         for (i in lines.indices) {
             val line = lines[i]
             if (line.startsWith("m=audio ")) {
@@ -169,17 +194,21 @@ internal object IceTurnConfigManager {
                     val payloads = parts.subList(3, parts.size).toMutableList()
                     payloads.remove(opusPayloadType)
                     payloads.add(0, opusPayloadType)
+                    if (validRedPayloadType != null && payloads.contains(validRedPayloadType)) {
+                        payloads.remove(validRedPayloadType)
+                        payloads.add(0, validRedPayloadType)
+                    }
                     lines[i] = (header + payloads).joinToString(" ")
                 }
                 break
             }
         }
 
-        // 2. Configure Opus fmtp for crystal-clear HD voice & long-distance resilience:
-        // - useinbandfec=1 & packetlossperc=15: Pre-primes Opus LBRR Forward Error Correction so long-distance packet drops are reconstructed before voice breaks
-        // - usedtx=0: Disable Discontinuous Transmission so quiet consonant syllables are NEVER clipped or robotic
-        // - ptime=20;minptime=20;maxptime=60: Standard 20ms frame pacing with adaptive 40-60ms coalescing on high-RTT links
-        // - maxaveragebitrate=64000;maxplaybackrate=48000: Full-band 48kHz HD Voice clarity
+        // 2. Configure Opus fmtp for crystal-clear HD voice & weak-network resilience:
+        // - useinbandfec=1: Enables Opus LBRR Forward Error Correction so isolated packet drops are repaired cleanly
+        // - usedtx=0: Keeps comfort/quiet consonant syllables intact so speech never clips or sounds choppy
+        // - minptime=10;ptime=20;maxptime=60: Allows WebRTC AdaptivePtime to coalesce frames (40-60ms) under congestion
+        // - maxaveragebitrate=40000;maxplaybackrate=48000;sprop-maxcapturerate=48000: Transparent fullband 48kHz HD speech without bloating cellular uplinks
         var fmtpFound = false
         for (i in lines.indices) {
             val line = lines[i]
@@ -187,15 +216,15 @@ internal object IceTurnConfigManager {
                 fmtpFound = true
                 var newLine = line
                     .replace("usedtx=1", "usedtx=0")
-                    .replace("minptime=10", "minptime=20")
+                    .replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=40000")
                     .replace("maxptime=20", "maxptime=60")
                     .replace("maxptime=40", "maxptime=60")
                 if (!newLine.contains("useinbandfec=")) newLine += ";useinbandfec=1"
-                if (!newLine.contains("packetlossperc=")) newLine += ";packetlossperc=15"
-                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=64000"
+                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=40000"
                 if (!newLine.contains("maxplaybackrate=")) newLine += ";maxplaybackrate=48000"
+                if (!newLine.contains("sprop-maxcapturerate=")) newLine += ";sprop-maxcapturerate=48000"
                 if (!newLine.contains("ptime=")) newLine += ";ptime=20"
-                if (!newLine.contains("minptime=")) newLine += ";minptime=20"
+                if (!newLine.contains("minptime=")) newLine += ";minptime=10"
                 if (!newLine.contains("maxptime=")) newLine += ";maxptime=60"
                 if (!newLine.contains("usedtx=")) newLine += ";usedtx=0"
                 if (!newLine.contains("stereo=")) newLine += ";stereo=0;sprop-stereo=0"
@@ -210,7 +239,7 @@ internal object IceTurnConfigManager {
                 if (lines[i].startsWith("a=rtpmap:$opusPayloadType")) {
                     lines.add(
                         i + 1,
-                        "a=fmtp:$opusPayloadType minptime=20;ptime=20;maxptime=60;useinbandfec=1;packetlossperc=15;maxaveragebitrate=64000;maxplaybackrate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
+                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=60;useinbandfec=1;maxaveragebitrate=40000;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
                     )
                     break
                 }
@@ -218,6 +247,52 @@ internal object IceTurnConfigManager {
         }
 
         return lines.joinToString("\r\n")
+    }
+
+    internal data class QualityAssessment(
+        val bars: Int,
+        val badge: String,
+        val nextConsecutiveWeakWindows: Int
+    )
+
+    /**
+     * Evaluates call quality from smoothed audio RTT, packet loss %, and jitter (ms)
+     * with hysteresis so momentary 1-window cellular hiccups don't flash "Weak Network"
+     * or cause bitrate thrashing while real sustained degradation triggers fast adaptation.
+     */
+    internal fun assessCallQuality(
+        smoothedRttMs: Double,
+        smoothedLossPercent: Double,
+        smoothedJitterMs: Double,
+        isVideoCall: Boolean,
+        previousConsecutiveWeakWindows: Int
+    ): QualityAssessment {
+        val rawBars = when {
+            smoothedRttMs < 160.0 && smoothedLossPercent < 2.5 && smoothedJitterMs < 35.0 -> 5
+            smoothedRttMs < 280.0 && smoothedLossPercent < 6.0 && smoothedJitterMs < 60.0 -> 4
+            smoothedRttMs < 450.0 && smoothedLossPercent < 12.0 && smoothedJitterMs < 95.0 -> 3
+            smoothedRttMs < 700.0 && smoothedLossPercent < 22.0 -> 2
+            else -> 1
+        }
+
+        val nextWeakWindows = if (rawBars == 1) previousConsecutiveWeakWindows + 1 else 0
+        // Require 2 consecutive degraded windows (~4s) before showing "Weak Network" so transient cell spikes stay smooth
+        val effectiveBars = if (rawBars == 1 && nextWeakWindows < 2) 2 else rawBars
+
+        val prefix = if (isVideoCall) "HD Video" else "HD Audio"
+        val rttInt = smoothedRttMs.toInt()
+        val badge = when {
+            effectiveBars >= 4 -> if (rttInt > 0) "$prefix • ${rttInt}ms" else prefix
+            effectiveBars == 3 -> if (rttInt > 0) "Good • ${rttInt}ms" else "Good"
+            effectiveBars == 2 -> "Fair Connection"
+            else -> "Weak Network"
+        }
+
+        return QualityAssessment(
+            bars = effectiveBars,
+            badge = badge,
+            nextConsecutiveWeakWindows = nextWeakWindows
+        )
     }
 
     internal fun extractIceUfrag(sdp: String?): String? {

@@ -38,6 +38,7 @@ class ChatCryptoManager private constructor(context: Context) {
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_LENGTH_BITS = 128
         private const val GCM_IV_LENGTH_BYTES = 12
+        const val PUSH_ENVELOPE_PREFIX = "e2ee_v1:"
 
         @Volatile
         private var INSTANCE: ChatCryptoManager? = null
@@ -175,6 +176,36 @@ class ChatCryptoManager private constructor(context: Context) {
 
         val plaintextBytes = cipher.doFinal(cipherBytes)
         return String(plaintextBytes, Charsets.UTF_8)
+    }
+
+    /**
+     * Encrypts a short push-notification payload into an opaque E2EE envelope:
+     * "e2ee_v1:<ivBase64>:<senderPubKeyBase64>:<ciphertextBase64>"
+     * Ensures push middleware (Cloudflare Worker / FCM) never sees plaintext message content.
+     */
+    fun encryptPushEnvelope(plaintext: String, recipientPublicKeyBase64: String): String {
+        val myPub = getMyPublicKeyBase64()
+        require(myPub.isNotBlank()) { "Local E2EE public key not initialized" }
+        val (ciphertext, iv) = encrypt(plaintext, recipientPublicKeyBase64)
+        return "$PUSH_ENVELOPE_PREFIX$iv:$myPub:$ciphertext"
+    }
+
+    /**
+     * Decrypts an "e2ee_v1:..." push envelope locally on the recipient device.
+     * Returns null if input is not an E2EE push envelope; throws on auth tag / key mismatch.
+     */
+    fun decryptPushEnvelope(envelope: String): String? {
+        if (!envelope.startsWith(PUSH_ENVELOPE_PREFIX)) return null
+        val body = envelope.removePrefix(PUSH_ENVELOPE_PREFIX)
+        val firstColon = body.indexOf(':')
+        val secondColon = if (firstColon > 0) body.indexOf(':', firstColon + 1) else -1
+        if (firstColon <= 0 || secondColon <= firstColon + 1 || secondColon >= body.length - 1) {
+            throw IllegalArgumentException("Malformed E2EE push envelope")
+        }
+        val iv = body.substring(0, firstColon)
+        val senderPubKey = body.substring(firstColon + 1, secondColon)
+        val ciphertext = body.substring(secondColon + 1)
+        return decrypt(ciphertext, iv, senderPubKey)
     }
 
     /**

@@ -108,6 +108,14 @@ internal class ActiveCallSessionContext(
     @Volatile var lastLocalHoldToggleTime: Long = 0L
     @Volatile var lastStatsPacketsReceived: Long = 0L
     @Volatile var lastStatsPacketsLost: Long = 0L
+    @Volatile var lastRemotePacketsLost: Long = 0L
+    @Volatile var lastOutboundPacketsSent: Long = 0L
+    @Volatile var smoothedRttMs: Double = -1.0
+    @Volatile var smoothedLossRate: Double = -1.0
+    @Volatile var smoothedJitterMs: Double = -1.0
+    @Volatile var consecutiveWeakWindows: Int = 0
+    @Volatile var consecutiveSevereLossWindows: Int = 0
+    @Volatile var lastLossRecoveryRestartMs: Long = 0L
     @Volatile var consecutiveZeroInboundWindows: Int = 0
     val sentIceCandidateHashes = ConcurrentHashMap.newKeySet<String>()
     val processedCandidateStrings = ConcurrentHashMap.newKeySet<String>()
@@ -135,6 +143,14 @@ internal class ActiveCallSessionContext(
         lastLocalHoldToggleTime = 0L
         lastStatsPacketsReceived = 0L
         lastStatsPacketsLost = 0L
+        lastRemotePacketsLost = 0L
+        lastOutboundPacketsSent = 0L
+        smoothedRttMs = -1.0
+        smoothedLossRate = -1.0
+        smoothedJitterMs = -1.0
+        consecutiveWeakWindows = 0
+        consecutiveSevereLossWindows = 0
+        lastLossRecoveryRestartMs = 0L
         consecutiveZeroInboundWindows = 0
         sentIceCandidateHashes.clear()
         processedCandidateStrings.clear()

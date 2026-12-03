@@ -341,7 +341,31 @@ object LksLogger {
         return recentDirectSignatures.any { it.second == sig }
     }
 
-    private fun appendRawLine(line: String, isErrorOrWarn: Boolean = false, isBreadcrumb: Boolean = false, fromLogcat: Boolean = false) {
+    internal fun redactSensitive(raw: String): String {
+        if (raw.isEmpty()) return raw
+        var safe = raw
+        if (safe.contains("e2ee_v1:")) {
+            safe = safe.replace(Regex("e2ee_v1:[A-Za-z0-9+/=:_\\-]+"), "e2ee_v1:[REDACTED]")
+        }
+        if (safe.contains("Bearer ", ignoreCase = true)) {
+            safe = safe.replace(Regex("(?i)Bearer\\s+[A-Za-z0-9._\\-+/=]+"), "Bearer [REDACTED]")
+        }
+        if (safe.contains("X-Worker-Secret", ignoreCase = true) || safe.contains("LKS_DIALER_")) {
+            safe = safe.replace(Regex("LKS_DIALER_[A-Za-z0-9_\\-]+"), "[REDACTED_SECRET]")
+        }
+        if (safe.contains("ec_private_key", ignoreCase = true) ||
+            safe.contains("ciphertext", ignoreCase = true) ||
+            safe.contains("privateKey", ignoreCase = true) ||
+            safe.contains("fcmToken", ignoreCase = true) ||
+            safe.contains("webToken", ignoreCase = true)
+        ) {
+            safe = safe.replace(Regex("(?i)(ec_private_key_pkcs8|ciphertext|privateKey|fcmToken|webToken)([\"'=:\\s]+)([A-Za-z0-9+/_:\\-=.]{12,})"), "$1$2[REDACTED]")
+        }
+        return safe
+    }
+
+    private fun appendRawLine(rawLine: String, isErrorOrWarn: Boolean = false, isBreadcrumb: Boolean = false, fromLogcat: Boolean = false) {
+        val line = redactSensitive(rawLine)
         var shouldFlushChunk: List<String>? = null
         synchronized(bufferLock) {
             if (fromLogcat && isDuplicateOfRecentDirectLog(line)) {
@@ -503,8 +527,41 @@ object LksLogger {
                         context = ctx,
                         subsystem = subsystem,
                         eventType = errorName,
-                        summary = "$errorName$detailStr",
-                        details = details
+                        summary = redactSensitive("$errorName$detailStr"),
+                        details = details.mapValues { (_, v) -> if (v is String) redactSensitive(v) else v }
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Records an automatic self-healing recovery event (e.g., E2EE key mismatch repair,
+     * push fallback recovery, transport-disconnect hangup recovery, ICE restart recovery)
+     * and uploads a sanitized diagnostic telemetry report to developer logs.
+     */
+    fun selfHealEvent(
+        subsystem: String,
+        actionName: String,
+        details: Map<String, Any?> = emptyMap(),
+        autoUploadToCloud: Boolean = true
+    ) {
+        val safeDetails = details.mapValues { (_, v) -> if (v is String) redactSensitive(v) else v }
+        val detailStr = if (safeDetails.isEmpty()) "" else " | " + safeDetails.entries.joinToString(", ") { "${it.key}=${it.value}" }
+        val line = formatLog("SELF_HEAL", subsystem, "[$actionName]$detailStr")
+        Log.i("LksTelemetry", "[$subsystem] SELF_HEAL $actionName$detailStr")
+        appendRawLine(line, isErrorOrWarn = false, isBreadcrumb = true)
+
+        if (autoUploadToCloud) {
+            val ctx = appContext
+            if (ctx != null) {
+                scope.launch {
+                    LksLogUploader.uploadAutoTelemetryEvent(
+                        context = ctx,
+                        subsystem = subsystem,
+                        eventType = "SELF_HEAL_$actionName",
+                        summary = "SELF_HEAL:$actionName$detailStr",
+                        details = safeDetails
                     )
                 }
             }

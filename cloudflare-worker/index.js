@@ -16,7 +16,7 @@ export default {
       origin.endsWith(".lksdialerweb.pages.dev") ||
       origin.startsWith("http://localhost:")
     );
-    const corsOrigin = isAllowedOrigin ? origin : (origin ? allowedOrigin : "*");
+    const corsOrigin = isAllowedOrigin ? origin : allowedOrigin;
 
     const corsHeaders = {
       "Access-Control-Allow-Origin": corsOrigin,
@@ -197,8 +197,8 @@ function enrichCloudflareTurnUrls(servers) {
 // Generates official Cloudflare Anycast TURN relay credentials via Cloudflare Calls API
 async function handleTurnCredentials(env, corsHeaders) {
   try {
-    const turnKeyId = env.CLOUDFLARE_TURN_KEY_ID || "e7adc4a279b7329330e094df917be4d1";
-    const turnKeyToken = env.CLOUDFLARE_TURN_KEY_TOKEN || "adf6a3fc7185059564e78daf381a12be7fa5fecef0eb2c9cfcfd39d599b9e07d";
+    const turnKeyId = env.CLOUDFLARE_TURN_KEY_ID || "";
+    const turnKeyToken = env.CLOUDFLARE_TURN_KEY_TOKEN || "";
 
     const now = Math.floor(Date.now() / 1000);
     let cfIceServers = [];
@@ -257,11 +257,11 @@ async function handleTurnCredentials(env, corsHeaders) {
     ];
 
     // Self-hosted Coturn / TURN (set TURN_HOST secret in Cloudflare dashboard if available)
-    if (env.TURN_HOST) {
+    if (env.TURN_HOST && env.TURN_SECRET) {
       const ttl = 43200;
       const timestamp = Math.floor(Date.now() / 1000) + ttl;
       const username = `${timestamp}:lksdialer`;
-      const turnSecret = env.TURN_SECRET || "lks-dialer-turn-secret-change-me";
+      const turnSecret = env.TURN_SECRET;
 
       const key = await crypto.subtle.importKey(
         "raw", new TextEncoder().encode(turnSecret),

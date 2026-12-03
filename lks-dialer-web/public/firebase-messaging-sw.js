@@ -71,12 +71,15 @@ messaging.onBackgroundMessage((payload) => {
   if (type === "chat_message") {
     const senderName = data.callerName || data.callerNumber || 'New Message';
     let previewText = data.messageText || data.messagePreview || '';
+    if (previewText.startsWith('e2ee_v1:')) {
+      previewText = '';
+    }
 
     if (!previewText) {
       if (data.mediaType === 'IMAGE') previewText = '📷 Photo';
       else if (data.mediaType === 'AUDIO') previewText = '🎤 Voice message';
       else if (data.mediaType === 'DOCUMENT') previewText = '📄 Document';
-      else previewText = 'New message';
+      else previewText = '🔒 New encrypted message';
     }
 
     let iconUrl = '/icon-192.png';

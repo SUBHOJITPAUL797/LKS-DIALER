@@ -656,12 +656,17 @@ class ChatRepository private constructor(private val context: Context) {
             val decryptedRaw = try {
                 cryptoManager.decrypt(dto.ciphertext, dto.iv, dto.senderPublicKey)
             } catch (decryptErr: Exception) {
-                Log.e(TAG, "E2EE decrypt failed for msg ${dto.messageId} from ${dto.senderNumber}: ${decryptErr.message}. Triggering publicKey self-heal.")
+                Log.e(TAG, "E2EE decrypt failed for msg ${dto.messageId}: ${decryptErr.javaClass.simpleName}. Triggering publicKey self-heal.")
                 try {
                     val myKey = cryptoManager.getMyPublicKeyBase64()
                     if (myKey.isNotBlank()) {
                         FirebaseManager.getInstance(context).syncChatPublicKey(myKey)
                     }
+                    com.example.util.logging.LksLogger.selfHealEvent(
+                        subsystem = "CHAT_E2EE",
+                        actionName = "INBOX_DECRYPT_KEY_MISMATCH_SELF_HEALED",
+                        details = mapOf("messageId" to dto.messageId, "error" to decryptErr.javaClass.simpleName)
+                    )
                 } catch (_: Exception) {}
                 throw decryptErr
             }
@@ -1710,7 +1715,7 @@ class ChatRepository private constructor(private val context: Context) {
 
                     Log.d(TAG, "${mediaType.name} delivered directly via encrypted relay for $messageId ⚡")
                     finishAndClearTransferSession(messageId)
-                    sendFcmWakeup(canonicalRecipient, myPhone, displaySummaryText, chatDto.mediaType, messageId)
+                    sendFcmWakeup(canonicalRecipient, myPhone, displaySummaryText, chatDto.mediaType, messageId, recipientPublicKey = recipientPublicKey)
                     Result.success(messageEntity)
                 } catch (ce: CancellationException) {
                     finishAndClearTransferSession(messageId)
@@ -1764,20 +1769,24 @@ class ChatRepository private constructor(private val context: Context) {
                                 timestamp = now,
                                 isViewOnce = isViewOnce
                             )
-                            firestore.collection("inboxes")
-                                .document(canonicalRecipient)
-                                .collection("messages")
-                                .document("${messageId}_p2p_offer")
-                                .set(offerDto)
-                                .await()
-                            Log.d(TAG, "P2P_OFFER (${mediaType.name}) sent to $canonicalRecipient for sessionId=$messageId")
+                            val offerTargets = linkedSetOf(canonicalRecipient, normRecipient).filter { it.isNotBlank() }
+                            offerTargets.forEach { targetInbox ->
+                                firestore.collection("inboxes")
+                                    .document(targetInbox)
+                                    .collection("messages")
+                                    .document("${messageId}_p2p_offer")
+                                    .set(offerDto)
+                                    .await()
+                            }
+                            Log.d(TAG, "P2P_OFFER (${mediaType.name}) sent to $offerTargets for sessionId=$messageId")
 
                             sendFcmWakeup(
                                 recipientPhone = canonicalRecipient,
                                 senderPhone = myPhone,
                                 previewText = displaySummaryText,
                                 mediaType = ChatMediaType.P2P_OFFER.name,
-                                messageId = messageId
+                                messageId = messageId,
+                                recipientPublicKey = recipientPublicKey
                             )
                         } catch (e: Exception) {
                             Log.w(TAG, "Failed to send P2P_OFFER signal: ${e.message}")
@@ -1836,8 +1845,8 @@ class ChatRepository private constructor(private val context: Context) {
                 trySendInlineMedia()?.let { return@withContext it }
             }
 
-            // ── CHUNKED RELAY STAGE (Firestore 128KB Chunks) ───────────────────────
-            val chunkSize = 128 * 1024
+            // ── FAST PARALLEL CHUNKED RELAY STAGE (Firestore 384KB E2EE Chunks, 4x Parallel) ──
+            val chunkSize = 384 * 1024
             val fileLength = savedFile.length()
             if (fileLength > 60 * 1024 * 1024L) {
                 Log.w(TAG, "File size ($fileLength bytes) exceeds Firestore relay limit (60MB) and P2P failed")
@@ -1859,9 +1868,9 @@ class ChatRepository private constructor(private val context: Context) {
                 }
             }
 
-            fun cleanupUploadedChunksUpTo(lastUploadedExclusive: Int) {
+            fun cleanupUploadedChunks(indices: Collection<Int>) {
                 repositoryScope.launch {
-                    for (c in 0 until lastUploadedExclusive) {
+                    for (c in indices) {
                         try {
                             firestore.collection("inboxes")
                                 .document(canonicalRecipient)
@@ -1873,10 +1882,13 @@ class ChatRepository private constructor(private val context: Context) {
                 }
             }
 
+            val uploadedIndices = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
             try {
-                var relayUploadedBytes = 0L
+                val relayUploadedBytes = java.util.concurrent.atomic.AtomicLong(0L)
+                val speedLock = Any()
                 var relayLastSpeedTs = System.currentTimeMillis()
                 var relayLastSpeedBytes = 0L
+                var relayLastProgressEmitTs = relayLastSpeedTs
                 var relayCurrentSpeed = 0L
 
                 _activeTransfers.value = _activeTransfers.value + (messageId to FileTransferProgress(
@@ -1885,80 +1897,97 @@ class ChatRepository private constructor(private val context: Context) {
                     speedBytesPerSec = 0L,
                     mode = TransferMode.RELAY, status = TransferStatus.TRANSFERRING
                 ))
-                for (i in 0 until totalChunks) {
-                    if (isTransferCancelled(messageId) || !coroutineContext.isActive) {
-                        Log.d(TAG, "Relay transfer cancelled by user for $messageId before chunk $i/$totalChunks")
-                        finishAndClearTransferSession(messageId)
-                        messageDao.updateMessageStatus(messageId, MessageStatus.FAILED.name)
-                        cleanupUploadedChunksUpTo(i)
-                        return@withContext Result.failure(CancellationException("Cancelled by user"))
+
+                val uploadSemaphore = kotlinx.coroutines.sync.Semaphore(4)
+                coroutineScope {
+                    val jobs = (0 until totalChunks).map { i ->
+                        async(Dispatchers.IO) {
+                            uploadSemaphore.acquire()
+                            try {
+                                if (isTransferCancelled(messageId) || !isActive) {
+                                    throw CancellationException("Cancelled by user")
+                                }
+
+                                val slice = readChunk(i)
+                                val base64Chunk = Base64.encodeToString(slice, Base64.NO_WRAP)
+
+                                val chunkPayload = JSONObject().apply {
+                                    put("type", "FILE_CHUNK")
+                                    put("parentMessageId", messageId)
+                                    put("fileName", fileNameToSend)
+                                    put("fileSize", savedFile.length())
+                                    put("chunkIndex", i)
+                                    put("totalChunks", totalChunks)
+                                    put("bytes", base64Chunk)
+                                    put("isViewOnce", isViewOnce)
+                                }.toString()
+
+                                val (chunkCiphertext, chunkIv) = cryptoManager.encrypt(chunkPayload, recipientPublicKey)
+                                val chunkDocId = "${messageId}_chunk_$i"
+                                val chunkDto = ChatMessageDto(
+                                    messageId = chunkDocId,
+                                    senderNumber = myPhone,
+                                    recipientNumber = canonicalRecipient,
+                                    senderPublicKey = myPublicKey,
+                                    ciphertext = chunkCiphertext,
+                                    iv = chunkIv,
+                                    mediaType = ChatMediaType.CHUNK.name,
+                                    timestamp = now + i,
+                                    isViewOnce = isViewOnce
+                                )
+
+                                firestore.collection("inboxes")
+                                    .document(canonicalRecipient)
+                                    .collection("messages")
+                                    .document(chunkDocId)
+                                    .set(chunkDto)
+                                    .await()
+                                uploadedIndices.add(i)
+
+                                if (isTransferCancelled(messageId) || !isActive) {
+                                    throw CancellationException("Cancelled by user")
+                                }
+
+                                val totalUploaded = relayUploadedBytes.addAndGet(slice.size.toLong())
+                                var shouldEmit = false
+                                var speedSnap = 0L
+                                synchronized(speedLock) {
+                                    val nowSpeed = System.currentTimeMillis()
+                                    val dt = nowSpeed - relayLastSpeedTs
+                                    if (dt >= 200L) {
+                                        relayCurrentSpeed = ((totalUploaded - relayLastSpeedBytes) * 1000L) / dt.coerceAtLeast(1)
+                                        relayLastSpeedTs = nowSpeed
+                                        relayLastSpeedBytes = totalUploaded
+                                    }
+                                    if (nowSpeed - relayLastProgressEmitTs >= 150L || totalUploaded >= savedFile.length()) {
+                                        relayLastProgressEmitTs = nowSpeed
+                                        shouldEmit = true
+                                    }
+                                    speedSnap = relayCurrentSpeed
+                                }
+
+                                if (shouldEmit && !isTransferCancelled(messageId) && isActive) {
+                                    _activeTransfers.value = _activeTransfers.value + (messageId to FileTransferProgress(
+                                        messageId = messageId, fileName = fileNameToSend,
+                                        totalBytes = savedFile.length(), transferredBytes = totalUploaded,
+                                        speedBytesPerSec = speedSnap,
+                                        mode = TransferMode.RELAY,
+                                        status = if (totalUploaded >= savedFile.length()) TransferStatus.DONE else TransferStatus.TRANSFERRING
+                                    ))
+                                }
+                            } finally {
+                                uploadSemaphore.release()
+                            }
+                        }
                     }
-
-                    val slice = readChunk(i)
-                    val base64Chunk = Base64.encodeToString(slice, Base64.NO_WRAP)
-
-                    val chunkPayload = JSONObject().apply {
-                        put("type", "FILE_CHUNK")
-                        put("parentMessageId", messageId)
-                        put("fileName", fileNameToSend)
-                        put("fileSize", savedFile.length())
-                        put("chunkIndex", i)
-                        put("totalChunks", totalChunks)
-                        put("bytes", base64Chunk)
-                        put("isViewOnce", isViewOnce)
-                    }.toString()
-
-                    val (chunkCiphertext, chunkIv) = cryptoManager.encrypt(chunkPayload, recipientPublicKey)
-                    val chunkDocId = "${messageId}_chunk_$i"
-                    val chunkDto = ChatMessageDto(
-                        messageId = chunkDocId,
-                        senderNumber = myPhone,
-                        recipientNumber = canonicalRecipient,
-                        senderPublicKey = myPublicKey,
-                        ciphertext = chunkCiphertext,
-                        iv = chunkIv,
-                        mediaType = ChatMediaType.CHUNK.name,
-                        timestamp = now + i,
-                        isViewOnce = isViewOnce
-                    )
-
-                    firestore.collection("inboxes")
-                        .document(canonicalRecipient)
-                        .collection("messages")
-                        .document(chunkDocId)
-                        .set(chunkDto)
-                        .await()
-
-                    if (isTransferCancelled(messageId) || !coroutineContext.isActive) {
-                        Log.d(TAG, "Relay transfer cancelled by user for $messageId after chunk $i await")
-                        finishAndClearTransferSession(messageId)
-                        messageDao.updateMessageStatus(messageId, MessageStatus.FAILED.name)
-                        cleanupUploadedChunksUpTo(i + 1)
-                        return@withContext Result.failure(CancellationException("Cancelled by user"))
-                    }
-
-                    relayUploadedBytes += slice.size
-                    val nowSpeed = System.currentTimeMillis()
-                    val dt = nowSpeed - relayLastSpeedTs
-                    if (dt >= 200) {
-                        relayCurrentSpeed = ((relayUploadedBytes - relayLastSpeedBytes) * 1000L) / dt.coerceAtLeast(1)
-                        relayLastSpeedTs = nowSpeed
-                        relayLastSpeedBytes = relayUploadedBytes
-                    }
-
-                    if (!isTransferCancelled(messageId) && coroutineContext.isActive) {
-                        _activeTransfers.value = _activeTransfers.value + (messageId to FileTransferProgress(
-                            messageId = messageId, fileName = fileNameToSend,
-                            totalBytes = savedFile.length(), transferredBytes = relayUploadedBytes,
-                            speedBytesPerSec = relayCurrentSpeed,
-                            mode = TransferMode.RELAY, status = if (relayUploadedBytes >= savedFile.length()) TransferStatus.DONE else TransferStatus.TRANSFERRING
-                        ))
-                    }
+                    jobs.awaitAll()
                 }
-                Log.d(TAG, "Uploaded $totalChunks chunks for message $messageId to $canonicalRecipient")
+                Log.d(TAG, "Uploaded $totalChunks chunks (384KB x4 parallel) for message $messageId to $canonicalRecipient")
             } catch (e: Exception) {
                 if (e is CancellationException || isTransferCancelled(messageId)) {
                     finishAndClearTransferSession(messageId)
+                    messageDao.updateMessageStatus(messageId, MessageStatus.FAILED.name)
+                    cleanupUploadedChunks(uploadedIndices.toList())
                     return@withContext Result.failure(CancellationException("Cancelled by user"))
                 }
                 Log.e(TAG, "Failed to upload file chunks: ${e.message}", e)
@@ -1978,7 +2007,8 @@ class ChatRepository private constructor(private val context: Context) {
                 senderPhone = myPhone,
                 previewText = displaySummaryText,
                 mediaType = mediaType.name,
-                messageId = messageId
+                messageId = messageId,
+                recipientPublicKey = recipientPublicKey
             )
 
             return@withContext Result.success(messageEntity)
@@ -2168,7 +2198,8 @@ class ChatRepository private constructor(private val context: Context) {
                         mediaType = mediaType.name,
                         messageId = messageId,
                         groupId = canonicalRecipient,
-                        groupName = groupName
+                        groupName = groupName,
+                        recipientPublicKey = memberKey
                     )
                 } catch (e: Exception) {
                     Log.w(TAG, "Error fanning out to member $memberPhone: ${e.message}")
@@ -2281,7 +2312,8 @@ class ChatRepository private constructor(private val context: Context) {
             senderPhone = myPhone,
             previewText = preview,
             mediaType = mediaType.name,
-            messageId = messageId
+            messageId = messageId,
+            recipientPublicKey = recipientPublicKey
         )
 
         Result.success(messageEntity)
@@ -2657,7 +2689,8 @@ class ChatRepository private constructor(private val context: Context) {
         mediaType: String = "TEXT",
         messageId: String = "",
         groupId: String? = null,
-        groupName: String? = null
+        groupName: String? = null,
+        recipientPublicKey: String? = null
     ) {
         val workerUrl = com.example.webrtc.WebRtcEngine.getEffectiveWorkerUrl()
         val workerSecret = com.example.webrtc.WebRtcEngine.getEffectiveWorkerSecret()
@@ -2667,6 +2700,21 @@ class ChatRepository private constructor(private val context: Context) {
         val recipientUser = firebaseManager.lookupUserByNumber(recipientPhone)
         val myName = firebaseManager.currentUser.value?.displayName ?: senderPhone
         val myPic = firebaseManager.currentUser.value?.profilePictureUrl ?: ""
+        val effectivePubKey = recipientPublicKey?.takeIf { it.isNotBlank() }
+            ?: recipientUser?.publicKey?.takeIf { it.isNotBlank() }
+        // Zero-Knowledge Push: Encrypt the preview payload end-to-end before it touches Cloudflare Worker / FCM.
+        // Never transmit plaintext chat message text through any push relay.
+        val opaqueEncryptedPreview = try {
+            val clean = extractCleanText(previewText).take(900)
+            if (clean.isNotBlank() && !effectivePubKey.isNullOrBlank()) {
+                cryptoManager.encryptPushEnvelope(clean, effectivePubKey)
+            } else {
+                ""
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not encrypt push preview envelope, omitting preview text: ${e.javaClass.simpleName}")
+            ""
+        }
 
         fun postPush(token: String, webToken: String = "") {
             if (token.isBlank() && webToken.isBlank()) return
@@ -2688,7 +2736,7 @@ class ChatRepository private constructor(private val context: Context) {
                         put("callerName", if (!groupName.isNullOrBlank()) groupName else myName)
                         put("callerNumber", senderPhone)
                         put("type", "chat_message")
-                        put("messageText", extractCleanText(previewText))
+                        put("messageText", opaqueEncryptedPreview)
                         put("mediaType", mediaType)
                         put("messageId", messageId)
                         if (!groupId.isNullOrBlank()) {
@@ -3383,8 +3431,30 @@ class ChatRepository private constructor(private val context: Context) {
 
         val senderNumber = data["callerNumber"] ?: data["senderNumber"] ?: ""
         val senderName = data["callerName"] ?: data["senderName"] ?: senderNumber
-        val rawMessageText = data["messageText"] ?: data["messagePreview"] ?: ""
-        val messageText = extractCleanText(rawMessageText)
+        val rawPushPayload = data["messageText"] ?: data["messagePreview"] ?: ""
+        val pushMessageIdEarly = data["messageId"]?.trim() ?: ""
+        val decryptedPushText = if (rawPushPayload.startsWith(ChatCryptoManager.PUSH_ENVELOPE_PREFIX)) {
+            try {
+                cryptoManager.decryptPushEnvelope(rawPushPayload) ?: ""
+            } catch (decryptErr: Exception) {
+                Log.w(TAG, "E2EE push envelope decrypt failed (${decryptErr.javaClass.simpleName}) — self-healing public key")
+                try {
+                    val myKey = cryptoManager.getMyPublicKeyBase64()
+                    if (myKey.isNotBlank()) {
+                        FirebaseManager.getInstance(context).syncChatPublicKey(myKey)
+                    }
+                    com.example.util.logging.LksLogger.selfHealEvent(
+                        subsystem = "CHAT_E2EE",
+                        actionName = "PUSH_DECRYPT_KEY_MISMATCH_SELF_HEALED",
+                        details = mapOf("messageId" to pushMessageIdEarly, "error" to decryptErr.javaClass.simpleName)
+                    )
+                } catch (_: Exception) {}
+                ""
+            }
+        } else {
+            rawPushPayload
+        }
+        val messageText = extractCleanText(decryptedPushText)
         val mediaType = data["mediaType"] ?: "TEXT"
         val callerProfilePic = data["callerProfilePic"] ?: data["profilePictureUrl"] ?: ""
         val senderNorm = ContactsHelper.normalizePhoneNumber(senderNumber)
@@ -3398,7 +3468,8 @@ class ChatRepository private constructor(private val context: Context) {
         val isGroupPush = groupId != null
         val targetConvId = groupId ?: senderNorm
 
-        Log.d(TAG, "⚡ handlePushMessageReceived: targetConvId=$targetConvId, sender=$senderNorm, text=$messageText, media=$mediaType, isGroup=$isGroupPush")
+        // Privacy-safe log: never log plaintext chat body to Logcat or cloud diagnostics
+        Log.d(TAG, "⚡ handlePushMessageReceived: targetConvId=$targetConvId, encrypted=${rawPushPayload.startsWith(ChatCryptoManager.PUSH_ENVELOPE_PREFIX)}, textLen=${messageText.length}, media=$mediaType, isGroup=$isGroupPush")
 
         val isWatchingConversation = isUserInConversation(targetConvId)
         if (!isWatchingConversation && senderNorm.isNotBlank() &&
@@ -3419,7 +3490,7 @@ class ChatRepository private constructor(private val context: Context) {
                 ChatMediaType.AUDIO.name -> "🎤 Voice message"
                 ChatMediaType.DOCUMENT.name -> if (messageText.isNotBlank()) "📄 $messageText" else "📄 Document"
                 ChatMediaType.STICKER.name -> if (messageText.isNotBlank()) "🦄 $messageText" else "🦄 Sticker"
-                else -> messageText.ifBlank { "New message" }
+                else -> messageText.ifBlank { "🔒 New encrypted message" }
             }
             val prefix = if (isGroupPush) "$resolvedSenderName: " else ""
             showIncomingMessageNotification(
@@ -3484,7 +3555,7 @@ class ChatRepository private constructor(private val context: Context) {
         )
         val effectiveMsgId = pushMessageId.ifBlank { "push_${System.currentTimeMillis()}_${senderNorm.takeLast(4)}" }
         val alreadyPersisted = messageDao.getMessageById(effectiveMsgId) != null
-        if (!alreadyPersisted && !isControlPacket && senderNorm.isNotBlank() && (messageText.isNotBlank() || rawMessageText.isNotBlank())) {
+        if (!alreadyPersisted && !isControlPacket && senderNorm.isNotBlank() && (messageText.isNotBlank() || decryptedPushText.isNotBlank())) {
             try {
                 val senderLast10 = senderNorm.filter { it.isDigit() }.takeLast(10)
                 val firebaseManager = FirebaseManager.getInstance(context)
@@ -3512,7 +3583,7 @@ class ChatRepository private constructor(private val context: Context) {
                 val nowTs = System.currentTimeMillis()
                 val isCurrentPeer = isUserActivelyViewingPeer(targetConvId)
                 val msgStatus = if (isCurrentPeer) MessageStatus.READ.name else MessageStatus.DELIVERED.name
-                val cleanBody = messageText.ifBlank { rawMessageText }
+                val cleanBody = messageText.ifBlank { decryptedPushText }
 
                 val fallbackEntity = MessageEntity(
                     id = effectiveMsgId,
@@ -3557,7 +3628,12 @@ class ChatRepository private constructor(private val context: Context) {
                     groupAdminPhone = existingConv?.groupAdminPhone
                 )
                 conversationDao.upsertConversation(convEntity)
-                Log.i(TAG, "✅ Persisted incoming message $effectiveMsgId directly from push fallback into conversation $targetConvPhone")
+                Log.i(TAG, "✅ Persisted incoming message $effectiveMsgId directly from E2EE push fallback into conversation $targetConvPhone")
+                com.example.util.logging.LksLogger.selfHealEvent(
+                    subsystem = "CHAT_SYNC",
+                    actionName = "PUSH_FALLBACK_PERSISTED_MESSAGE",
+                    details = mapOf("messageId" to effectiveMsgId, "mediaType" to mediaType)
+                )
 
                 if (pushMessageId.isNotBlank()) {
                     sendReceipt(

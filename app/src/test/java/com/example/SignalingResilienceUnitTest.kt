@@ -299,6 +299,123 @@ class SignalingResilienceUnitTest {
         val defaultServers = com.example.webrtc.IceTurnConfigManager.buildDefaultGlobalIceServers()
         assertEquals(3, defaultServers.size)
     }
+
+    @Test
+    fun lksLogger_redactsSensitiveTokensCiphertextAndSecrets() {
+        val raw = "Push failed: Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.secretPayload.sig " +
+            "X-Worker-Secret=LKS_DIALER_PROD_SECRET_999 " +
+            "body=e2ee_v1:aXZiYXNlNjQ=:cHViS2V5:Y2lwaGVydGV4dA== " +
+            "fcmToken=dG9rZW5fMTIzNDU2Nzg5MDEyMzQ1 " +
+            "ciphertext=QUJDREVGR0hJSktMTU5PUA=="
+        val sanitized = com.example.util.logging.LksLogger.redactSensitive(raw)
+
+        org.junit.Assert.assertFalse(sanitized.contains("eyJhbGciOiJSUzI1NiJ9"))
+        org.junit.Assert.assertFalse(sanitized.contains("LKS_DIALER_PROD_SECRET_999"))
+        org.junit.Assert.assertFalse(sanitized.contains("Y2lwaGVydGV4dA=="))
+        org.junit.Assert.assertFalse(sanitized.contains("dG9rZW5fMTIzNDU2Nzg5MDEyMzQ1"))
+        org.junit.Assert.assertFalse(sanitized.contains("QUJDREVGR0hJSktMTU5PUA=="))
+        assertTrue(sanitized.contains("Bearer [REDACTED]"))
+        assertTrue(sanitized.contains("[REDACTED_SECRET]"))
+        assertTrue(sanitized.contains("e2ee_v1:[REDACTED]"))
+        assertTrue(sanitized.contains("fcmToken=[REDACTED]"))
+        assertTrue(sanitized.contains("ciphertext=[REDACTED]"))
+    }
+
+    @Test
+    fun chatCryptoManager_encryptsAndDecryptsPushEnvelopeAndRejectsMalformed() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val crypto = com.example.data.crypto.ChatCryptoManager.getInstance(context)
+        val pubKey = crypto.getMyPublicKeyBase64()
+        assertTrue(pubKey.isNotBlank())
+
+        val secretPreview = "Meet me at gate 4 - PIN 8821"
+        val envelope = crypto.encryptPushEnvelope(secretPreview, pubKey)
+        assertTrue(envelope.startsWith(com.example.data.crypto.ChatCryptoManager.PUSH_ENVELOPE_PREFIX))
+        org.junit.Assert.assertFalse(envelope.contains("Meet me"))
+        org.junit.Assert.assertFalse(envelope.contains("8821"))
+
+        val decrypted = crypto.decryptPushEnvelope(envelope)
+        assertEquals(secretPreview, decrypted)
+
+        // Plaintext non-envelope string returns null
+        org.junit.Assert.assertNull(crypto.decryptPushEnvelope("plain text"))
+
+        // Malformed envelope throws IllegalArgumentException
+        var threwMalformed = false
+        try {
+            crypto.decryptPushEnvelope("e2ee_v1:onlyonepart")
+        } catch (_: IllegalArgumentException) {
+            threwMalformed = true
+        }
+        assertTrue(threwMalformed)
+    }
+
+    @Test
+    fun p2pFileTransfer_usesHighThroughput64KbChunks() {
+        assertEquals(64 * 1024, com.example.data.p2p.P2pFileTransfer.CHUNK_SIZE)
+    }
+
+    @Test
+    fun iceTurnConfigManager_prioritizesRedOverOpusAndTunesFecBitrate() {
+        val sampleSdp = """
+            v=0
+            o=- 12345 2 IN IP4 127.0.0.1
+            s=-
+            t=0 0
+            m=audio 9 UDP/TLS/RTP/SAVPF 0 8 111 63 103
+            a=rtpmap:111 opus/48000/2
+            a=fmtp:111 minptime=10;useinbandfec=1
+            a=rtpmap:63 red/48000/2
+            a=fmtp:63 111/111
+            a=rtpmap:0 PCMU/8000
+        """.trimIndent().replace("\n", "\r\n")
+
+        val tuned = com.example.webrtc.IceTurnConfigManager.preferOpusAndEnableFec(sampleSdp)
+        assertTrue(tuned.contains("m=audio 9 UDP/TLS/RTP/SAVPF 63 111 0 8 103"))
+        assertTrue(tuned.contains("useinbandfec=1"))
+        assertTrue(tuned.contains("maxaveragebitrate=40000"))
+        assertTrue(tuned.contains("maxplaybackrate=48000"))
+        assertTrue(tuned.contains("usedtx=0"))
+    }
+
+    @Test
+    fun iceTurnConfigManager_assessCallQualityAppliesHysteresisBeforeWeakNetwork() {
+        // Normal Indian 4G/TURN link (190ms RTT, 3% loss, 25ms jitter) -> HD Audio (4 bars)
+        val normal4g = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
+            smoothedRttMs = 190.0,
+            smoothedLossPercent = 3.0,
+            smoothedJitterMs = 25.0,
+            isVideoCall = false,
+            previousConsecutiveWeakWindows = 0
+        )
+        assertEquals(4, normal4g.bars)
+        assertTrue(normal4g.badge.startsWith("HD Audio"))
+
+        // Single transient severe spike -> stays at Fair Connection (2 bars) until sustained
+        val transientSpike = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
+            smoothedRttMs = 780.0,
+            smoothedLossPercent = 25.0,
+            smoothedJitterMs = 80.0,
+            isVideoCall = false,
+            previousConsecutiveWeakWindows = 0
+        )
+        assertEquals(2, transientSpike.bars)
+        assertEquals("Fair Connection", transientSpike.badge)
+        assertEquals(1, transientSpike.nextConsecutiveWeakWindows)
+
+        // Second consecutive severe window -> escalates to Weak Network (1 bar)
+        val sustainedWeak = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
+            smoothedRttMs = 780.0,
+            smoothedLossPercent = 25.0,
+            smoothedJitterMs = 80.0,
+            isVideoCall = false,
+            previousConsecutiveWeakWindows = transientSpike.nextConsecutiveWeakWindows
+        )
+        assertEquals(1, sustainedWeak.bars)
+        assertEquals("Weak Network", sustainedWeak.badge)
+    }
 }
+
+
 
 
