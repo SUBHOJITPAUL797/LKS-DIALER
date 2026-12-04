@@ -414,8 +414,64 @@ class SignalingResilienceUnitTest {
         assertEquals(1, sustainedWeak.bars)
         assertEquals("Weak Network", sustainedWeak.badge)
     }
+
+    @Test
+    fun iceTurnConfigManager_autoInjectsBackupTurnRelaysWhenWorkerReturnsStunOnly() {
+        val stunOnlyWorkerJson = """
+            {
+              "iceServers": [
+                {
+                  "urls": [
+                    "stun:stun.l.google.com:19302",
+                    "stun:stun1.l.google.com:19302"
+                  ]
+                },
+                {
+                  "urls": [
+                    "stun:stun.cloudflare.com:3478",
+                    "stun:stun.cloudflare.com:443"
+                  ]
+                }
+              ],
+              "expiresAt": 1796362835
+            }
+        """.trimIndent()
+
+        val parsed = com.example.webrtc.IceTurnConfigManager.parseIceServersFromJson(stunOnlyWorkerJson)
+        org.junit.Assert.assertNotNull(parsed)
+        val turnServers = parsed!!.filter { server ->
+            server.urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
+        }
+        assertTrue("Expected at least 1 backup TURN relay server when worker returns STUN-only", turnServers.isNotEmpty())
+        val turnUrls = turnServers.flatMap { it.urls }
+        assertTrue(turnUrls.contains("turn:a.relay.metered.ca:80"))
+        assertTrue(turnUrls.contains("turn:a.relay.metered.ca:443?transport=tcp"))
+        assertTrue(turnUrls.contains("turns:a.relay.metered.ca:443?transport=tcp"))
+    }
+
+    @Test
+    fun iceTurnConfigManager_detectsStaleGhostCallPushesOver32SecondsOld() {
+        val nowMs = 1_796_355_526_000L
+        // Fresh call (3 seconds old) -> not stale
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.isIncomingCallPushStale(
+                createdAtMs = nowMs - 3_000L,
+                nowMs = nowMs
+            )
+        )
+        // Missing timestamp (0L) -> not stale (delegates to live Firestore REST check)
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.isIncomingCallPushStale(
+                createdAtMs = 0L,
+                nowMs = nowMs
+            )
+        )
+        // Delayed FCM push arriving 36 seconds after caller dialed (after 30s timeout) -> stale ghost call!
+        assertTrue(
+            com.example.webrtc.IceTurnConfigManager.isIncomingCallPushStale(
+                createdAtMs = nowMs - 36_000L,
+                nowMs = nowMs
+            )
+        )
+    }
 }
-
-
-
-

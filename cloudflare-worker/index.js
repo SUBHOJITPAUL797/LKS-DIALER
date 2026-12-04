@@ -110,6 +110,7 @@ export default {
               callerTuneTitle: body.callerTuneTitle || "",
               callerTuneUrl: body.callerTuneUrl || "",
               callerTuneStartMs: body.callerTuneStartMs != null ? String(body.callerTuneStartMs) : "",
+              createdAt: body.createdAt != null ? String(body.createdAt) : "",
               reason: body.reason || "",
             },
             android: { priority: "HIGH", ttl: ttlSeconds, direct_boot_ok: true },
@@ -239,6 +240,7 @@ async function handleTurnCredentials(env, corsHeaders) {
     // High-availability ICE server pool:
     // 1. Google STUN pool — 5 globally distributed endpoints
     // 2. Cloudflare Calls Official Anycast TURN Relays (UDP, TCP & TLS across 3478, 80, 443, 5349)
+    // 3. Multi-port backup TURN relay when Cloudflare Calls TURN secrets are not present
     const iceServers = [
       {
         urls: [
@@ -253,6 +255,17 @@ async function handleTurnCredentials(env, corsHeaders) {
         ? cfIceServers
         : [
             { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"] },
+            {
+              urls: [
+                "turn:a.relay.metered.ca:80",
+                "turn:a.relay.metered.ca:80?transport=tcp",
+                "turn:a.relay.metered.ca:443",
+                "turn:a.relay.metered.ca:443?transport=tcp",
+                "turns:a.relay.metered.ca:443?transport=tcp",
+              ],
+              username: "openrelayproject",
+              credential: "openrelayproject",
+            },
           ]),
     ];
 

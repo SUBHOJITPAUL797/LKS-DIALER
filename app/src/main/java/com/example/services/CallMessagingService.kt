@@ -56,6 +56,79 @@ class CallMessagingService : FirebaseMessagingService() {
             }
             return local
         }
+
+        private val notifiedMissedCallIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    }
+
+    private fun blockGhostCallAndNotifyMissed(
+        callId: String,
+        rawCallerNumber: String?,
+        rawCallerName: String?,
+        rawCallType: String?
+    ) {
+        com.example.webrtc.WebRtcEngine.markCallTerminated(callId)
+        val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
+        val currentActiveCallId = engine?.state?.value?.activeCall?.callId?.takeIf { it.isNotBlank() }
+        if (currentActiveCallId == null || currentActiveCallId == callId) {
+            try {
+                val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                notificationManager.cancel(NOTIFICATION_ID)
+                try { notificationManager.cancel(2001) } catch (_: Exception) {}
+                try { notificationManager.cancel(2002) } catch (_: Exception) {}
+            } catch (_: Exception) {}
+            ActiveCallService.stop(this)
+            engine?.forceEndCallFromPush(callId, com.example.data.model.CallStatus.MISSED, "caller_timeout_or_cancelled")
+            FloatingCallBubbleService.silenceRingtone(this)
+            FloatingCallBubbleService.hide(this, callId)
+            com.example.util.LksIncomingRingtonePlayer.stop()
+            com.example.util.CallSoundEffectsManager.stopRingbackTone()
+            LksKeepAliveService.stopRingtone(this)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                try { LksConnectionService.disconnectCall() } catch (_: Exception) {}
+            }
+        }
+        if (notifiedMissedCallIds.size > 200) {
+            notifiedMissedCallIds.clear()
+        }
+        if (!notifiedMissedCallIds.add(callId)) {
+            return
+        }
+        val fbMgrMissed = com.example.data.repository.FirebaseManager.getInstance(this)
+        val callerNumber = com.example.data.model.CallIdentitySanitizer.cleanNumber(rawCallerNumber)
+        val cleanedCallerName = com.example.data.model.CallIdentitySanitizer.cleanName(rawCallerName)
+        val resolvedMissedName = cleanedCallerName.ifBlank {
+            if (callerNumber.isNotBlank()) {
+                fbMgrMissed.syncedContacts.value.find { com.example.util.ContactsHelper.numbersMatch(it.phoneNumber, callerNumber) }?.name
+                    ?.let { com.example.data.model.CallIdentitySanitizer.cleanName(it) }
+                    ?.ifBlank { null }
+                    ?: fbMgrMissed.lookupUserByNumber(callerNumber)?.displayName
+                        ?.let { com.example.data.model.CallIdentitySanitizer.cleanName(it) }
+                        ?.ifBlank { null }
+            } else null
+        } ?: callerNumber.ifBlank { "Unknown Caller" }
+        val callType = rawCallType ?: "AUDIO"
+        val callTypeEnum = try { com.example.data.model.CallType.valueOf(callType) } catch (_: Exception) { com.example.data.model.CallType.AUDIO }
+
+        try {
+            fbMgrMissed.logCall(
+                direction = com.example.data.model.CallDirection.MISSED,
+                otherPartyNumber = callerNumber,
+                otherPartyName = resolvedMissedName,
+                callType = callTypeEnum,
+                status = com.example.data.model.CallStatus.MISSED,
+                durationSeconds = 0,
+                callId = callId
+            )
+        } catch (e: Exception) {
+            Log.w("FCM", "Failed to log missed call locally: ${e.message}")
+        }
+
+        fbMgrMissed.showMissedCallNotification(
+            callerNumber = callerNumber,
+            callerName = resolvedMissedName,
+            callType = callTypeEnum,
+            callId = callId
+        )
     }
 
     private fun launchBoundedPushWork(
@@ -197,6 +270,13 @@ class CallMessagingService : FirebaseMessagingService() {
             }
 
             if (type == "call_offer") {
+                if (com.example.webrtc.WebRtcEngine.isCallTerminated(callId)) {
+                    Log.d("FCM", "call_offer ignored: call $callId already terminated locally.")
+                    try {
+                        if (wakeLock?.isHeld == true) wakeLock.release()
+                    } catch (_: Exception) {}
+                    return
+                }
                 val offerSdp = decodePushSdp(remoteMessage.data["offerSdp"])
                 val callerCandidates = remoteMessage.data["candidates"] ?: ""
                 Log.i("FCM", "Received call_offer push for callId: $callId (offerLen=${offerSdp.length})")
@@ -216,16 +296,30 @@ class CallMessagingService : FirebaseMessagingService() {
                 if (callerCandidates.isNotBlank()) {
                     rtc.addCandidatesFromPush(callerCandidates)
                 }
-                rtc.resendAnsweredAckIfActive(
-                    callId = callId,
-                    callerNumber = callerNumber,
-                    callerFcmToken = callerFcm,
-                    callerWebToken = callerWeb
-                )
-                try {
-                    if (wakeLock?.isHeld == true) wakeLock.release()
-                } catch (_: Exception) {}
-                return
+                if (rtc.resendAnsweredAckIfActive(
+                        callId = callId,
+                        callerNumber = callerNumber,
+                        callerFcmToken = callerFcm,
+                        callerWebToken = callerWeb
+                    )
+                ) {
+                    try {
+                        if (wakeLock?.isHeld == true) wakeLock.release()
+                    } catch (_: Exception) {}
+                    return
+                }
+                val curState = rtc.state.value
+                val isAlreadyAttachedToThisCall = curState.activeCall?.callId == callId &&
+                    (curState.callStatus == com.example.data.model.CallStatus.RINGING ||
+                     curState.callStatus == com.example.data.model.CallStatus.ANSWERED ||
+                     curState.callStatus == com.example.data.model.CallStatus.CALLING)
+                if (isAlreadyAttachedToThisCall) {
+                    try {
+                        if (wakeLock?.isHeld == true) wakeLock.release()
+                    } catch (_: Exception) {}
+                    return
+                }
+                Log.i("FCM", "⚡ call_offer arrived before incoming_call for $callId — waking and ringing callee immediately")
             }
 
             if (type == "call_ringing") {
@@ -288,43 +382,11 @@ class CallMessagingService : FirebaseMessagingService() {
                 }
                 
                 if ((type == "cancel_call" || type == "missed_call") && !wasLocallyAnswered) {
-                    val fbMgrMissed = com.example.data.repository.FirebaseManager.getInstance(this)
-                    val callerNumber = com.example.data.model.CallIdentitySanitizer.cleanNumber(remoteMessage.data["callerNumber"])
-                    val rawCallerName = com.example.data.model.CallIdentitySanitizer.cleanName(remoteMessage.data["callerName"])
-                    val resolvedMissedName = rawCallerName.ifBlank {
-                        if (callerNumber.isNotBlank()) {
-                            fbMgrMissed.syncedContacts.value.find { com.example.util.ContactsHelper.numbersMatch(it.phoneNumber, callerNumber) }?.name
-                                ?.let { com.example.data.model.CallIdentitySanitizer.cleanName(it) }
-                                ?.ifBlank { null }
-                                ?: fbMgrMissed.lookupUserByNumber(callerNumber)?.displayName
-                                    ?.let { com.example.data.model.CallIdentitySanitizer.cleanName(it) }
-                                    ?.ifBlank { null }
-                        } else null
-                    } ?: callerNumber.ifBlank { "Unknown Caller" }
-                    val callType = remoteMessage.data["callType"] ?: "AUDIO"
-                    val callTypeEnum = try { com.example.data.model.CallType.valueOf(callType) } catch (_: Exception) { com.example.data.model.CallType.AUDIO }
-
-                    // Record the missed call in FirebaseManager immediately
-                    try {
-                        fbMgrMissed.logCall(
-                            direction = com.example.data.model.CallDirection.MISSED,
-                            otherPartyNumber = callerNumber,
-                            otherPartyName = resolvedMissedName,
-                            callType = callTypeEnum,
-                            status = com.example.data.model.CallStatus.MISSED,
-                            durationSeconds = 0,
-                            callId = callId
-                        )
-                    } catch (e: Exception) {
-                        Log.w("FCM", "Failed to log missed call locally: ${e.message}")
-                    }
-
-                    // Show unified missed call notification with Call Back action
-                    fbMgrMissed.showMissedCallNotification(
-                        callerNumber = callerNumber,
-                        callerName = resolvedMissedName,
-                        callType = callTypeEnum,
-                        callId = callId
+                    blockGhostCallAndNotifyMissed(
+                        callId = callId,
+                        rawCallerNumber = remoteMessage.data["callerNumber"],
+                        rawCallerName = remoteMessage.data["callerName"],
+                        rawCallType = remoteMessage.data["callType"]
                     )
                 }
                 try {
@@ -333,7 +395,7 @@ class CallMessagingService : FirebaseMessagingService() {
                 return
             }
             
-            if (type == "incoming_call") {
+            if (type == "incoming_call" || type == "call_offer") {
                 if (com.example.webrtc.WebRtcEngine.isCallTerminated(callId)) {
                     Log.d("FCM", "Call $callId already terminated locally. Skipping incoming push.")
                     try {
@@ -347,6 +409,29 @@ class CallMessagingService : FirebaseMessagingService() {
                 val callerProfilePic = remoteMessage.data["callerProfilePic"] ?: ""
                 val offerSdp = decodePushSdp(remoteMessage.data["offerSdp"])
                 val callerCandidates = remoteMessage.data["candidates"] ?: ""
+                val pushCreatedAt = remoteMessage.data["createdAt"]?.toLongOrNull() ?: 0L
+
+                // 🛡️ Ghost Call Prevention: If carrier FCM delivered this incoming_call push >32s after the caller dialed
+                // (after the caller already timed out at 30s), block the ghost ring and show a Missed Call notification instead.
+                if (com.example.webrtc.IceTurnConfigManager.isIncomingCallPushStale(pushCreatedAt)) {
+                    val ageMs = System.currentTimeMillis() - pushCreatedAt
+                    Log.w("FCM", "🛡️ Blocked stale incoming call push (Ghost Call prevention): callId=$callId, ageMs=${ageMs}ms > 32000ms")
+                    com.example.util.logging.LksLogger.event(
+                        "CALL_ENGINE",
+                        "GHOST_CALL_BLOCKED_STALE_PUSH",
+                        mapOf("callId" to callId, "ageMs" to ageMs, "caller" to rawCallerNumber)
+                    )
+                    blockGhostCallAndNotifyMissed(
+                        callId = callId,
+                        rawCallerNumber = rawCallerNumber,
+                        rawCallerName = rawIncomingName,
+                        rawCallType = callType
+                    )
+                    try {
+                        if (wakeLock?.isHeld == true) wakeLock.release()
+                    } catch (_: Exception) {}
+                    return
+                }
 
                 val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
                     ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
@@ -591,7 +676,10 @@ class CallMessagingService : FirebaseMessagingService() {
 
                 val myTune = resolveMyTune(applicationContext)
 
-                // Immediately update Firestore status to RINGING + callee's caller tune so caller can play it
+                // Immediately update Firestore status to RINGING + callee's caller tune so caller can play it.
+                // CRITICAL: NEVER use docRef.set(fallbackMerge, SetOptions.merge()) on update failure,
+                // because if the call document was already deleted after caller timeout, SetOptions.merge()
+                // resurrects a dead call document with status="RINGING" and causes an infinite Ghost Call!
                 fun isCallAlreadyAnsweredOrDone(targetCallId: String): Boolean {
                     if (com.example.webrtc.WebRtcEngine.isCallTerminated(targetCallId)) return true
                     val eng = com.example.webrtc.WebRtcEngine.getInstanceIfCreated() ?: return false
@@ -623,22 +711,32 @@ class CallMessagingService : FirebaseMessagingService() {
                             ringUpdates["callerTuneEndMs"] = myTune.endMs
                             Log.i("FCM", "📻 Attaching caller tune '${myTune.title}' (start=${myTune.startMs}ms) to RINGING update (early)")
                         }
-                        val fallbackMerge = HashMap(ringUpdates).apply {
-                            put("callId", callId)
-                            put("callType", callType)
-                        }
                         docRef.update(ringUpdates)
                             .addOnSuccessListener {
                                 Log.i("FCM", "✅ Call status updated to RINGING in Firestore for callId=$callId")
                             }
-                            .addOnFailureListener {
-                                if (!isCallAlreadyAnsweredOrDone(callId)) {
-                                    docRef.set(fallbackMerge, com.google.firebase.firestore.SetOptions.merge())
-                                }
+                            .addOnFailureListener { err ->
+                                Log.w("FCM", "RINGING update failed for $callId (${err.message}) — verifying live call status instead of resurrecting deleted doc")
                             }
                     } catch (e: Exception) {
                         Log.w("FCM", "Failed to update call status to RINGING: ${e.message}")
                     }
+                }
+
+                // Live Ghost-Call Guard: Concurrently verify with Firestore REST/Server that the call has not already
+                // been cancelled/timed out by the caller while the FCM push was in flight over cellular CGNAT.
+                engine.verifyIncomingCallStillLiveOrAbortGhost(
+                    callId = callId,
+                    callerNumber = rawCallerNumber,
+                    callerName = callerName,
+                    callType = callType
+                ) {
+                    blockGhostCallAndNotifyMissed(
+                        callId = callId,
+                        rawCallerNumber = rawCallerNumber,
+                        rawCallerName = callerName,
+                        rawCallType = callType
+                    )
                 }
                 
                 // ⚡ Direct Fast-Ack: Send high-priority 'call_ringing' push back to Caller so Caller screen updates to RINGING instantly

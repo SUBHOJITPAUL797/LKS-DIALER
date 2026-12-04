@@ -12,20 +12,53 @@ import java.net.URL
  */
 internal object IceTurnConfigManager {
 
-    fun buildDefaultGlobalIceServers(): List<PeerConnection.IceServer> = listOf(
-        PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+    const val MAX_INCOMING_CALL_PUSH_AGE_MS = 32_000L
+    const val MAX_CLOCK_SKEW_TOLERANCE_MS = 300_000L
+
+    fun buildBackupTurnIceServer(): PeerConnection.IceServer =
         PeerConnection.IceServer.builder(
             listOf(
                 "turn:a.relay.metered.ca:80",
+                "turn:a.relay.metered.ca:80?transport=tcp",
+                "turn:a.relay.metered.ca:443",
                 "turn:a.relay.metered.ca:443?transport=tcp",
-                "turns:a.relay.metered.ca:443?transport=tcp"
+                "turns:a.relay.metered.ca:443?transport=tcp",
+                "turn:openrelay.metered.ca:80",
+                "turn:openrelay.metered.ca:80?transport=tcp",
+                "turn:openrelay.metered.ca:443",
+                "turn:openrelay.metered.ca:443?transport=tcp",
+                "turns:openrelay.metered.ca:443?transport=tcp"
             )
         ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer()
+
+    fun buildDefaultGlobalIceServers(): List<PeerConnection.IceServer> = listOf(
+        PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
+        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+        buildBackupTurnIceServer()
     )
 
+    /**
+     * Evaluates whether an incoming call push timestamp is stale (>32s old) so delayed carrier FCM
+     * deliveries after caller timeout are blocked from ghost-ringing.
+     * Tolerates unreasonable future timestamps caused by device clock skew (falls back to live Firestore check).
+     */
+    internal fun isIncomingCallPushStale(
+        createdAtMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = MAX_INCOMING_CALL_PUSH_AGE_MS
+    ): Boolean {
+        if (createdAtMs <= 0L) return false
+        val ageMs = nowMs - createdAtMs
+        // If ageMs is greater than maxAgeMs and within normal clock range (not massive multi-hour clock skew), it is stale
+        return ageMs in (maxAgeMs + 1)..MAX_CLOCK_SKEW_TOLERANCE_MS
+    }
+
     fun buildRtcConfiguration(servers: List<PeerConnection.IceServer>): PeerConnection.RTCConfiguration {
-        return PeerConnection.RTCConfiguration(servers).apply {
+        val hasTurnRelay = servers.any { server ->
+            server.urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
+        }
+        val effectiveServers = if (hasTurnRelay) servers else (servers + buildBackupTurnIceServer())
+        return PeerConnection.RTCConfiguration(effectiveServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
@@ -57,8 +90,8 @@ internal object IceTurnConfigManager {
             for (i in 0 until serversJson.length()) {
                 val s = serversJson.getJSONObject(i)
                 val urls = s.getJSONArray("urls")
-                val username = if (s.has("username")) s.getString("username") else null
-                val credential = if (s.has("credential")) s.getString("credential") else null
+                val username = if (s.has("username")) s.getString("username").takeIf { it.isNotBlank() } else null
+                val credential = if (s.has("credential")) s.getString("credential").takeIf { it.isNotBlank() } else null
                 val urlList = mutableListOf<String>()
                 for (j in 0 until urls.length()) {
                     urlList.add(urls.getString(j))
@@ -87,7 +120,7 @@ internal object IceTurnConfigManager {
             val hasStun = servers.any { server ->
                 server.urls.any { it.startsWith("stun:", ignoreCase = true) }
             }
-            if (hasStun) {
+            val withStun = if (hasStun) {
                 servers + listOf(
                     PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
                 )
@@ -96,6 +129,19 @@ internal object IceTurnConfigManager {
                     PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
                     PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
                 )
+            }
+            val hasTurnRelay = withStun.any { server ->
+                server.urls.any {
+                    it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true)
+                }
+            }
+            // CRITICAL FOR CROSS-CARRIER (Jio <-> BSNL) CALLS:
+            // If the Cloudflare Worker /turn-credentials endpoint returns STUN-only servers (0 TURN relays),
+            // automatically append the multi-port backup TURN relay server so symmetric CGNAT never fails with relay=0.
+            if (hasTurnRelay) {
+                withStun
+            } else {
+                withStun + listOf(buildBackupTurnIceServer())
             }
         } catch (_: Exception) {
             null

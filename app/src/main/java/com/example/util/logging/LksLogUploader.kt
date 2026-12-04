@@ -463,6 +463,20 @@ object LksLogUploader {
         try {
             val chunks = logs.chunked(LOGS_PER_CHUNK)
             chunks.forEachIndexed { index, chunk ->
+                // Yield uplink priority whenever a call is calling, ringing, or active so thin cellular 4G links (BSNL/Jio) never stall signaling
+                var callWaitLoops = 0
+                while (callWaitLoops < 30) {
+                    val activeStatus = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()?.state?.value?.callStatus
+                    val isInCall = activeStatus == com.example.data.model.CallStatus.CALLING ||
+                        activeStatus == com.example.data.model.CallStatus.RINGING ||
+                        activeStatus == com.example.data.model.CallStatus.ANSWERED
+                    if (!isInCall) break
+                    kotlinx.coroutines.delay(1500L)
+                    callWaitLoops++
+                }
+                if (index > 0) {
+                    kotlinx.coroutines.delay(180L)
+                }
                 val sanitizedChunk = chunk.map { LksLogger.redactSensitive(it) }
                 val chunkDoc = hashMapOf<String, Any>(
                     "chunkIndex" to index,

@@ -90,6 +90,7 @@ internal class CallPushSender(
         callerTuneTitle: String? = null,
         callerTuneUrl: String? = null,
         callerTuneStartMs: Long = 0L,
+        createdAt: Long = 0L,
         reason: String? = null,
         workerUrl: String,
         workerSecret: String,
@@ -121,6 +122,9 @@ internal class CallPushSender(
                         put("callType", callType)
                         put("callId", callId)
                         put("type", type)
+                        if (createdAt > 0L) {
+                            put("createdAt", createdAt)
+                        }
                         if (!reason.isNullOrBlank()) {
                             put("reason", reason)
                         }
