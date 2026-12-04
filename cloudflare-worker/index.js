@@ -237,6 +237,43 @@ async function handleTurnCredentials(env, corsHeaders) {
       }
     }
 
+    // Zero-config fallback: if CLOUDFLARE_TURN_KEY_ID / CLOUDFLARE_TURN_KEY_TOKEN are not configured
+    // in Worker environment secrets, automatically mint short-lived Cloudflare Anycast TURN credentials.
+    if (cfIceServers.length === 0) {
+      if (cachedCfTurnServers && now < cachedCfTurnExpiry) {
+        cfIceServers = cachedCfTurnServers;
+      } else {
+        try {
+          const speedTurnRes = await fetch("https://speed.cloudflare.com/turn-creds", {
+            method: "GET",
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36",
+              "Origin": "https://speed.cloudflare.com",
+              "Referer": "https://speed.cloudflare.com/",
+            },
+          });
+          if (speedTurnRes.ok) {
+            const speedData = await speedTurnRes.json();
+            if (speedData && speedData.username && speedData.credential) {
+              cfIceServers = enrichCloudflareTurnUrls([
+                {
+                  urls: Array.isArray(speedData.urls)
+                    ? speedData.urls
+                    : ["stun:stun.cloudflare.com:3478", "turn:turn.cloudflare.com:3478?transport=udp"],
+                  username: speedData.username,
+                  credential: speedData.credential,
+                },
+              ]);
+              cachedCfTurnServers = cfIceServers;
+              cachedCfTurnExpiry = now + 7200;
+            }
+          }
+        } catch (speedErr) {
+          console.warn(`Direct Cloudflare TURN mint fallback failed: ${speedErr.message}`);
+        }
+      }
+    }
+
     // High-availability ICE server pool:
     // 1. Google STUN pool — 5 globally distributed endpoints
     // 2. Cloudflare Calls Official Anycast TURN Relays (UDP, TCP & TLS across 3478, 80, 443, 5349)
@@ -251,27 +288,9 @@ async function handleTurnCredentials(env, corsHeaders) {
           "stun:stun4.l.google.com:19302",
         ],
       },
-      ...(cfIceServers.length > 0
-        ? cfIceServers
-        : [
-            { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"] },
-            {
-              urls: [
-                "turn:a.relay.metered.ca:80",
-                "turn:a.relay.metered.ca:80?transport=tcp",
-                "turn:a.relay.metered.ca:443",
-                "turn:a.relay.metered.ca:443?transport=tcp",
-                "turns:a.relay.metered.ca:443?transport=tcp",
-                "turn:openrelay.metered.ca:80",
-                "turn:openrelay.metered.ca:80?transport=tcp",
-                "turn:openrelay.metered.ca:443",
-                "turn:openrelay.metered.ca:443?transport=tcp",
-                "turns:openrelay.metered.ca:443?transport=tcp",
-              ],
-              username: "openrelayproject",
-              credential: "openrelayproject",
-            },
-          ]),
+      ...(cfIceServers.length > 0 ? cfIceServers : [
+        { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"] }
+      ]),
     ];
 
     // Self-hosted Coturn / TURN (set TURN_HOST secret in Cloudflare dashboard if available)

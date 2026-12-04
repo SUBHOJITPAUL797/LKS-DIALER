@@ -590,10 +590,10 @@ class WebRtcEngine private constructor(private val context: Context) {
      */
     private fun fetchIceServersAsync(onDone: () -> Unit) {
         val now = System.currentTimeMillis()
-        val hasTurnConfigured = iceServers.any { server ->
-            server.urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
+        val hasCloudflareTurnConfigured = iceServers.any { server ->
+            server.urls.any { it.contains("turn.cloudflare.com", ignoreCase = true) }
         }
-        if (hasTurnConfigured && (now - lastTurnWorkerRefreshTimeMs) in 1..(15 * 60 * 1000L)) {
+        if (hasCloudflareTurnConfigured && (now - lastTurnWorkerRefreshTimeMs) in 1..(15 * 60 * 1000L)) {
             onDone()
             return
         }
@@ -3909,11 +3909,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                                         if (it.localAnswerSetAtMs == 0L) it.localAnswerSetAtMs = System.currentTimeMillis()
                                     }
                                     scope.launch(Dispatchers.IO) {
-                                        // Wait up to 90ms (in 15ms steps) for the pre-warmed TURN pool to emit its `typ relay`
-                                        // candidate so the very first atomic `call_answered` push carries both `answerSdp` and TURN relay!
+                                        // Wait up to 220ms (in 15ms steps) for the pre-warmed TURN pool to emit its `typ relay`
+                                        // (or at least `typ srflx` after 150ms) so the very first atomic `call_answered` push
+                                        // carries both `answerSdp` and the public/relay candidates!
                                         var waitedMs = 0L
-                                        while (waitedMs < 90L &&
+                                        while (waitedMs < 220L &&
                                             localGatheredCandidates.none { it.contains("typ relay") } &&
+                                            !(waitedMs >= 150L && localGatheredCandidates.any { it.contains("typ srflx") }) &&
                                             !isCallTerminated(call.callId)
                                         ) {
                                             delay(15L)

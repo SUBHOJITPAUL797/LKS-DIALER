@@ -85,6 +85,9 @@ internal object IceTurnConfigManager {
     fun parseIceServersFromJson(jsonStr: String): List<PeerConnection.IceServer>? {
         return try {
             val json = JSONObject(jsonStr)
+            if (!json.has("iceServers") && json.has("urls") && json.has("username") && json.has("credential")) {
+                return parseDirectCloudflareTurnCredsJson(jsonStr)
+            }
             val serversJson = json.getJSONArray("iceServers")
             val servers = mutableListOf<PeerConnection.IceServer>()
             for (i in 0 until serversJson.length()) {
@@ -92,6 +95,10 @@ internal object IceTurnConfigManager {
                 val urls = s.getJSONArray("urls")
                 val username = if (s.has("username")) s.getString("username").takeIf { it.isNotBlank() } else null
                 val credential = if (s.has("credential")) s.getString("credential").takeIf { it.isNotBlank() } else null
+                // Skip deprecated static openrelayproject entries (shut down with 400 Bad Request)
+                if (username.equals("openrelayproject", ignoreCase = true)) {
+                    continue
+                }
                 val urlList = mutableListOf<String>()
                 for (j in 0 until urls.length()) {
                     urlList.add(urls.getString(j))
@@ -148,6 +155,111 @@ internal object IceTurnConfigManager {
         }
     }
 
+    /**
+     * Parses direct Cloudflare Anycast TURN credential JSON (`{"urls":[...],"username":"...","credential":"..."}`)
+     * into normalized WebRTC IceServer objects with UDP 3478, TCP 3478, and TLS 443 CGNAT-piercing transports.
+     */
+    internal fun parseDirectCloudflareTurnCredsJson(jsonStr: String): List<PeerConnection.IceServer>? {
+        return try {
+            val json = JSONObject(jsonStr)
+            val username = json.optString("username", "").trim()
+            val credential = json.optString("credential", "").trim()
+            if (username.isBlank() || credential.isBlank() || username.equals("openrelayproject", ignoreCase = true)) {
+                return null
+            }
+            val cfTurnUrls = listOf(
+                "turn:turn.cloudflare.com:3478?transport=udp",
+                "turn:turn.cloudflare.com:3478?transport=tcp",
+                "turns:turn.cloudflare.com:443?transport=tcp"
+            )
+            listOf(
+                PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
+                PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+                PeerConnection.IceServer.builder(cfTurnUrls)
+                    .setUsername(username)
+                    .setPassword(credential)
+                    .createIceServer()
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Converts direct Cloudflare TURN credential JSON into standard `{"iceServers":[...]}` format for caching.
+     */
+    internal fun wrapDirectCloudflareTurnAsIceServersJson(directJsonStr: String): String? {
+        return try {
+            val json = JSONObject(directJsonStr)
+            val username = json.optString("username", "").trim()
+            val credential = json.optString("credential", "").trim()
+            if (username.isBlank() || credential.isBlank()) return null
+            val wrapper = JSONObject()
+            val arr = org.json.JSONArray()
+            arr.put(
+                JSONObject().apply {
+                    put(
+                        "urls",
+                        org.json.JSONArray().apply {
+                            put("stun:stun.cloudflare.com:3478")
+                            put("turn:turn.cloudflare.com:3478?transport=udp")
+                            put("turn:turn.cloudflare.com:3478?transport=tcp")
+                            put("turns:turn.cloudflare.com:443?transport=tcp")
+                        }
+                    )
+                    put("username", username)
+                    put("credential", credential)
+                }
+            )
+            wrapper.put("iceServers", arr)
+            wrapper.toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun hasActiveCloudflareTurnServer(servers: List<PeerConnection.IceServer>?): Boolean {
+        if (servers.isNullOrEmpty()) return false
+        return servers.any { server ->
+            server.urls.any { it.contains("turn.cloudflare.com", ignoreCase = true) }
+        }
+    }
+
+    private fun fetchDirectCloudflareTurnServers(context: Context): List<PeerConnection.IceServer>? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://speed.cloudflare.com/turn-creds")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+                setRequestProperty("Origin", "https://speed.cloudflare.com")
+                setRequestProperty("Referer", "https://speed.cloudflare.com/")
+                connectTimeout = 4500
+                readTimeout = 4500
+            }
+            if (conn.responseCode == 200) {
+                val body = conn.inputStream.bufferedReader().readText()
+                val parsed = parseDirectCloudflareTurnCredsJson(body)
+                if (!parsed.isNullOrEmpty()) {
+                    wrapDirectCloudflareTurnAsIceServersJson(body)?.let { wrapped ->
+                        saveCachedIceServers(context, wrapped)
+                    }
+                    com.example.util.logging.LksLogger.i(
+                        "WebRtcEngine",
+                        "⚡ Auto-minted live Cloudflare Anycast TURN credentials (turn.cloudflare.com UDP/TCP/TLS 443)"
+                    )
+                    return parsed
+                }
+            }
+            null
+        } catch (e: Exception) {
+            com.example.util.logging.LksLogger.w("WebRtcEngine", "Direct Cloudflare TURN mint fallback failed: ${e.message}")
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     fun saveCachedIceServers(context: Context, jsonStr: String) {
         try {
             val prefs = context.getSharedPreferences("lks_webrtc_cache", Context.MODE_PRIVATE)
@@ -165,7 +277,9 @@ internal object IceTurnConfigManager {
             val time = prefs.getLong("cached_ice_servers_time", 0L)
             // Cache valid for 2 hours so rotating TURN credentials are always fresh across networks
             if (System.currentTimeMillis() - time > 2 * 60 * 60 * 1000L) return null
-            parseIceServersFromJson(jsonStr)
+            val parsed = parseIceServersFromJson(jsonStr)
+            // Never return a stale cached list that lacks live Cloudflare Anycast TURN (e.g. old openrelayproject cache)
+            if (hasActiveCloudflareTurnServer(parsed)) parsed else null
         } catch (_: Exception) {
             null
         }
@@ -177,7 +291,8 @@ internal object IceTurnConfigManager {
         workerSecretProvider: () -> String
     ): List<PeerConnection.IceServer>? {
         var conn: HttpURLConnection? = null
-        return try {
+        var workerParsed: List<PeerConnection.IceServer>? = null
+        try {
             val workerUrl = workerUrlProvider()
                 .removeSuffix("/").let { if (it.endsWith("/call")) it.dropLast(5) else it }
             val url = URL("$workerUrl/turn-credentials")
@@ -185,24 +300,31 @@ internal object IceTurnConfigManager {
                 requestMethod = "GET"
                 setRequestProperty("X-Worker-Secret", workerSecretProvider())
                 setRequestProperty("User-Agent", "LKS-Dialer-Android")
-                connectTimeout = 5000
-                readTimeout = 5000
+                connectTimeout = 4000
+                readTimeout = 4000
             }
             if (conn.responseCode == 200) {
                 val body = conn.inputStream.bufferedReader().readText()
                 val parsed = parseIceServersFromJson(body)
-                if (!parsed.isNullOrEmpty()) {
+                if (hasActiveCloudflareTurnServer(parsed)) {
                     saveCachedIceServers(context, body)
                     return parsed
                 }
+                workerParsed = parsed
             }
-            null
         } catch (e: Exception) {
-            com.example.util.logging.LksLogger.w("WebRtcEngine", "TURN fetch failed, using cached + global fallback TURN relays: ${e.message}")
-            null
+            com.example.util.logging.LksLogger.w("WebRtcEngine", "Worker TURN fetch failed, trying direct Cloudflare Anycast TURN minting: ${e.message}")
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }
+
+        // If the Worker returned STUN-only or deprecated openrelayproject (because CLOUDFLARE_TURN_KEY_TOKEN
+        // wasn't set in Worker secrets), automatically mint live Cloudflare Anycast TURN credentials directly!
+        val directCf = fetchDirectCloudflareTurnServers(context)
+        if (!directCf.isNullOrEmpty()) {
+            return directCf
+        }
+        return workerParsed
     }
 
     fun preferOpusAndEnableFec(sdp: String): String {

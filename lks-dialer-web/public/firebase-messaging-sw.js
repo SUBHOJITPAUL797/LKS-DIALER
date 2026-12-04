@@ -32,16 +32,45 @@ messaging.onBackgroundMessage((payload) => {
   const type = data.type;
 
   // 1. INCOMING CALL NOTIFICATION (Persistent, requireInteraction, vibration, Answer/Decline buttons)
-  if (type === "incoming_call") {
+  if (type === "incoming_call" || type === "call_offer") {
     const callTypeStr = data.callType === 'VIDEO' ? 'Video' : 'Audio';
     const callerName = data.callerName || 'Unknown Caller';
-    const title = `Incoming ${callTypeStr} Call`;
-    
     let iconUrl = '/icon-192.png';
     if (data.callerProfilePic && (data.callerProfilePic.startsWith('http') || data.callerProfilePic.startsWith('data:image'))) {
       iconUrl = data.callerProfilePic;
     }
 
+    // Block delayed ghost-call pushes (>32s old) and show a Missed Call notification instead
+    const createdAtMs = Number(data.createdAt || 0);
+    const pushAgeMs = createdAtMs > 0 ? (Date.now() - createdAtMs) : 0;
+    if (pushAgeMs > 32000 && pushAgeMs <= 300000) {
+      console.warn('[firebase-messaging-sw.js] Blocking stale incoming call push (>32s old), showing Missed Call:', data.callId, pushAgeMs);
+      const missedTitle = `Missed ${callTypeStr} Call`;
+      return self.registration.showNotification(missedTitle, {
+        body: `You missed a call from ${callerName}`,
+        icon: iconUrl,
+        badge: '/icon-192.png',
+        tag: `missed_${data.callId || Date.now()}`,
+        data: {
+          url: `/?callerNumber=${encodeURIComponent(data.callerNumber || '')}`,
+          type: 'missed_call'
+        }
+      });
+    }
+
+    if (type === "call_offer" && data.candidates) {
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
+        clients.forEach(client => {
+          client.postMessage({
+            type: 'CALL_CANDIDATES',
+            callId: data.callId,
+            candidates: data.candidates
+          });
+        });
+      });
+    }
+
+    const title = `Incoming ${callTypeStr} Call`;
     const options = {
       body: `📞 ${callerName} is calling you...`,
       icon: iconUrl,
@@ -153,13 +182,41 @@ messaging.onBackgroundMessage((payload) => {
     });
   }
 
-  // 5. CALL ANSWERED NOTIFICATION (Notify caller clients immediately to cut ringback)
+  // 5. CALL ANSWERED / CANDIDATES / RINGING (Forward in-band signaling immediately to active browser clients)
   if (type === "call_answered") {
     return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
       clients.forEach(client => {
         client.postMessage({
           type: 'CALL_ANSWERED',
-          callId: data.callId
+          callId: data.callId,
+          answerSdp: data.answerSdp || '',
+          candidates: data.candidates || ''
+        });
+      });
+    });
+  }
+
+  if (type === "call_candidates") {
+    return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
+      clients.forEach(client => {
+        client.postMessage({
+          type: 'CALL_CANDIDATES',
+          callId: data.callId,
+          candidates: data.candidates || ''
+        });
+      });
+    });
+  }
+
+  if (type === "call_ringing") {
+    return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
+      clients.forEach(client => {
+        client.postMessage({
+          type: 'CALL_RINGING',
+          callId: data.callId,
+          callerTuneTitle: data.callerTuneTitle || '',
+          callerTuneUrl: data.callerTuneUrl || '',
+          callerTuneStartMs: data.callerTuneStartMs || '0'
         });
       });
     });

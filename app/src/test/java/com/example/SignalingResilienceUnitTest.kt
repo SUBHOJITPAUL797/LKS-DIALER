@@ -474,4 +474,55 @@ class SignalingResilienceUnitTest {
             )
         )
     }
+
+    @Test
+    fun iceTurnConfigManager_filtersDeprecatedOpenRelayProjectAndParsesDirectCloudflareTurnCreds() {
+        val workerJsonWithDeprecatedOpenRelay = """
+            {
+              "iceServers": [
+                {
+                  "urls": ["stun:stun.l.google.com:19302"]
+                },
+                {
+                  "urls": ["turn:a.relay.metered.ca:80", "turn:openrelay.metered.ca:80"],
+                  "username": "openrelayproject",
+                  "credential": "openrelayproject"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsedFromWorker = com.example.webrtc.IceTurnConfigManager.parseIceServersFromJson(workerJsonWithDeprecatedOpenRelay)
+        org.junit.Assert.assertNotNull(parsedFromWorker)
+        org.junit.Assert.assertFalse(
+            "Expected worker list with only openrelayproject not to count as active Cloudflare TURN",
+            com.example.webrtc.IceTurnConfigManager.hasActiveCloudflareTurnServer(parsedFromWorker)
+        )
+
+        val directCfJson = """
+            {
+              "urls": [
+                "stun:stun.cloudflare.com:3478",
+                "turn:turn.cloudflare.com:3478?transport=udp",
+                "turn:turn.cloudflare.com:3478?transport=tcp",
+                "turns:turn.cloudflare.com:5349?transport=tcp"
+              ],
+              "username": "g0999279f66aa7faa4290b9220083b95e2f2dae0b24e3fb69766e4999057e6ac",
+              "credential": "88e11b071894b815d120ced5268d7264d3490c0b1585214efdcf7bffeb2ada74"
+            }
+        """.trimIndent()
+
+        val directParsed = com.example.webrtc.IceTurnConfigManager.parseDirectCloudflareTurnCredsJson(directCfJson)
+        org.junit.Assert.assertNotNull(directParsed)
+        assertTrue(com.example.webrtc.IceTurnConfigManager.hasActiveCloudflareTurnServer(directParsed))
+        val cfTurnUrls = directParsed!!.flatMap { it.urls }.filter { it.startsWith("turn") }
+        assertEquals(
+            listOf(
+                "turn:turn.cloudflare.com:3478?transport=udp",
+                "turn:turn.cloudflare.com:3478?transport=tcp",
+                "turns:turn.cloudflare.com:443?transport=tcp"
+            ),
+            cfTurnUrls
+        )
+    }
 }

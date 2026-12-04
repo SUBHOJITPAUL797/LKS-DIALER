@@ -223,9 +223,13 @@ object CallSoundEffectsManager {
         }
     }
 
+    @Volatile
+    private var callerTunePrepareGeneration: Long = 0L
+
     /**
      * Prepares (preloads) the callee's Caller Tune in the background while CALLING.
-     * When call transitions to RINGING, playback starts INSTANTLY with 0ms delay.
+     * Base64 decoding and file validation run strictly on Dispatchers.IO so the Main thread
+     * and WebRTC ICE candidate gathering are never blocked (eliminates 1.8s Davey freeze).
      */
     @Synchronized
     fun prepareCallerTune(
@@ -246,128 +250,157 @@ object CallSoundEffectsManager {
         }
 
         stopCallerTune()
+        val gen = ++callerTunePrepareGeneration
+        val appCtx = context.applicationContext
+        val player = MediaPlayer()
+        val validUrl = !audioUrl.isNullOrBlank() && !audioUrl.contains("youtube.com") && !audioUrl.contains("youtu.be")
+        val initialTuneInfo = PendingTune(audioBase64, audioUrl, title, startMs, !audioBase64.isNullOrBlank())
+        callerTuneState = CallerTuneLoadState.Preparing(initialTuneInfo, player)
 
-        try {
-            val player = MediaPlayer()
-            val httpHeaders = mapOf("User-Agent" to "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36")
-            var isBase64Playing = false
-            var isStreamingUrl = false
-            val validUrl = !audioUrl.isNullOrBlank() && !audioUrl.contains("youtube.com") && !audioUrl.contains("youtu.be")
-            val cachedUrlFile = if (validUrl) File(context.cacheDir, "ct_url_${audioUrl!!.hashCode()}.mp4") else null
-
-            fun bindAudioUrlOrCache(): Boolean {
-                if (!validUrl || audioUrl == null) return false
-                if (cachedUrlFile != null && LksCallerTuneManager.isValidAudioFile(cachedUrlFile)) {
-                    val fis = FileInputStream(cachedUrlFile)
-                    try {
-                        player.setDataSource(fis.fd, 0, cachedUrlFile.length())
-                        isBase64Playing = false
-                        return true
-                    } finally {
-                        fis.close()
-                    }
-                }
-                player.setDataSource(context, android.net.Uri.parse(audioUrl), httpHeaders)
-                isStreamingUrl = true
-                return true
-            }
-
-            if (!audioBase64.isNullOrBlank()) {
-                val tempFile = LksCallerTuneManager.base64ToTempFile(context, audioBase64, "caller_playback")
-                if (tempFile != null && LksCallerTuneManager.isValidAudioFile(tempFile)) {
-                    val fis = FileInputStream(tempFile)
-                    try {
-                        player.setDataSource(fis.fd, 0, tempFile.length())
-                        isBase64Playing = true
-                    } finally {
-                        fis.close()
-                    }
-                } else {
-                    try { tempFile?.delete() } catch (_: Exception) {}
-                    if (bindAudioUrlOrCache()) {
-                        Log.w(TAG, "Base64 caller tune missing or corrupted; using URL/cache fallback: $audioUrl")
-                    } else {
-                        try { player.release() } catch (_: Exception) {}
-                        return
-                    }
-                }
-            } else if (!bindAudioUrlOrCache()) {
+        CoroutineScope(Dispatchers.IO).launch {
+            if (callerTunePrepareGeneration != gen) {
                 try { player.release() } catch (_: Exception) {}
-                return
+                return@launch
             }
+            try {
+                val httpHeaders = mapOf("User-Agent" to "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36")
+                var isBase64Playing = false
+                var isStreamingUrl = false
+                val cachedUrlFile = if (validUrl) File(appCtx.cacheDir, "ct_url_${audioUrl!!.hashCode()}.mp4") else null
 
-            val tuneInfo = PendingTune(audioBase64, audioUrl, title, startMs, isBase64Playing)
-            callerTuneState = CallerTuneLoadState.Preparing(tuneInfo, player)
+                fun bindAudioUrlOrCache(): Boolean {
+                    if (!validUrl || audioUrl == null) return false
+                    if (cachedUrlFile != null && LksCallerTuneManager.isValidAudioFile(cachedUrlFile)) {
+                        val fis = FileInputStream(cachedUrlFile)
+                        try {
+                            player.setDataSource(fis.fd, 0, cachedUrlFile.length())
+                            isBase64Playing = false
+                            return true
+                        } finally {
+                            fis.close()
+                        }
+                    }
+                    player.setDataSource(appCtx, android.net.Uri.parse(audioUrl), httpHeaders)
+                    isStreamingUrl = true
+                    return true
+                }
 
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setLegacyStreamType(AudioManager.STREAM_VOICE_CALL)
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            player.isLooping = true
-
-            player.setOnPreparedListener { mp ->
-                synchronized(this) {
-                    val current = callerTuneState
-                    if (current is CallerTuneLoadState.Preparing && current.player == mp) {
-                        callerTuneState = CallerTuneLoadState.Prepared(current.tune, mp)
-                        Log.i(TAG, "🎵 Caller Tune prepared in memory: $title (audioPhase=$audioPhase)")
-                        if (audioPhase.isRinging) {
-                            startPreparedCallerTune(mp, current.tune, context)
+                if (!audioBase64.isNullOrBlank()) {
+                    val tempFile = LksCallerTuneManager.base64ToTempFile(appCtx, audioBase64, "caller_playback")
+                    if (tempFile != null && LksCallerTuneManager.isValidAudioFile(tempFile)) {
+                        val fis = FileInputStream(tempFile)
+                        try {
+                            player.setDataSource(fis.fd, 0, tempFile.length())
+                            isBase64Playing = true
+                        } finally {
+                            fis.close()
                         }
                     } else {
-                        try { mp.release() } catch (_: Exception) {}
-                    }
-                }
-            }
-
-            player.setOnErrorListener { _, what, extra ->
-                Log.w(TAG, "Caller tune prepare error ($what, $extra) [isBase64=$isBase64Playing, isStreaming=$isStreamingUrl]")
-                val wasRinging = audioPhase.isRinging
-                stopCallerTune()
-                if (isBase64Playing && validUrl) {
-                    Log.i(TAG, "Retrying caller tune playback via URL/cache fallback: $audioUrl")
-                    if (wasRinging && audioPhase != OutgoingAudioPhase.ANSWERED) {
-                        audioPhase = OutgoingAudioPhase.RINGING_BUFFERING
-                    }
-                    prepareCallerTune(context, null, audioUrl, title, startMs)
-                } else if (isStreamingUrl && validUrl && audioPhase != OutgoingAudioPhase.ANSWERED) {
-                    // OkHttp download fallback for CDNs rejected by MediaPlayer HTTP stack
-                    if (wasRinging) {
-                        audioPhase = OutgoingAudioPhase.RINGING_BUFFERING
-                    }
-                    CoroutineScope(Dispatchers.IO).launch {
-                        try {
-                            val dl = YouTubeSearchHelper.downloadSongToTempFile(context, audioUrl!!)
-                            if (dl != null && LksCallerTuneManager.isValidAudioFile(dl) && cachedUrlFile != null) {
-                                dl.copyTo(cachedUrlFile, overwrite = true)
-                                try { dl.delete() } catch (_: Exception) {}
-                                withContext(Dispatchers.Main) {
-                                    if (audioPhase.isRinging) {
-                                        prepareCallerTune(context, null, audioUrl, title, startMs)
-                                    }
-                                }
-                                return@launch
-                            } else {
-                                try { dl?.delete() } catch (_: Exception) {}
+                        try { tempFile?.delete() } catch (_: Exception) {}
+                        if (bindAudioUrlOrCache()) {
+                            Log.w(TAG, "Base64 caller tune missing or corrupted; using URL/cache fallback: $audioUrl")
+                        } else {
+                            synchronized(this@CallSoundEffectsManager) {
+                                if (callerTunePrepareGeneration == gen) stopCallerTune()
                             }
-                        } catch (_: Exception) {}
-                        withContext(Dispatchers.Main) {
-                            if (audioPhase.isRinging) startRingbackTone(context)
+                            try { player.release() } catch (_: Exception) {}
+                            return@launch
                         }
                     }
-                } else if (wasRinging && audioPhase != OutgoingAudioPhase.ANSWERED) {
-                    startRingbackTone(context)
+                } else if (!bindAudioUrlOrCache()) {
+                    synchronized(this@CallSoundEffectsManager) {
+                        if (callerTunePrepareGeneration == gen) stopCallerTune()
+                    }
+                    try { player.release() } catch (_: Exception) {}
+                    return@launch
                 }
-                true
-            }
 
-            player.prepareAsync()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to prepare caller tune: ${e.message}", e)
-            stopCallerTune()
+                synchronized(this@CallSoundEffectsManager) {
+                    if (callerTunePrepareGeneration != gen || audioPhase == OutgoingAudioPhase.ANSWERED) {
+                        try { player.release() } catch (_: Exception) {}
+                        return@launch
+                    }
+                    val tuneInfo = PendingTune(audioBase64, audioUrl, title, startMs, isBase64Playing)
+                    callerTuneState = CallerTuneLoadState.Preparing(tuneInfo, player)
+
+                    player.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setLegacyStreamType(AudioManager.STREAM_VOICE_CALL)
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    player.isLooping = true
+
+                    player.setOnPreparedListener { mp ->
+                        synchronized(this@CallSoundEffectsManager) {
+                            val current = callerTuneState
+                            if (callerTunePrepareGeneration == gen && current is CallerTuneLoadState.Preparing && current.player == mp) {
+                                callerTuneState = CallerTuneLoadState.Prepared(current.tune, mp)
+                                Log.i(TAG, "🎵 Caller Tune prepared in memory: $title (audioPhase=$audioPhase)")
+                                if (audioPhase.isRinging) {
+                                    startPreparedCallerTune(mp, current.tune, appCtx)
+                                }
+                            } else {
+                                try { mp.release() } catch (_: Exception) {}
+                            }
+                        }
+                    }
+
+                    player.setOnErrorListener { _, what, extra ->
+                        Log.w(TAG, "Caller tune prepare error ($what, $extra) [isBase64=$isBase64Playing, isStreaming=$isStreamingUrl]")
+                        val wasRinging = audioPhase.isRinging
+                        stopCallerTune()
+                        if (isBase64Playing && validUrl) {
+                            Log.i(TAG, "Retrying caller tune playback via URL/cache fallback: $audioUrl")
+                            if (wasRinging && audioPhase != OutgoingAudioPhase.ANSWERED) {
+                                audioPhase = OutgoingAudioPhase.RINGING_BUFFERING
+                            }
+                            prepareCallerTune(appCtx, null, audioUrl, title, startMs)
+                        } else if (isStreamingUrl && validUrl && audioPhase != OutgoingAudioPhase.ANSWERED) {
+                            if (wasRinging) {
+                                audioPhase = OutgoingAudioPhase.RINGING_BUFFERING
+                            }
+                            CoroutineScope(Dispatchers.IO).launch {
+                                try {
+                                    val dl = YouTubeSearchHelper.downloadSongToTempFile(appCtx, audioUrl!!)
+                                    if (dl != null && LksCallerTuneManager.isValidAudioFile(dl) && cachedUrlFile != null) {
+                                        dl.copyTo(cachedUrlFile, overwrite = true)
+                                        try { dl.delete() } catch (_: Exception) {}
+                                        withContext(Dispatchers.Main) {
+                                            if (audioPhase.isRinging) {
+                                                prepareCallerTune(appCtx, null, audioUrl, title, startMs)
+                                            }
+                                        }
+                                        return@launch
+                                    } else {
+                                        try { dl?.delete() } catch (_: Exception) {}
+                                    }
+                                } catch (_: Exception) {}
+                                withContext(Dispatchers.Main) {
+                                    if (audioPhase.isRinging) startRingbackTone(appCtx)
+                                }
+                            }
+                        } else if (wasRinging && audioPhase != OutgoingAudioPhase.ANSWERED) {
+                            startRingbackTone(appCtx)
+                        }
+                        true
+                    }
+
+                    player.prepareAsync()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to prepare caller tune in background: ${e.message}", e)
+                synchronized(this@CallSoundEffectsManager) {
+                    if (callerTunePrepareGeneration == gen) {
+                        val wasRinging = audioPhase.isRinging
+                        stopCallerTune()
+                        if (wasRinging && audioPhase != OutgoingAudioPhase.ANSWERED) {
+                            startRingbackTone(appCtx)
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -1,0 +1,250 @@
+12-04 12:29:05.724 16653 16653 W libc    : Access denied finding property "vendor.perf.ems.egg"
+12-04 12:29:05.852 16653 16653 I ImeTracker: com.subhojit.lksdialer.app:4f49af1e: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+12-04 12:29:05.864 16653 24838 D InputTransport: Input channel constructed: 'ClientS', fd=215
+12-04 12:29:05.903 16653 16653 D FirebaseManager: Presence updated: isOnline=true for +918927408840
+12-04 12:29:06.046 16653 16653 D FirebaseManager: Presence updated: isOnline=true for +918927408840
+12-04 12:29:06.157 16653 16664 I t.lksdialer.app: Background concurrent mark compact GC freed 13MB AllocSpace bytes, 44(11MB) LOS objects, 49% free, 24MB/48MB, paused 307us,4.113ms total 116.815ms
+12-04 12:29:06.343 16653 15624 D FirebaseManager: Synced contacts: 7 on LKS, 720 to invite (device contacts: 729)
+2026-12-04 12:29:09.120 [main] BREADCRUMB/CALL: Initiating AUDIO call to +919476288066 (Poco F1)
+12-04 12:29:09.164 16653 16653 D HeadsetButtonManager: Headset media button listener started successfully
+12-04 12:29:09.212 16653 20077 D WebRtcEngine: ⚡ REST PATCH succeeded in 89ms for call 8911b74d-b4f8-49a6-a545-f870995b4069 (fields=callId,callerNumber,callerName,calleeNumber,calleeName,callType,status,callerFcmToken,callerWebToken,calleeFcmToken,calleeWebToken,createdAt)
+12-04 12:29:09.226 16653 16653 I LksTelecomManager: Reported outgoing call to TelecomManager via placeCall: callId=8911b74d-b4f8-49a6-a545-f870995b4069 to Poco F1
+12-04 12:29:09.232 16653 16653 I SamsungVoiceFocus: Activating Samsung Voice Focus HAL parameters (isSpeaker=false)
+12-04 12:29:09.688 16653 16664 I t.lksdialer.app: Background concurrent mark compact GC freed 11MB AllocSpace bytes, 15(9544KB) LOS objects, 49% free, 20MB/41MB, paused 289us,5.962ms total 108.915ms
+2026-12-04 12:29:09.719 [main] BREADCRUMB/AUDIO_ROUTE: Switching route to: BLUETOOTH (Bluetooth (realme Buds Wireless 5 ANC))
+12-04 12:29:09.718 16653 16653 I AudioRouteManager: 🔊 Switching audio route to: BLUETOOTH (Bluetooth (realme Buds Wireless 5 ANC))
+12-04 12:29:10.422 16653 16653 D AudioRouteManager: setCommunicationDevice(BLUETOOTH): already active on hardware, skipping redundant binder call
+12-04 12:29:10.423 16653 16653 D CallSoundEffects: Stopping outgoing ringback tone
+12-04 12:29:10.424 16653 16653 I CallSoundEffects: Starting outgoing connecting tone (tuk... tuk...)
+12-04 12:29:10.426 16653 16653 V MediaPlayer-JNI: native_setup
+12-04 12:29:10.427 16653 16653 V MediaPlayerNative: constructor
+12-04 12:29:10.429 16653 16653 V MediaPlayerNative: setListener
+12-04 12:29:10.430 16653 16653 V MediaPlayer-JNI: get_session_id()
+12-04 12:29:10.450 16653 16653 D LksCallerTuneManager: Saved Base64 tune to cache file: /data/user/0/com.subhojit.lksdialer.app/cache/caller_tune_caller_playback_n1800986342.mp3 (419059 bytes)
+12-04 12:29:10.458 16653 21635 I AudioTrack: createTrack_l(0): AUDIO_OUTPUT_FLAG_FAST successful; frameCount 960 -> 960
+12-04 12:29:10.458 16653 16653 W MediaPlayer: Error setting data source via ContentResolver
+12-04 12:29:10.458 16653 16653 W MediaPlayer: java.io.FileNotFoundException: No content provider: https://aac.saavncdn.com/400/f39d9e316c3c5ba105d4753acc2ca9b8_160.mp4
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.net.Uri$$ExternalSyntheticBUOutline0.m$5(D8$$SyntheticClass:0)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.content.ContentResolver.openTypedAssetFileDescriptor(ContentResolver.java:2113)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.content.ContentResolver.openAssetFileDescriptor(ContentResolver.java:1925)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.content.ContentResolver.openAssetFileDescriptor(ContentResolver.java:1839)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.media.MediaPlayer.attemptDataSource(MediaPlayer.java:1207)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.media.MediaPlayer.setDataSource(MediaPlayer.java:1173)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.media.MediaPlayer.setDataSource(MediaPlayer.java:1197)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.util.CallSoundEffectsManager.prepareCallerTune$bindAudioUrlOrCache(CallSoundEffectsManager.kt:270)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.util.CallSoundEffectsManager.prepareCallerTune(CallSoundEffectsManager.kt:287)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.webrtc.WebRtcEngine.initiateCall(WebRtcEngine.kt:2185)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.MainActivity.onCreate$lambda$254$lambda$253$lambda$61$lambda$60(MainActivity.kt:1019)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.MainActivity.$r8$lambda$IM27PAfVrqYVzommP6DOLsW7rOw(MainActivity.kt:0)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.MainActivity$$ExternalSyntheticLambda57.invoke(D8$$SyntheticClass:0)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.ui.screens.recents.CallHistoryScreenKt$CallHistoryScreen$9$8$1$2$2$1.invoke(CallHistoryScreen.kt:1036)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.ui.screens.recents.CallHistoryScreenKt$CallHistoryScreen$9$8$1$2$2$1.invoke(CallHistoryScreen.kt:1031)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.example.ui.screens.recents.CallHistoryScreenKt$SwipeableCallLogItem$1$3$1$2$1.invokeSuspend(CallHistoryScreen.kt:1229)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at kotlin.coroutines.jvm.internal.BaseContinuationImpl.resumeWith(ContinuationImpl.kt:33)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at kotlinx.coroutines.internal.ScopeCoroutine.afterResume(Scopes.kt:35)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at kotlinx.coroutines.AbstractCoroutine.resumeWith(AbstractCoroutine.kt:101)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at kotlin.coroutines.jvm.internal.BaseContinuationImpl.resumeWith(ContinuationImpl.kt:46)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at kotlinx.coroutines.DispatchedTask.run(DispatchedTask.kt:100)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at androidx.compose.ui.platform.AndroidUiDispatcher.performTrampolineDispatch(AndroidUiDispatcher.android.kt:81)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at androidx.compose.ui.platform.AndroidUiDispatcher.access$performTrampolineDispatch(AndroidUiDispatcher.android.kt:41)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at androidx.compose.ui.platform.AndroidUiDispatcher$dispatchCallback$1.run(AndroidUiDispatcher.android.kt:57)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.os.Handler.handleCallback(Handler.java:1095)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.os.Handler.dispatchMessageImpl(Handler.java:135)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.os.Handler.dispatchMessage(Handler.java:125)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.os.Looper.loopOnce(Looper.java:321)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.os.Looper.loop(Looper.java:422)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at android.app.ActivityThread.main(ActivityThread.java:10616)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at java.lang.reflect.Method.invoke(Native Method)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:635)
+12-04 12:29:10.458 16653 16653 W MediaPlayer: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:982)
+12-04 12:29:10.458 16653 16653 V MediaHTTPService: MediaHTTPService(android.media.MediaHTTPService@8098b10): Cookies: null
+12-04 12:29:10.462 16653 21635 D AudioTrack: setVolume(0.316228, 0.316228) pid : 16653
+12-04 12:29:10.497 16653 16653 W CallSoundEffects: Base64 caller tune missing or corrupted; using URL/cache fallback: https://aac.saavncdn.com/400/f39d9e316c3c5ba105d4753acc2ca9b8_160.mp4
+12-04 12:29:10.505 16653 16653 V MediaPlayer-JNI: setParameter: key 1400
+12-04 12:29:10.505 16653 16653 V MediaPlayerNative: MediaPlayer::setParameter(1400)
+12-04 12:29:10.516 16653 16653 V MediaPlayer-JNI: setLooping: 1
+12-04 12:29:10.517 16653 16653 V MediaPlayerNative: MediaPlayer::setLooping
+12-04 12:29:10.518 16653 16653 V MediaPlayerNative: setVideoSurfaceTexture
+12-04 12:29:10.519 16653 16653 V MediaPlayerNative: prepareAsync
+12-04 12:29:10.520 16653 16653 V MediaPlayerNative: invoke 80
+12-04 12:29:10.520 16653 16653 I org.webrtc.Logging: JavaAudioDeviceModule: setSpeakerMute: false
+12-04 12:29:10.520 16653 16653 W org.webrtc.Logging: WebRtcAudioTrackExternal: setSpeakerMute(false)
+12-04 12:29:10.526 16653 16731 V MediaHTTPService: makeHTTPConnection: CookieHandler (java.net.CookieManager@fd8122f) exists.
+12-04 12:29:10.526 16653 16731 V MediaHTTPService: makeHTTPConnection(android.media.MediaHTTPService@8098b10): cookieHandler: java.net.CookieManager@fd8122f Cookies: null
+12-04 12:29:10.530 16653 16731 I MediaHTTPConnection: [0] - setReadTimeout and setConnectTimeout with 8000ms
+12-04 12:29:10.573 16653 16765 I org.webrtc.Logging: NetworkMonitor: Start monitoring with native observer -5476376661791881296 fieldTrialsString: 
+12-04 12:29:10.581 16653 16765 D ConnectivityManager: StackLog: [android.net.ConnectivityManager.sendRequestForNetwork(ConnectivityManager.java:4690)] [android.net.ConnectivityManager.sendRequestForNetwork(ConnectivityManager.java:4860)] [android.net.ConnectivityManager.sendRequestForNetwork(ConnectivityManager.java:4866)] [android.net.ConnectivityManager.requestNetwork(ConnectivityManager.java:5002)] [android.net.ConnectivityManager.requestNetwork(ConnectivityManager.java:4980)] [org.webrtc.NetworkMonitorAutoDetect$ConnectivityManagerDelegate.requestMobileNetwork(NetworkMonitorAutoDetect.java:477)] [org.webrtc.NetworkMonitorAutoDetect.<init>(NetworkMonitorAutoDetect.java:674)] [org.webrtc.NetworkMonitor$1.create(NetworkMonitor.java:50)] [org.webrtc.NetworkMonitor.createNetworkChangeDetector(NetworkMonitor.java:193)] [org.webrtc.NetworkMonitor.startMonitoring(NetworkMonitor.java:108)] [org.webrtc.NetworkMonitor.startMonitoring(NetworkMonitor.java:138)]
+12-04 12:29:10.588 16653 16765 D ConnectivityManager: StackLog: [android.net.ConnectivityManager.sendRequestForNetwork(ConnectivityManager.java:4690)] [android.net.ConnectivityManager.sendRequestForNetwork(ConnectivityManager.java:4860)] [android.net.ConnectivityManager.sendRequestForNetwork(ConnectivityManager.java:4866)] [android.net.ConnectivityManager.registerNetworkCallback(ConnectivityManager.java:5280)] [android.net.ConnectivityManager.registerNetworkCallback(ConnectivityManager.java:5250)] [org.webrtc.NetworkMonitorAutoDetect$ConnectivityManagerDelegate.registerNetworkCallback(NetworkMonitorAutoDetect.java:468)] [org.webrtc.NetworkMonitorAutoDetect.<init>(NetworkMonitorAutoDetect.java:681)] [org.webrtc.NetworkMonitor$1.create(NetworkMonitor.java:50)] [org.webrtc.NetworkMonitor.createNetworkChangeDetector(NetworkMonitor.java:193)] [org.webrtc.NetworkMonitor.startMonitoring(NetworkMonitor.java:108)] [org.webrtc.NetworkMonitor.startMonitoring(NetworkMonitor.java:138)]
+12-04 12:29:10.612 16653 16712 I org.webrtc.Logging: NetworkMonitorAutoDetect: Network handle: 475852099597 becomes available: 110
+12-04 12:29:10.618 16653 16712 I org.webrtc.Logging: NetworkMonitorAutoDetect: handle: 475852099597 capabilities changed: [ Transports: CELLULAR Capabilities: SUPL&XCAP&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED&NOT_ROAMING&FOREGROUND&NOT_CONGESTED&NOT_SUSPENDED&NOT_VCN_MANAGED&NOT_BANDWIDTH_CONSTRAINED LinkUpBandwidth>=16030Kbps LinkDnBandwidth>=16030Kbps Specifier: <TelephonyNetworkSpecifier [mSubId = 1]> SubscriptionIds: {1} UnderlyingNetworks: Null]
+12-04 12:29:10.628 16653 16712 I org.webrtc.Logging: NetworkMonitorAutoDetect: handle: 475852099597 link properties changed
+12-04 12:29:10.712 16653 16653 D HeadsetButtonManager: Headset media button listener started successfully
+12-04 12:29:10.851 16653 16653 D AudioRouteManager: Audio devices added, refreshing device list
+12-04 12:29:10.851 16653 16653 D AudioRouteManager: Audio hardware broadcast received: android.media.ACTION_SCO_AUDIO_STATE_UPDATED
+12-04 12:29:10.852 16653 16653 I AudioManager: dispatching onAudioFocusChange(-2) to android.media.AudioManager@3b8699acom.example.webrtc.AudioRouteManager$$ExternalSyntheticLambda1@51d3dbb
+12-04 12:29:10.853 16653 16653 D AudioRouteManager: AudioFocus changed: -2
+12-04 12:29:10.853 16653 16653 D AudioRouteManager: Suppressing auto-hold: audio focus granted only 993ms ago (startup transient)
+12-04 12:29:10.853 16653 16653 D AudioRouteManager: Audio hardware broadcast received: android.bluetooth.headset.profile.action.AUDIO_STATE_CHANGED
+12-04 12:29:10.853 16653 16653 D AudioRouteManager: Audio hardware broadcast received: android.bluetooth.headset.profile.action.AUDIO_STATE_CHANGED
+12-04 12:29:10.854 16653 21635 I ToneGenerator: startTone: try to start toneType 27 with volume=0.316228
+12-04 12:29:10.869 16653 15616 D WebRtcEngine: ⚡ REST PATCH succeeded in 133ms for call 8911b74d-b4f8-49a6-a545-f870995b4069 (fields=offerSdp)
+12-04 12:29:10.932 16653 16712 I org.webrtc.Logging: NetworkMonitorAutoDetect: handle: 475852099597 capabilities changed: [ Transports: CELLULAR Capabilities: SUPL&XCAP&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED&NOT_ROAMING&FOREGROUND&NOT_CONGESTED&NOT_SUSPENDED&NOT_VCN_MANAGED&NOT_BANDWIDTH_CONSTRAINED LinkUpBandwidth>=29773Kbps LinkDnBandwidth>=29773Kbps Specifier: <TelephonyNetworkSpecifier [mSubId = 1]> SubscriptionIds: {1} UnderlyingNetworks: Null]
+12-04 12:29:10.996 16653 16653 I WebRtcEngine: ⚡ Caller offerSdp successfully stored in Firestore for 8911b74d-b4f8-49a6-a545-f870995b4069
+12-04 12:29:10.999 16653 24838 I HWUI    : Davey! duration=1846ms; Flags=0, FrameTimelineVsyncId=2592893, IntendedVsync=12485177275752, Vsync=12486747730462, InputEventId=0, HandleInputStart=12486763796182, AnimationStart=12486763802913, PerformTraversalsStart=12486838259605, DrawStart=12486838383297, FrameDeadline=12485210552280, FrameStartTime=12486763221797, FrameInterval=16706965, WorkloadTarget=16666667, AnimationTime=12486747730462, SyncQueued=12486881395259, SyncStart=12486893134682, IssueDrawCommandsStart=12486894022374, SwapBuffers=12487017989105, FrameCompleted=12487036000297, DequeueBufferDuration=33500, QueueBufferDuration=386885, GpuCompleted=12487036000297, SwapBuffersCompleted=12487018497105, DisplayPresentTime=6404065266071, CommandSubmissionCompleted=12487017989105, 
+12-04 12:29:11.113 16653 16653 I TelecomFramework: LksConnectionService: createConnection, callManagerAccount: ComponentInfo{com.subhojit.lksdialer.app/com.example.services.LksConnectionService}, ***, UserHandle{0}, callId: TC@17_1, request: ConnectionRequest xxxxxxxxxxxxxxxxxxx <MASKED> isAdhocConf: N, isIncoming: false, isUnknown: false, isLegacyHandover: false, isHandover: false,  addSelfManaged: true: (SBC.oSC)->CS.crCo->H.CS.crCo->H.CS.crCo.pICR(csla/cast)@E-KvA
+12-04 12:29:11.113 16653 16653 D LksConnectionService: onCreateOutgoingConnection received by Telecom
+12-04 12:29:11.114 16653 21635 I ToneGenerator: startTone: try to start toneType 27 with volume=0.316228
+2026-12-04 12:29:11.188 [main] BREADCRUMB/AUDIO_ROUTE: Telecom route event: target=BLUETOOTH, current=BLUETOOTH, explicit=null
+12-04 12:29:11.173 16653 16653 I TelecomFramework: LksConnectionService: notifyCreateConnectionComplete TC@17_1: (...->CSW.hCCC)->CS.crCoC->H.CS.crCoC(csla/cast)@E-E-E-KvA
+12-04 12:29:11.180 16653 16653 I TelecomFramework: LksConnectionService: onAvailableCallEndpointsChanged TC@17_1: (...->CSW.hCCC->CARC.pM_UPDATE_SYSTEM_AUDIO_ROUTE)->CS.oACEC->H.CS.cASC(csla/cast/cast)@E-E-E-KvA
+12-04 12:29:11.180 16653 16653 I TelecomFramework: LksConnectionService: onCallEndpointChanged TC@17_1 [CallEndpoint Name: realme Buds Wireless 5 ANC, Type: BLUETOOTH, Identifier: e14fc813-6a59-474d-b9be-f9157c1b53ea]: (...->CSW.hCCC->CARC.pM_UPDATE_SYSTEM_AUDIO_ROUTE)->CS.oCEC->H.CS.cASC(csla/cast/cast)@E-E-E-KvA
+12-04 12:29:11.180 16653 16653 I TelecomFramework: LksConnectionService: onMuteStateChanged TC@17_1 false: (...->CSW.hCCC->CARC.pM_UPDATE_SYSTEM_AUDIO_ROUTE)->CS.oMSC->H.CS.cASC(csla/cast/cast)@E-E-E-KvA
+12-04 12:29:11.187 16653 16653 I TelecomFramework: LksConnectionService: onAudioStateChanged TC@17_1 [AudioState isMuted: false, route: BLUETOOTH, supportedRouteMask: EARPIECE, BLUETOOTH, SPEAKER, activeBluetoothDevice: [XX:XX:XX:XX:17:BA], supportedBluetoothDevices: [XX:XX:XX:XX:27:B7, XX:XX:XX:XX:17:BA]]: (...->CSW.hCCC->CARC.pM_UPDATE_SYSTEM_AUDIO_ROUTE)->CS.cASC->H.CS.cASC(csla/cast/cast)@E-E-E-KvA
+12-04 12:29:11.187 16653 16653 D LksCallConnection: Telecom onCallAudioStateChanged: route=2, isMuted=false
+12-04 12:29:11.187 16653 16653 D AudioRouteManager: Telecom onTelecomAudioRouteChanged: targetType=BLUETOOTH, current=BLUETOOTH, explicit=null
+12-04 12:29:11.228 16653 16653 I WebRtcEngine: ⚡ Dispatching fallback push to callee +919476288066 (type=incoming_call, cands=0)
+12-04 12:29:11.587 16653 16731 I MediaHTTPConnection: [0] - response code = 200
+12-04 12:29:11.603 16653 16731 W libbinder.Binder: Binder transaction to android.media.IMediaHTTPConnection, function: UNKNOWN_FUNCTION_NAME, code: 5, took 1072ms. Data bytes: 88 Reply bytes: 28 Flags: 16
+12-04 12:29:12.007 16653 16672 V MediaPlayerNative: message received msg=200, ext1=10973, ext2=0
+12-04 12:29:12.007 16653 16672 W MediaPlayerNative: info/warning (10973, 0)
+12-04 12:29:12.108 16653 16671 V MediaPlayerNative: message received msg=3, ext1=17, ext2=0
+12-04 12:29:12.108 16653 16671 V MediaPlayerNative: buffering 17
+12-04 12:29:12.122 16653 16731 V MediaPlayerNative: message received msg=1, ext1=0, ext2=0
+12-04 12:29:12.122 16653 16731 V MediaPlayerNative: MediaPlayer::notify() prepared
+12-04 12:29:12.148 16653 16653 V MediaPlayerNative: invoke 76
+12-04 12:29:12.150 16653 16653 I CallSoundEffects: 🎵 Caller Tune prepared in memory: Trending (audioPhase=CONNECTING)
+12-04 12:29:12.162 16653 20076 D WebRtcEngine: ⚡ Pre-warmed push HTTP/2 socket to Cloudflare Worker
+12-04 12:29:12.225 16653 16671 V MediaPlayerNative: message received msg=3, ext1=17, ext2=0
+12-04 12:29:12.225 16653 16671 V MediaPlayerNative: buffering 17
+12-04 12:29:12.254 16653 21635 I ToneGenerator: startTone: try to start toneType 27 with volume=0.316228
+12-04 12:29:12.281 16653 16766 I org.webrtc.Logging: WebRtcAudioRecordExternal: enableBuiltInAEC(true)
+12-04 12:29:12.281 16653 16766 I org.webrtc.Logging: WebRtcAudioEffectsExternal: setAEC(true)
+12-04 12:29:12.283 16653 16766 I org.webrtc.Logging: WebRtcAudioRecordExternal: enableBuiltInNS(true)
+12-04 12:29:12.284 16653 16766 I org.webrtc.Logging: WebRtcAudioEffectsExternal: setNS(true)
+12-04 12:29:12.304 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=host sdp=candidate:394140931 1 udp 2122063616 192.0.0.4 34369 typ host generation 0 ufrag ctSC network-id 7 network-cost 900
+12-04 12:29:12.308 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=host sdp=candidate:1453979304 1 udp 2121932544 127.0.0.1 41790 typ host generation 0 ufrag ctSC network-id 1
+12-04 12:29:12.315 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=host sdp=candidate:936001603 1 udp 2122262784 2409:40e1:c3:85f1:8000:: 54241 typ host generation 0 ufrag ctSC network-id 6 network-cost 900
+12-04 12:29:12.316 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=host sdp=candidate:242744545 1 udp 2122005760 ::1 42121 typ host generation 0 ufrag ctSC network-id 2
+12-04 12:29:12.318 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=host sdp=candidate:2818777660 1 tcp 1517952768 127.0.0.1 32939 typ host tcptype passive generation 0 ufrag ctSC network-id 1
+12-04 12:29:12.319 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=host sdp=candidate:3999883275 1 tcp 1518217472 2409:4121:473:a90a:8000:: 9 typ host tcptype active generation 0 ufrag ctSC network-id 3 network-cost 900
+12-04 12:29:12.321 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=host sdp=candidate:3643929160 1 tcp 1518151936 2409:4121:b:9596:8000:: 9 typ host tcptype active generation 0 ufrag ctSC network-id 4 network-cost 900
+12-04 12:29:12.323 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=host sdp=candidate:4041025653 1 tcp 1518025984 ::1 58771 typ host tcptype passive generation 0 ufrag ctSC network-id 2
+12-04 12:29:12.324 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=srflx sdp=candidate:2752357229 1 udp 1685855999 152.58.163.216 34369 typ srflx raddr 192.0.0.4 rport 34369 generation 0 ufrag ctSC network-id 7 network-cost 900
+12-04 12:29:12.332 16653 16767 I WebRtcEngine: ❄️ Local ICE candidate gathered: mid=0 idx=0 type=srflx sdp=candidate:4208157021 1 udp 1686055167 2409:40e1:c3:85f1:8000:: 54241 typ srflx raddr 2409:40e1:c3:85f1:8000:: rport 54241 generation 0 ufrag ctSC network-id 6 network-cost 900
+12-04 12:29:12.416 16653 15582 I WebRtcEngine: ⚡ Batched push of 2 caller TURN/SRFLX candidates to +919476288066
+12-04 12:29:12.417 16653 21635 I ToneGenerator: startTone: try to start toneType 27 with volume=0.316228
+12-04 12:29:12.461 16653 16875 I WebRtcEngine: ⚡ Dispatching in-band offer SDP push to callee +919476288066 (type=call_offer, cands=10)
+2026-12-04 12:29:12.494 [DefaultDispatcher-worker-15] E/FCM_PUSH: [PUSH_DELIVERY_FAILED] | type=incoming_call, callId=8911b74d-b4f8-49a6-a545-f870995b4069, http=200, ms=1264, attempt=1, androidStatus=NOT_FOUND, androidErrCode=UNREGISTERED, androidMsg=NotRegistered, webErr=, unregistered=true
+12-04 12:29:12.494 16653 15624 D WebRtcEngine: ⚡ Push HTTP 200 in 1264ms (type=incoming_call, callId=8911b74d-b4f8-49a6-a545-f870995b4069, attempt=1, androidOk=false, androidErr=NOT_FOUND, msgId=-)
+12-04 12:29:12.495 16653 15624 W WebRtcEngine: Push token stale/unregistered for +919476288066; evicting cache
+12-04 12:29:12.595 16653 16653 I CallSoundEffects: Call transitioned to RINGING
+12-04 12:29:12.595 16653 16653 D CallSoundEffects: Stopping outgoing connecting tone
+12-04 12:29:12.595 16653 16653 D CallSoundEffects: Stopping outgoing ringback tone
+12-04 12:29:12.595 16653 16653 V MediaPlayerNative: getVideoWidth
+12-04 12:29:12.595 16653 16653 V MediaPlayer-JNI: getVideoWidth: 0
+12-04 12:29:12.595 16653 16653 D MediaPlayer: No video
+12-04 12:29:12.597 16653 16653 V MediaPlayer-JNI: start
+12-04 12:29:12.597 16653 16653 V MediaPlayerNative: start
+12-04 12:29:12.598 16653 16653 I CallSoundEffects: 🎵 Outgoing Caller Tune playing INSTANTLY: Trending (startMs=0)
+12-04 12:29:12.614 16653 20075 D WebRtcEngine: ⚡ REST PATCH succeeded in 201ms for call 8911b74d-b4f8-49a6-a545-f870995b4069 (fields=callerCandidates)
+12-04 12:29:12.637 16653 15763 D WebRtcEngine: ⚡ REST PATCH succeeded in 175ms for call 8911b74d-b4f8-49a6-a545-f870995b4069 (fields=offerSdp,callerCandidates)
+12-04 12:29:12.905 16653 16664 I t.lksdialer.app: Background concurrent mark compact GC freed 9352KB AllocSpace bytes, 54(15MB) LOS objects, 49% free, 20MB/41MB, paused 25.840ms,20.458ms total 416.075ms
+12-04 12:29:12.949 16653 16875 D WebRtcEngine: 🛡️ Skipping obsolete push (type=incoming_call, callId=8911b74d-b4f8-49a6-a545-f870995b4069, attempt=2)
+2026-12-04 12:29:12.976 [DefaultDispatcher-worker-9] E/FCM_PUSH: [PUSH_DELIVERY_FAILED] | type=call_candidates, callId=8911b74d-b4f8-49a6-a545-f870995b4069, http=200, ms=547, attempt=1, androidStatus=NOT_FOUND, androidErrCode=UNREGISTERED, androidMsg=NotRegistered, webErr=, unregistered=true
+12-04 12:29:12.975 16653 15582 D WebRtcEngine: ⚡ Push HTTP 200 in 547ms (type=call_candidates, callId=8911b74d-b4f8-49a6-a545-f870995b4069, attempt=1, androidOk=false, androidErr=NOT_FOUND, msgId=-)
+12-04 12:29:12.977 16653 15582 W WebRtcEngine: Push token stale/unregistered for +919476288066; evicting cache
+12-04 12:29:13.170 16653 16653 V MediaPlayer-JNI: stop
+12-04 12:29:13.170 16653 16653 V MediaPlayerNative: stop
+12-04 12:29:13.171 16653 24838 V MediaPlayerNative: message received msg=8, ext1=0, ext2=0
+12-04 12:29:13.206 16653 16653 V MediaPlayer: resetDrmState:  mDrmInfo=null mDrmProvisioningThread=null mPrepareDrmInProgress=false mActiveDrmScheme=false
+12-04 12:29:13.207 16653 16653 V MediaPlayer: cleanDrmObj: mDrmObj=null mDrmSessionId=null
+12-04 12:29:13.207 16653 16653 V MediaPlayer-JNI: release
+12-04 12:29:13.207 16653 16653 V MediaPlayerNative: setListener
+12-04 12:29:13.207 16653 16653 V MediaPlayerNative: disconnect
+12-04 12:29:13.213 16653 24838 V MediaPlayerNative: notify(8, 0, 0) callback on disconnected mediaplayer
+12-04 12:29:13.214 16653 24838 V MediaPlayerNative: message received msg=3, ext1=100, ext2=0
+12-04 12:29:13.214 16653 24838 V MediaPlayerNative: notify(3, 100, 0) callback on disconnected mediaplayer
+2026-12-04 12:29:13.300 [DefaultDispatcher-worker-19] E/FCM_PUSH: [PUSH_DELIVERY_FAILED] | type=call_offer, callId=8911b74d-b4f8-49a6-a545-f870995b4069, http=200, ms=827, attempt=1, androidStatus=NOT_FOUND, androidErrCode=UNREGISTERED, androidMsg=NotRegistered, webErr=, unregistered=true
+12-04 12:29:13.300 16653 16774 D WebRtcEngine: ⚡ Push HTTP 200 in 827ms (type=call_offer, callId=8911b74d-b4f8-49a6-a545-f870995b4069, attempt=1, androidOk=false, androidErr=NOT_FOUND, msgId=-)
+12-04 12:29:13.302 16653 16774 W WebRtcEngine: Push token stale/unregistered for +919476288066; evicting cache
+12-04 12:29:13.310 16653 16653 V MediaPlayerNative: destructor
+12-04 12:29:13.310 16653 16653 V MediaPlayerNative: disconnect
+12-04 12:29:13.311 16653 16653 D CallSoundEffects: Stopping outgoing ringback tone
+12-04 12:29:13.313 16653 16653 I org.webrtc.Logging: JavaAudioDeviceModule: setSpeakerMute: false
+12-04 12:29:13.313 16653 16653 W org.webrtc.Logging: WebRtcAudioTrackExternal: setSpeakerMute(false)
+12-04 12:29:13.313 16653 16653 I org.webrtc.Logging: JavaAudioDeviceModule: setMicrophoneMute: false
+12-04 12:29:13.313 16653 16653 W org.webrtc.Logging: WebRtcAudioRecordExternal: setMicrophoneMute(false)
+12-04 12:29:13.328 16653 16653 I WebRtcEngine: 🔊 Unmuted remote AudioTrack: 640a0636-867f-4259-8eb1-567605229bb0 to volume 1.0
+12-04 12:29:13.330 16653 16653 D LksConnectionService: Telecom Connection set to ACTIVE
+12-04 12:29:13.331 16653 16653 D ConnectivityManager: StackLog: [android.net.ConnectivityManager.sendRequestForNetwork(ConnectivityManager.java:4690)] [android.net.ConnectivityManager.sendRequestForNetwork(ConnectivityManager.java:4860)] [android.net.ConnectivityManager.registerDefaultNetworkCallbackForUid(ConnectivityManager.java:5419)] [android.net.ConnectivityManager.registerDefaultNetworkCallback(ConnectivityManager.java:5387)] [android.net.ConnectivityManager.registerDefaultNetworkCallback(ConnectivityManager.java:5361)] [com.example.webrtc.WebRtcEngine.registerNetworkHandoffCallback(WebRtcEngine.kt:1939)] [com.example.webrtc.WebRtcEngine.handleCallDocumentUpdate(WebRtcEngine.kt:4455)] [com.example.webrtc.WebRtcEngine.access$handleCallDocumentUpdate(WebRtcEngine.kt:27)] [com.example.webrtc.WebRtcEngine$listenToActiveCall$2$2.invokeSuspend(WebRtcEngine.kt:4218)] [kotlin.coroutines.jvm.internal.BaseContinuationImpl.resumeWith(ContinuationImpl.kt:33)] [kotlinx.coroutines.DispatchedTask.run(DispatchedTask.kt:100)]
+12-04 12:29:13.332 16653 16653 D WebRtcEngine: Network handoff callback registered
+12-04 12:29:13.332 16653 16653 D CallSoundEffects: Stopping outgoing ringback tone
+12-04 12:29:13.359 16653 16766 I org.webrtc.Logging: WebRtcAudioRecordExternal: enableBuiltInAEC(true)
+12-04 12:29:13.359 16653 16766 I org.webrtc.Logging: WebRtcAudioEffectsExternal: setAEC(true)
+12-04 12:29:13.359 16653 16766 I org.webrtc.Logging: WebRtcAudioRecordExternal: enableBuiltInNS(true)
+12-04 12:29:13.359 16653 16766 I org.webrtc.Logging: WebRtcAudioEffectsExternal: setNS(true)
+12-04 12:29:13.360 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: initPlayout(sampleRate=48000, channels=1, bufferSizeFactor=1.0)
+12-04 12:29:13.360 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: byteBuffer.capacity: 960
+12-04 12:29:13.368 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: minBufferSizeInBytes: 7680
+12-04 12:29:13.368 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: createAudioTrackBeforeOreo
+12-04 12:29:13.373 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: nativeOutputSampleRate: 48000
+12-04 12:29:13.411 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: AudioTrack: session ID: 5049, channels: 1, sample rate: 48000, max gain: 1.0
+12-04 12:29:13.411 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: AudioTrack: buffer size in frames: 3840
+12-04 12:29:13.411 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: AudioTrack: buffer capacity in frames: 3840
+12-04 12:29:13.411 16653 16766 I org.webrtc.Logging: VolumeLogger: start@[name=worker_thread - 16766, id=131]
+12-04 12:29:13.413 16653 16766 I org.webrtc.Logging: VolumeLogger: audio mode is: MODE_IN_COMMUNICATION
+12-04 12:29:13.414 16653 16766 I org.webrtc.Logging: WebRtcAudioTrackExternal: startPlayout
+12-04 12:29:13.421 16653 19077 I org.webrtc.Logging: VolumeLogger: VOICE_CALL stream volume: 14 (max=15)
+12-04 12:29:13.488 16653 19088 I org.webrtc.Logging: WebRtcAudioTrackExternal: AudioTrackThread@[name=AudioTrackJavaThread, id=372]
+12-04 12:29:13.488 16653 19088 I org.webrtc.Logging: WebRtcAudioTrackExternal: doAudioTrackStateCallback: 0
+12-04 12:29:13.488 16653 19088 I WebRtcEngine: WebRTC AudioTrack started - reasserting route & injecting recording tap
+12-04 12:29:13.489 16653 16767 D WebRtcEngine: onIceConnectionChange: CHECKING (callId=8911b74d-b4f8-49a6-a545-f870995b4069)
+12-04 12:29:13.506 16653 16767 I WebRtcEngine: Remote AudioTrack from stream: 640a0636-867f-4259-8eb1-567605229bb0, enabled=true
+12-04 12:29:13.506 16653 16767 I WebRtcEngine: Remote answer SDP set successfully
+12-04 12:29:13.507 16653 16767 I org.webrtc.Logging: JavaAudioDeviceModule: setSpeakerMute: false
+12-04 12:29:13.507 16653 16767 W org.webrtc.Logging: WebRtcAudioTrackExternal: setSpeakerMute(false)
+12-04 12:29:13.507 16653 16767 I org.webrtc.Logging: JavaAudioDeviceModule: setMicrophoneMute: false
+12-04 12:29:13.507 16653 16767 W org.webrtc.Logging: WebRtcAudioRecordExternal: setMicrophoneMute(false)
+12-04 12:29:13.553 16653 16653 I org.webrtc.Logging: JavaAudioDeviceModule: setSpeakerMute: false
+12-04 12:29:13.553 16653 16653 W org.webrtc.Logging: WebRtcAudioTrackExternal: setSpeakerMute(false)
+12-04 12:29:13.553 16653 16653 I org.webrtc.Logging: JavaAudioDeviceModule: setMicrophoneMute: false
+12-04 12:29:13.553 16653 16653 W org.webrtc.Logging: WebRtcAudioRecordExternal: setMicrophoneMute(false)
+12-04 12:29:13.556 16653 16653 D LksConnectionService: Telecom Connection set to ACTIVE
+12-04 12:29:13.558 16653 16653 I WebRtcEngine: ❄️ Added remote candidate directly: mid=0 sdp=candidate:1072064828 1 udp 2122260223 192.168.1.2 37936 typ host generation 0 ufrag B8HQ network-id 3 network-cost 10
+12-04 12:29:13.560 16653 16653 I WebRtcEngine: ❄️ Added remote candidate directly: mid=0 sdp=candidate:2735985210 1 udp 2122129151 127.0.0.1 48766 typ host generation 0 ufrag B8HQ network-id 1
+12-04 12:29:13.560 16653 16767 D WebRtcEngine: onConnectionChange: CONNECTING (callId=8911b74d-b4f8-49a6-a545-f870995b4069)
+12-04 12:29:13.560 16653 16653 I WebRtcEngine: ❄️ Added remote candidate directly: mid=0 sdp=candidate:357927431 1 udp 2122202367 ::1 37761 typ host generation 0 ufrag B8HQ network-id 2
+12-04 12:29:13.561 16653 16653 I WebRtcEngine: ❄️ Added remote candidate directly: mid=0 sdp=candidate:1699109225 1 udp 1686052607 202.142.91.49 64593 typ srflx raddr 192.168.1.2 rport 37936 generation 0 ufrag B8HQ network-id 3 network-cost 10
+12-04 12:29:13.562 16653 16653 I WebRtcEngine: ❄️ Added remote candidate directly: mid=0 sdp=candidate:1699109225 1 udp 1686052607 202.142.91.49 1355 typ srflx raddr 192.168.1.2 rport 37936 generation 0 ufrag B8HQ network-id 3 network-cost 10
+12-04 12:29:13.564 16653 16653 I WebRtcEngine: ❄️ Added remote candidate directly: mid=0 sdp=candidate:3722195106 1 tcp 1518149375 127.0.0.1 46441 typ host tcptype passive generation 0 ufrag B8HQ network-id 1
+12-04 12:29:13.566 16653 16653 I WebRtcEngine: ❄️ Added remote candidate directly: mid=0 sdp=candidate:1805281439 1 tcp 1518222591 ::1 43739 typ host tcptype passive generation 0 ufrag B8HQ network-id 2
+12-04 12:29:13.567 16653 16653 I WebRtcEngine: ❄️ Added remote candidate directly: mid=0 sdp=candidate:1699109225 1 udp 1686052607 202.142.91.49 33571 typ srflx raddr 192.168.1.2 rport 37936 generation 0 ufrag B8HQ network-id 3 network-cost 10
+12-04 12:29:13.721 16653 16653 D FirebaseManager: Call started log written to Firestore: callId=8911b74d-b4f8-49a6-a545-f870995b4069 logId=61da24f7-fbe3-4e23-8ae3-b8c2467256ce
+12-04 12:29:13.724 16653 16653 I WebRtcEngine: Remote AudioTrack enabled=true: 640a0636-867f-4259-8eb1-567605229bb0
+12-04 12:29:13.753 16653 16875 D WebRtcEngine: 🛡️ Skipping obsolete push (type=call_offer, callId=8911b74d-b4f8-49a6-a545-f870995b4069, attempt=2)
+2026-12-04 12:29:13.782 [DefaultDispatcher-worker-14] EVENT/WEBRTC_ICE: TURN_SERVERS_REFRESHED | totalPools=4
+12-04 12:29:13.792 16653 16653 D WebRtcEngine: 🛡️ Cached refreshed ICE servers (4) for next call; preserved active mid-call TURN port allocations
+12-04 12:29:14.046 16653 18149 W WebRtcEngine: REST GET parse error for 8911b74d-b4f8-49a6-a545-f870995b4069: stream was reset: CANCEL
+12-04 12:29:14.493 16653 16664 I t.lksdialer.app: Background concurrent mark compact GC freed 8864KB AllocSpace bytes, 38(9040KB) LOS objects, 49% free, 19MB/39MB, paused 3.432ms,5.536ms total 85.403ms
+12-04 12:29:14.497 16653 16666 V MediaPlayer-JNI: native_finalize
+12-04 12:29:14.498 16653 16666 V MediaPlayer-JNI: release
+12-04 12:29:15.651 16653 16664 I t.lksdialer.app: NativeAlloc concurrent mark compact GC freed 10096KB AllocSpace bytes, 17(7436KB) LOS objects, 49% free, 24MB/48MB, paused 2.362ms,3.350ms total 141.860ms
+12-04 12:29:15.774 16653 16875 D FirebaseManager: Synced contacts: 7 on LKS, 720 to invite (device contacts: 729)
+12-04 12:29:15.952 16653 16712 I org.webrtc.Logging: NetworkMonitorAutoDetect: handle: 475852099597 capabilities changed: [ Transports: CELLULAR Capabilities: SUPL&XCAP&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED&NOT_ROAMING&FOREGROUND&NOT_CONGESTED&NOT_SUSPENDED&NOT_VCN_MANAGED&NOT_BANDWIDTH_CONSTRAINED LinkUpBandwidth>=19236Kbps LinkDnBandwidth>=19236Kbps Specifier: <TelephonyNetworkSpecifier [mSubId = 1]> SubscriptionIds: {1} UnderlyingNetworks: Null]
+12-04 12:29:16.748 16653 15620 D FirebaseManager: Synced contacts: 7 on LKS, 720 to invite (device contacts: 729)
+12-04 12:29:17.597 16653 15620 D FirebaseManager: Synced contacts: 7 on LKS, 720 to invite (device contacts: 729)
+2026-12-04 12:29:18.144 [Firebase-Messaging-Intent-Handle] BREADCRUMB/FCM: Push received: type=call_answered, callId=8911b74d-b4f8-49a6-a545-f870995b4069, offerLen=0, answerLen=1258, cands=3
+2026-12-04 12:29:18.145 [Firebase-Messaging-Intent-Handle] EVENT/CALL_ENGINE: CALL_ANSWERED_PUSH_RECEIVED | callId=8911b74d-b4f8-49a6-a545-f870995b4069, hasInBandAnswerSdp=true
+12-04 12:29:18.143 16653 19312 D FCM     : Message received from: 397514094733
+12-04 12:29:18.144 16653 19312 D FCM     : Push received: type=call_answered, callId=8911b74d-b4f8-49a6-a545-f870995b4069, from=+919476288066, offerLen=0, answerLen=1258, cands=3, keys=[callId, reason, messageText, callerNumber, callerWebToken, callerProfilePic, callerTuneStartMs, groupId, messageId, mediaType, callerTuneUrl, type, callerFcmToken, callType, callerName, answerSdp, candidates, createdAt, groupName, senderName, offerSdp, callerTuneTitle]
+12-04 12:29:18.144 16653 19312 I FCM     : Received call_answered push notification for callId: 8911b74d-b4f8-49a6-a545-f870995b4069 (hasPushAnswer=true)
+12-04 12:29:18.144 16653 19312 D CallSoundEffects: Stopping outgoing ringback tone
+12-04 12:29:18.144 16653 19312 I WebRtcEngine: ⚡ High-priority FCM answer push received from callee for call 8911b74d-b4f8-49a6-a545-f870995b4069 (hasPushAnswer=true, hasCandidates=true)
+12-04 12:29:18.145 16653 19312 D CallSoundEffects: Stopping outgoing ringback tone
+12-04 12:29:18.145 16653 19312 I WebRtcEngine: ⚡ Ingesting in-band push ICE candidates: 0|0|candidate:1072064828 1 udp 2122260223 192.168.1.2 37936 typ host generation 0 ufrag B8HQ network-id 3 network-cost 10;;;0|0|candidate:2735985210 1 udp 2122129151 127.0.0.1 48766 typ host generation 0 ufrag B8HQ network-id 1;;;0|0|candidate:357927431 1 udp 2122202367 ::1 37761 typ host generation 0 ufrag B8HQ network-id 2
+12-04 12:29:19.377 16653 16664 I t.lksdialer.app: NativeAlloc concurrent mark compact GC freed 11MB AllocSpace bytes, 20(9608KB) LOS objects, 48% free, 25MB/49MB, paused 501us,3.375ms total 140.629ms
+12-04 12:29:19.419 16653 18149 W WebRtcEngine: REST GET parse error for 8911b74d-b4f8-49a6-a545-f870995b4069: stream was reset: CANCEL
+12-04 12:29:19.432 16653 20075 D FirebaseManager: Synced contacts: 7 on LKS, 720 to invite (device contacts: 729)
+12-04 12:29:22.471 16653 16653 D ShakeDetector: Shake detected! count=1, gForce=2.8158264
+12-04 12:29:23.911 16653 16653 D ShakeDetector: Shake detected! count=2, gForce=3.1167395
+2026-12-04 12:29:23.918 [main] I/ShakeDetector: 🔔 Physical shake event triggered by user (gForce=3.1167395)

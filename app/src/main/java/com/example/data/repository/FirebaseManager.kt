@@ -182,14 +182,30 @@ class FirebaseManager private constructor(private val context: Context) {
                 
                 // Update current user if it was updated remotely, while strictly preserving local E2EE publicKey
                 _currentUser.value?.let { current ->
+                    val myDocSnap = snapshot.documents.find {
+                        (it.getString("phoneNumber") ?: it.id) == current.phoneNumber
+                    }
+                    val remoteInvalidatedToken = myDocSnap?.getString("invalidatedFcmToken") ?: ""
+                    val remoteInvalidatedAt = myDocSnap?.getLong("fcmTokenInvalidatedAt") ?: 0L
                     users.find { it.phoneNumber == current.phoneNumber }?.let { updated ->
+                        val localFcm = prefs.getString("fcm_token", "") ?: current.fcmToken
+                        val isLocalTokenFlaggedInvalid = (remoteInvalidatedToken.isNotBlank() && remoteInvalidatedToken == localFcm) ||
+                            (updated.fcmToken.isBlank() && remoteInvalidatedAt > 0L)
+                        if (isLocalTokenFlaggedInvalid) {
+                            Log.w(TAG, "⚡ Detected UNREGISTERED FCM token flag on remote user doc — triggering forceRefreshFcmToken()")
+                            forceRefreshFcmToken(reason = "remote_unregistered_flag")
+                        } else if (updated.fcmToken.isBlank() && localFcm.isNotBlank()) {
+                            // Remote token was cleared without an invalidation flag — re-verify or refresh
+                            fetchAndUpdateFcmToken()
+                        }
+                        val preservedFcm = if (updated.fcmToken.isNotBlank()) updated.fcmToken else localFcm
                         val localPublicKey = try {
                             com.example.data.crypto.ChatCryptoManager.getInstance(context).getMyPublicKeyBase64()
                         } catch (_: Exception) {
                             current.publicKey
                         }
                         if (localPublicKey.isNotBlank() && updated.publicKey != localPublicKey) {
-                            _currentUser.value = updated.copy(publicKey = localPublicKey)
+                            _currentUser.value = updated.copy(publicKey = localPublicKey, fcmToken = preservedFcm)
                             syncChatPublicKey(localPublicKey)
                             com.example.util.logging.LksLogger.selfHealEvent(
                                 subsystem = "CHAT_E2EE",
@@ -197,7 +213,7 @@ class FirebaseManager private constructor(private val context: Context) {
                                 details = mapOf("hadRemoteKey" to updated.publicKey.isNotBlank())
                             )
                         } else {
-                            _currentUser.value = updated
+                            _currentUser.value = updated.copy(fcmToken = preservedFcm)
                         }
                         syncCallerTuneToLocal(updated)
                     }
@@ -1211,7 +1227,11 @@ class FirebaseManager private constructor(private val context: Context) {
         val phone = current?.phoneNumber ?: prefs.getString("user_phone", null) ?: return
         if (_isFirebaseConfigured.value && phone.isNotBlank()) {
             val db = FirebaseFirestore.getInstance()
-            val tokenData = mapOf("fcmToken" to token, "lastSeen" to System.currentTimeMillis())
+            val tokenData = mapOf(
+                "fcmToken" to token,
+                "invalidatedFcmToken" to "",
+                "lastSeen" to System.currentTimeMillis()
+            )
             db.collection("users")
                 .document(phone)
                 .set(tokenData, com.google.firebase.firestore.SetOptions.merge())
@@ -1231,9 +1251,75 @@ class FirebaseManager private constructor(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var lastForceFcmRefreshAtMs: Long = 0L
+
+    /**
+     * Force-rotates a stale or UNREGISTERED FCM registration token by calling
+     * `FirebaseMessaging.getInstance().deleteToken()` followed by `.token`,
+     * ensuring the device immediately mints and uploads a brand-new working token.
+     */
+    fun forceRefreshFcmToken(reason: String = "manual") {
+        val now = System.currentTimeMillis()
+        if (now - lastForceFcmRefreshAtMs < 20_000L) return
+        lastForceFcmRefreshAtMs = now
+        try {
+            val messaging = FirebaseMessaging.getInstance()
+            messaging.deleteToken().addOnCompleteListener {
+                prefs.edit().remove("fcm_token").apply()
+                messaging.token.addOnSuccessListener { freshToken ->
+                    if (!freshToken.isNullOrBlank()) {
+                        prefs.edit().putLong("fcm_token_rotated_at", System.currentTimeMillis()).apply()
+                        updateFcmToken(freshToken)
+                        com.example.util.logging.LksLogger.selfHealEvent(
+                            subsystem = "FCM_PUSH",
+                            actionName = "FCM_TOKEN_FORCE_ROTATED",
+                            details = mapOf("reason" to reason)
+                        )
+                        Log.i(TAG, "⚡ Force-rotated fresh FCM registration token ($reason)")
+                    }
+                }.addOnFailureListener { e ->
+                    Log.w(TAG, "Failed to mint new FCM token after deleteToken ($reason): ${e.message}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error during forceRefreshFcmToken ($reason): ${e.message}")
+        }
+    }
+
     fun fetchAndUpdateFcmToken() {
         if (_currentUser.value == null) return
         try {
+            val phone = _currentUser.value?.phoneNumber ?: prefs.getString("user_phone", null) ?: ""
+            val localToken = prefs.getString("fcm_token", "") ?: ""
+            val lastRotatedAt = prefs.getLong("fcm_token_rotated_at", 0L)
+            val now = System.currentTimeMillis()
+            // If this installation has never force-rotated its cached token (or it's older than 7 days),
+            // verify against Firestore whether a peer flagged it as UNREGISTERED, and proactively rotate if needed.
+            if (phone.isNotBlank() && _isFirebaseConfigured.value) {
+                FirebaseFirestore.getInstance().collection("users").document(phone).get()
+                    .addOnSuccessListener { doc ->
+                        val invalidatedToken = doc.getString("invalidatedFcmToken") ?: ""
+                        val remoteToken = doc.getString("fcmToken") ?: ""
+                        val invalidatedAt = doc.getLong("fcmTokenInvalidatedAt") ?: 0L
+                        if ((invalidatedToken.isNotBlank() && invalidatedToken == localToken) ||
+                            (remoteToken.isBlank() && invalidatedAt > 0L) ||
+                            (lastRotatedAt == 0L && localToken.isNotBlank())
+                        ) {
+                            forceRefreshFcmToken(reason = "startup_unregistered_heal")
+                        } else {
+                            FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
+                                updateFcmToken(token)
+                            }
+                        }
+                    }
+                    .addOnFailureListener {
+                        FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
+                            updateFcmToken(token)
+                        }
+                    }
+                return
+            }
             FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
                 updateFcmToken(token)
             }

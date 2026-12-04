@@ -231,8 +231,28 @@ internal class CallPushSender(
                                         autoUploadToCloud = false
                                     )
                                     if (outcome.shouldEvictToken) {
-                                        Log.w("WebRtcEngine", "Push token stale/unregistered for $calleeNumber; evicting cache")
+                                        Log.w("WebRtcEngine", "Push token stale/unregistered for $calleeNumber; evicting cache and signaling peer to self-heal FCM token")
                                         for (v in distinctVariations) pushTokenCache.remove(v)
+                                        if (fcmToken.isNotBlank()) {
+                                            val invalidationPayload = mapOf(
+                                                "fcmToken" to "",
+                                                "invalidatedFcmToken" to fcmToken,
+                                                "fcmTokenInvalidatedAt" to System.currentTimeMillis()
+                                            )
+                                            for (variant in distinctVariations.take(3)) {
+                                                if (variant.isNotBlank()) {
+                                                    try {
+                                                        firestore.collection("users").document(variant)
+                                                            .update(invalidationPayload)
+                                                    } catch (_: Exception) {}
+                                                }
+                                            }
+                                            LksLogger.selfHealEvent(
+                                                subsystem = "FCM_PUSH",
+                                                actionName = "PEER_UNREGISTERED_TOKEN_FLAGGED",
+                                                details = mapOf("callee" to calleeNumber, "type" to type)
+                                            )
+                                        }
                                     }
                                 }
                             }

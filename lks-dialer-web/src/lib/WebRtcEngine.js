@@ -9,20 +9,30 @@ import { formatAvatarUrl } from './ImageUtils';
 import { chatCryptoWeb } from './ChatCryptoWeb';
 import { numbersMatch } from './ChatRepositoryWeb';
 
+const BACKUP_TURN_SERVER = {
+  urls: [
+    'turn:a.relay.metered.ca:80',
+    'turn:a.relay.metered.ca:80?transport=tcp',
+    'turn:a.relay.metered.ca:443',
+    'turn:a.relay.metered.ca:443?transport=tcp',
+    'turns:a.relay.metered.ca:443?transport=tcp',
+    'turn:openrelay.metered.ca:80',
+    'turn:openrelay.metered.ca:80?transport=tcp',
+    'turn:openrelay.metered.ca:443',
+    'turn:openrelay.metered.ca:443?transport=tcp',
+    'turns:openrelay.metered.ca:443?transport=tcp'
+  ],
+  username: 'openrelayproject',
+  credential: 'openrelayproject'
+};
+
 const servers = {
   iceServers: [
     { urls: ['stun:stun.l.google.com:19302'] },
     { urls: ['stun:stun.cloudflare.com:3478'] },
-    {
-      urls: [
-        'turn:a.relay.metered.ca:80',
-        'turn:a.relay.metered.ca:443?transport=tcp'
-      ],
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
-    }
+    BACKUP_TURN_SERVER
   ],
-  iceCandidatePoolSize: 2,
+  iceCandidatePoolSize: 5,
 };
 
 export const PRESENCE_TIMEOUT_MS = 40000; // 40s timeout for presence staleness (matches Android)
@@ -104,15 +114,40 @@ class WebRtcEngine {
     this.fetchIceServers();
 
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-      navigator.serviceWorker.addEventListener('message', (event) => {
-        if (event.data?.type === 'CALL_ANSWERED') {
-          console.log("⚡ CALL_ANSWERED message received from ServiceWorker for call:", event.data.callId);
+      navigator.serviceWorker.addEventListener('message', async (event) => {
+        const msg = event.data;
+        if (!msg) return;
+        if (msg.type === 'CALL_ANSWERED') {
+          console.log("⚡ CALL_ANSWERED message received from ServiceWorker for call:", msg.callId);
           callSounds.stopRingbackTone();
+          this.callStatus = 'ANSWERED';
+          if (msg.answerSdp && this.peerConnection && !this.hasProcessedAnswer) {
+            try {
+              this.hasProcessedAnswer = true;
+              this.lastProcessedAnswerSdp = msg.answerSdp;
+              await this.peerConnection.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: msg.answerSdp }));
+            } catch (e) {
+              console.warn("SW answerSdp setRemoteDescription error:", e);
+            }
+          }
+          if (msg.candidates) {
+            this.ingestCompactCandidates(String(msg.candidates).split(';;;').filter(Boolean));
+          }
           if (this.remoteStream) {
             this.remoteStream.getAudioTracks().forEach(t => { t.enabled = true; });
           }
           if (this.onCallStateChange) {
-            this.onCallStateChange({ id: event.data.callId, status: 'ANSWERED' });
+            this.onCallStateChange({ id: msg.callId, status: 'ANSWERED', connectionStatusText: '' });
+          }
+        } else if (msg.type === 'CALL_CANDIDATES' && msg.candidates) {
+          if (!this.activeCallId || msg.callId === this.activeCallId) {
+            this.ingestCompactCandidates(String(msg.candidates).split(';;;').filter(Boolean));
+          }
+        } else if (msg.type === 'CALL_RINGING' && msg.callId === this.activeCallId && this.callStatus === 'CALLING') {
+          this.callStatus = 'RINGING';
+          callSounds.onCallRinging(null, msg.callerTuneUrl || '', Number(msg.callerTuneStartMs || 0));
+          if (this.onCallStateChange) {
+            this.onCallStateChange({ id: msg.callId, status: 'RINGING', connectionStatusText: 'Ringing...' });
           }
         }
       });
@@ -120,6 +155,11 @@ class WebRtcEngine {
   }
 
   async fetchIceServers() {
+    const cfExtras = [
+      "turn:turn.cloudflare.com:3478?transport=udp",
+      "turn:turn.cloudflare.com:3478?transport=tcp",
+      "turns:turn.cloudflare.com:443?transport=tcp"
+    ];
     try {
       const res = await fetch("https://lks-dialer-call-notifier.subhojit.workers.dev/turn-credentials", {
         headers: { "X-Worker-Secret": "LKS_DIALER_EsA2u7uNJMiE0ZhbtRUnzs7tkZPe4WvJ" }
@@ -127,31 +167,53 @@ class WebRtcEngine {
       if (res.ok) {
         const data = await res.json();
         if (data.iceServers && data.iceServers.length > 0) {
-          const cfExtras = [
-            "turn:turn.cloudflare.com:3478?transport=udp",
-            "turn:turn.cloudflare.com:80?transport=udp",
-            "turn:turn.cloudflare.com:3478?transport=tcp",
-            "turn:turn.cloudflare.com:80?transport=tcp",
-            "turns:turn.cloudflare.com:5349?transport=tcp",
-            "turns:turn.cloudflare.com:443?transport=tcp"
-          ];
-          const enriched = data.iceServers.map(s => {
-            const rawUrls = Array.isArray(s.urls) ? [...s.urls] : (s.urls ? [s.urls] : []);
-            if (s.username && s.credential && rawUrls.some(u => String(u).toLowerCase().includes("turn.cloudflare.com"))) {
-              for (const extra of cfExtras) {
-                if (!rawUrls.some(u => String(u).toLowerCase() === extra.toLowerCase())) {
-                  rawUrls.push(extra);
-                }
+          const enriched = data.iceServers
+            .filter(s => String(s.username || "").toLowerCase() !== "openrelayproject")
+            .map(s => {
+              const rawUrls = Array.isArray(s.urls) ? [...s.urls] : (s.urls ? [s.urls] : []);
+              if (s.username && s.credential && rawUrls.some(u => String(u).toLowerCase().includes("turn.cloudflare.com"))) {
+                const nonCf = rawUrls.filter(u => !String(u).toLowerCase().includes("turn.cloudflare.com"));
+                return { ...s, urls: [...nonCf, ...cfExtras] };
               }
-            }
-            return { ...s, urls: rawUrls };
-          });
-          this.iceServers = { iceServers: enriched, iceCandidatePoolSize: 10 };
-          console.log("✅ Web dynamic TURN servers loaded from Worker:", enriched.length);
+              return { ...s, urls: rawUrls };
+            });
+          const hasCfTurn = enriched.some(s =>
+            s.username && s.credential && Array.isArray(s.urls) &&
+            s.urls.some(u => String(u).toLowerCase().includes("turn.cloudflare.com"))
+          );
+          if (hasCfTurn) {
+            this.iceServers = { iceServers: enriched, iceCandidatePoolSize: 5 };
+            console.log("✅ Web dynamic Cloudflare TURN servers loaded from Worker:", enriched.length);
+            return;
+          }
         }
       }
     } catch (e) {
-      console.warn("Failed to fetch dynamic TURN from worker, using defaults:", e);
+      console.warn("Worker TURN fetch failed, trying direct Cloudflare Anycast TURN minting:", e);
+    }
+
+    try {
+      const cfRes = await fetch("https://speed.cloudflare.com/turn-creds");
+      if (cfRes.ok) {
+        const cfData = await cfRes.json();
+        if (cfData && cfData.username && cfData.credential) {
+          this.iceServers = {
+            iceServers: [
+              { urls: ["stun:stun.l.google.com:19302"] },
+              { urls: ["stun:stun.cloudflare.com:3478"] },
+              {
+                urls: cfExtras,
+                username: cfData.username,
+                credential: cfData.credential
+              }
+            ],
+            iceCandidatePoolSize: 5
+          };
+          console.log("⚡ Web auto-minted live Cloudflare Anycast TURN credentials");
+        }
+      }
+    } catch (e) {
+      console.warn("Direct Cloudflare TURN mint fallback failed:", e);
     }
   }
 
@@ -1001,7 +1063,8 @@ class WebRtcEngine {
       .join(';;;');
     this.triggerPushNotification(callee, callType, this.activeCallId, "incoming_call", {
       offerSdp: offerDescription.sdp,
-      candidates: initialCandsStr || undefined
+      candidates: initialCandsStr || undefined,
+      createdAt: callData.createdAt
     });
 
     // Follow-up TURN relay candidate push watcher (at 350ms and 950ms) so Android on mobile data gets late TURN allocations
@@ -1015,7 +1078,8 @@ class WebRtcEngine {
         if (freshImportant.length > 0) {
           freshImportant.forEach(c => sentPushCands.add(c));
           this.triggerPushNotification(callee, callType, currentCallIdForCands, "call_candidates", {
-            candidates: freshImportant.slice(0, 10).join(';;;')
+            candidates: freshImportant.slice(0, 10).join(';;;'),
+            createdAt: callData.createdAt
           });
         }
       }, delayMs);
@@ -1068,6 +1132,7 @@ class WebRtcEngine {
       if (extra.callerTuneTitle) payload.callerTuneTitle = extra.callerTuneTitle;
       if (extra.callerTuneUrl) payload.callerTuneUrl = extra.callerTuneUrl;
       if (extra.callerTuneStartMs > 0) payload.callerTuneStartMs = extra.callerTuneStartMs;
+      if (extra.createdAt > 0) payload.createdAt = extra.createdAt;
       if (extra.reason) payload.reason = extra.reason;
 
       await fetch(url, {
@@ -1110,6 +1175,16 @@ class WebRtcEngine {
       snapshot.docChanges().forEach(change => {
         if (change.type === 'added' || change.type === 'modified') {
           const data = change.doc.data();
+          // Filter out stale/ghost call documents older than 32s (with 5-minute clock-skew tolerance)
+          const createdMs = data.createdAt?.toMillis
+            ? data.createdAt.toMillis()
+            : (data.createdAt?.seconds ? data.createdAt.seconds * 1000 : Number(data.createdAt || 0));
+          const callAgeMs = createdMs > 0 ? (Date.now() - createdMs) : 0;
+          if (callAgeMs > 32000 && callAgeMs < 300000 && this.activeCallId !== change.doc.id) {
+            console.warn('[WebRtcEngine] Ignoring stale ghost call document (>32s old):', change.doc.id, 'ageMs=', callAgeMs);
+            updateDoc(change.doc.ref, { status: 'MISSED', endedAt: Date.now() }).catch(() => {});
+            return;
+          }
           // Check if caller is blocked
           if (data.callerNumber && this.isNumberBlocked(data.callerNumber)) {
             console.log("Incoming call auto-declined by Blocklist from:", data.callerNumber);
@@ -1257,10 +1332,6 @@ class WebRtcEngine {
         callDocData.callerWebToken
       );
       this.activePeerTarget = targetCaller;
-      // 0ms fast-ack push so caller stops ringback tone immediately while Web prepares media tracks
-      if (targetCaller.fcmToken || targetCaller.webToken) {
-        this.triggerPushNotification(targetCaller, callType, callId, 'call_answered');
-      }
     }
 
     let offerObj = offer || (callDocData?.offerSdp ? { type: 'offer', sdp: callDocData.offerSdp } : callDocData?.offer);
