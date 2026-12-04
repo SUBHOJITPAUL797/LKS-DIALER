@@ -71,10 +71,10 @@ export default {
       );
     }
 
-    // Call control pushes: 15s TTL. Incoming call pushes: 60s TTL. Chat messages: 4 weeks (2419200s, max FCM allowed)
+    // Call control pushes: 15s TTL. Incoming call pushes: 30s TTL (matches 30s ring timeout). Chat messages: 4 weeks (2419200s, max FCM allowed)
     const isCallControl = pushType === "cancel_call" || pushType === "call_answered" || pushType === "call_declined" || pushType === "call_ended" || pushType === "call_candidates" || pushType === "call_offer" || pushType === "call_ringing";
-    const ttlSeconds = isCallControl ? "15s" : (isChat ? "2419200s" : "60s");
-    const webTtl = isCallControl ? "15" : (isChat ? "2419200" : "60");
+    const ttlSeconds = isCallControl ? "15s" : (isChat ? "2419200s" : "30s");
+    const webTtl = isCallControl ? "15" : (isChat ? "2419200" : "30");
 
     try {
       // Re-use cached Google OAuth2 access token to eliminate 200-400ms latency per push
@@ -262,6 +262,11 @@ async function handleTurnCredentials(env, corsHeaders) {
                 "turn:a.relay.metered.ca:443",
                 "turn:a.relay.metered.ca:443?transport=tcp",
                 "turns:a.relay.metered.ca:443?transport=tcp",
+                "turn:openrelay.metered.ca:80",
+                "turn:openrelay.metered.ca:80?transport=tcp",
+                "turn:openrelay.metered.ca:443",
+                "turn:openrelay.metered.ca:443?transport=tcp",
+                "turns:openrelay.metered.ca:443?transport=tcp",
               ],
               username: "openrelayproject",
               credential: "openrelayproject",
