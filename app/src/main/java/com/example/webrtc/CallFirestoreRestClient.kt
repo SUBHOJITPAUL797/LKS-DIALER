@@ -163,6 +163,7 @@ internal class CallFirestoreRestClient(
                 createdAt = num("createdAt"),
                 endedAt = num("endedAt"),
                 offerSdp = str("offerSdp"),
+                preAnswerSdp = str("preAnswerSdp"),
                 answerSdp = str("answerSdp"),
                 videoUpgradeStatus = vUpgradeStatus,
                 videoUpgradeRequestedBy = str("videoUpgradeRequestedBy"),

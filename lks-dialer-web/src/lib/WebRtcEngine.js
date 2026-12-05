@@ -483,15 +483,16 @@ class WebRtcEngine {
     this.configureAudioSenderForHdVoice();
 
     this.peerConnection.ontrack = (event) => {
+      const allowAudioNow = this.callStatus === 'ANSWERED';
       if (event.streams && event.streams[0]) {
         event.streams[0].getTracks().forEach((track) => {
-          track.enabled = true;
+          track.enabled = track.kind !== 'audio' || allowAudioNow;
           if (!this.remoteStream.getTracks().some(t => t.id === track.id)) {
             this.remoteStream.addTrack(track);
           }
         });
       } else if (event.track) {
-        event.track.enabled = true;
+        event.track.enabled = event.track.kind !== 'audio' || allowAudioNow;
         if (!this.remoteStream.getTracks().some(t => t.id === event.track.id)) {
           this.remoteStream.addTrack(event.track);
         }
@@ -1679,23 +1680,46 @@ class WebRtcEngine {
           updateDoc(callDoc, { videoUpgradeStatus: null }).catch(() => {});
           this.didIRequestVideoUpgrade = false;
         }
-        // If local stream had acquired video, revert cleanly to audio
-        if (data.callType === 'AUDIO' && this.localStream) {
+      }
+
+      // If call is in AUDIO mode (either after a declined upgrade or after either party switched back to Audio), release local camera
+      if (data.callType === 'AUDIO') {
+        this.activeCallType = 'AUDIO';
+        if (this.localStream) {
           const videoTracks = this.localStream.getVideoTracks();
-          videoTracks.forEach(t => {
-            t.stop();
-            this.localStream.removeTrack(t);
-          });
-          const senders = this.peerConnection?.getSenders() || [];
-          const videoSender = senders.find(s => s.track && s.track.kind === 'video');
-          if (videoSender) {
-            try { this.peerConnection.removeTrack(videoSender); } catch (_) {}
+          if (videoTracks.length > 0) {
+            videoTracks.forEach(t => {
+              t.stop();
+              this.localStream.removeTrack(t);
+            });
+            const senders = this.peerConnection?.getSenders() || [];
+            const videoSender = senders.find(s => s.track && s.track.kind === 'video');
+            if (videoSender) {
+              try { videoSender.replaceTrack(null); } catch (_) {}
+            }
+            if (this.onLocalStream) this.onLocalStream(this.localStream);
           }
-          if (this.onLocalStream) this.onLocalStream(this.localStream);
         }
+      } else if (data.callType === 'VIDEO') {
+        this.activeCallType = 'VIDEO';
       }
 
       const answerObj = data.answer || (data.answerSdp ? { type: 'answer', sdp: data.answerSdp } : null);
+      const preAnswerObj = !answerObj && data.preAnswerSdp ? { type: 'answer', sdp: data.preAnswerSdp } : null;
+
+      if (isCaller && !this.hasProcessedAnswer && preAnswerObj && data.status !== 'ANSWERED') {
+        this.hasProcessedAnswer = true;
+        this.lastProcessedAnswerSdp = preAnswerObj.sdp;
+        console.log("[WebRtcEngine] ⚡ Early ICE Tunnel: Applying callee preAnswerSdp during RINGING");
+        this.peerConnection.setRemoteDescription(new RTCSessionDescription(preAnswerObj))
+          .catch(err => {
+            console.warn("[WebRtcEngine] Early preAnswerSdp failed:", err);
+            this.hasProcessedAnswer = false;
+          });
+        if (this.remoteStream) {
+          this.remoteStream.getAudioTracks().forEach(t => { t.enabled = false; });
+        }
+      }
 
       if (isCaller && !this.hasProcessedAnswer && answerObj) {
         this.hasProcessedAnswer = true;
@@ -1738,7 +1762,7 @@ class WebRtcEngine {
         this.callStatus = 'RINGING';
         callSounds.onCallRinging(data.callerTuneAudioBase64, data.callerTuneUrl, data.callerTuneStartMs || 0);
       }
-      if (isCaller && data.status === 'ANSWERED') {
+      if (isCaller && (data.status === 'ANSWERED' || answerObj)) {
         this.callStatus = 'ANSWERED';
         callSounds.stopRingbackTone();
         if (this.remoteStream) {
@@ -1790,6 +1814,22 @@ class WebRtcEngine {
           const snap = await getDoc(callDoc);
           if (snap.exists()) {
             const d = snap.data();
+            if (d && !this.hasProcessedAnswer && d.preAnswerSdp && d.status !== 'ANSWERED') {
+              const preAnswerObj = { type: 'answer', sdp: d.preAnswerSdp };
+              this.hasProcessedAnswer = true;
+              this.lastProcessedAnswerSdp = preAnswerObj.sdp;
+              await this.peerConnection.setRemoteDescription(new RTCSessionDescription(preAnswerObj))
+                .catch(err => {
+                  console.warn("Error setting preAnswerSdp from poll:", err);
+                  this.hasProcessedAnswer = false;
+                });
+              if (Array.isArray(d.calleeCandidates) && d.calleeCandidates.length > 0) {
+                this.ingestCompactCandidates(d.calleeCandidates);
+              }
+              if (this.remoteStream) {
+                this.remoteStream.getAudioTracks().forEach(t => { t.enabled = false; });
+              }
+            }
             if (d && (d.status === 'ANSWERED' || d.answerSdp)) {
               if (!this.hasProcessedAnswer && (d.answer || d.answerSdp)) {
                 const answerObj = d.answer || { type: 'answer', sdp: d.answerSdp };
@@ -1805,16 +1845,19 @@ class WebRtcEngine {
                   this.remoteStream.getAudioTracks().forEach(t => { t.enabled = true; });
                 }
               }
-              if (d.status === 'ANSWERED') {
+              if (d.status === 'ANSWERED' || d.answerSdp) {
                 this.callStatus = 'ANSWERED';
                 callSounds.stopRingbackTone();
                 if (this.remoteStream) {
                   this.remoteStream.getAudioTracks().forEach(t => { t.enabled = true; });
                 }
-              }
-              if (this.hasProcessedAnswer) {
-                clearInterval(this.activeCallPollingInterval);
-                this.activeCallPollingInterval = null;
+                if (this.onCallStateChange) {
+                  this.onCallStateChange({ id: snap.id, ...d, status: 'ANSWERED' });
+                }
+                if (this.hasProcessedAnswer) {
+                  clearInterval(this.activeCallPollingInterval);
+                  this.activeCallPollingInterval = null;
+                }
               }
             }
           }
@@ -1960,6 +2003,45 @@ class WebRtcEngine {
     await updateDoc(doc(db, 'calls', this.activeCallId), {
       videoUpgradeStatus: 'DECLINED'
     });
+  }
+
+  async revertToAudioCall() {
+    if (!this.activeCallId) return;
+    this.didIRequestVideoUpgrade = false;
+    this.isVideoUpgradeRequested = false;
+    this.activeCallType = 'AUDIO';
+    if (this.localStream) {
+      const videoTracks = this.localStream.getVideoTracks();
+      videoTracks.forEach(t => {
+        t.stop();
+        this.localStream.removeTrack(t);
+      });
+      const senders = this.peerConnection?.getSenders() || [];
+      const videoSender = senders.find(s => s.track && s.track.kind === 'video');
+      if (videoSender) {
+        try { await videoSender.replaceTrack(null); } catch (_) {}
+      }
+      if (this.onLocalStream) this.onLocalStream(this.localStream);
+    }
+    await updateDoc(doc(db, 'calls', this.activeCallId), {
+      callType: 'AUDIO',
+      videoUpgradeStatus: null
+    }).catch(() => {});
+  }
+
+  async setAudioVideoCallMode(enableVideo) {
+    if (!this.activeCallId) return;
+    if (enableVideo) {
+      if (this.activeCallType !== 'VIDEO' && !this.didIRequestVideoUpgrade) {
+        await this.requestVideoUpgrade();
+      } else if (this.activeCallType === 'VIDEO') {
+        this.toggleVideo(true);
+      }
+    } else {
+      if (this.activeCallType === 'VIDEO' || this.didIRequestVideoUpgrade) {
+        await this.revertToAudioCall();
+      }
+    }
   }
 
   async executeVideoUpgrade(isCaller) {

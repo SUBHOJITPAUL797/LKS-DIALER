@@ -134,8 +134,323 @@ class VideoFilterManager private constructor(context: Context) {
 }
 
 /**
- * Wraps a WebRTC video surface with real-time optical filter grading, adjustable
- * brightness/contrast/warmth/vignette, Studio Rim Lighting, and Glass HUD overlays.
+ * Real-time OpenGL ES 2.0 GPU Fragment Shader drawer for WebRTC `SurfaceViewRenderer`.
+ * Performs true per-pixel optical color grading (brightness, contrast around 0.5 pivot,
+ * kelvin warmth shift, preset LUT split-toning, silver-halide monochrome, and smooth
+ * multiplicative lens vignette) directly on the hardware video texture without foggy
+ * Canvas overlays.
+ */
+class LksFilterGlDrawer(
+    initialConfig: VideoFilterConfig = VideoFilterConfig()
+) : org.webrtc.RendererCommon.GlDrawer {
+
+    private enum class ShaderType { OES, RGB, YUV }
+
+    @Volatile
+    private var currentConfig: VideoFilterConfig = initialConfig
+
+    private var currentShaderType: ShaderType? = null
+    private var currentProgram: Int = 0
+    private var inPosLocation: Int = -1
+    private var inTcLocation: Int = -1
+    private var texMatrixLocation: Int = -1
+    private var brightnessLoc: Int = -1
+    private var contrastLoc: Int = -1
+    private var warmthLoc: Int = -1
+    private var vignetteLoc: Int = -1
+    private var presetLoc: Int = -1
+
+    private val vertexCoords: java.nio.FloatBuffer = createFloatBuffer(
+        floatArrayOf(
+            -1.0f, -1.0f,
+            1.0f, -1.0f,
+            -1.0f, 1.0f,
+            1.0f, 1.0f
+        )
+    )
+
+    private val texCoords: java.nio.FloatBuffer = createFloatBuffer(
+        floatArrayOf(
+            0.0f, 0.0f,
+            1.0f, 0.0f,
+            0.0f, 1.0f,
+            1.0f, 1.0f
+        )
+    )
+
+    fun updateFilterConfig(config: VideoFilterConfig) {
+        currentConfig = config
+    }
+
+    private fun prepareShader(shaderType: ShaderType, texMatrix: FloatArray) {
+        if (shaderType != currentShaderType || currentProgram == 0) {
+            release()
+            val fragSource = buildFragmentShader(shaderType)
+            val vertShader = compileShader(android.opengl.GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
+            val fragShader = compileShader(android.opengl.GLES20.GL_FRAGMENT_SHADER, fragSource)
+            val program = android.opengl.GLES20.glCreateProgram()
+            android.opengl.GLES20.glAttachShader(program, vertShader)
+            android.opengl.GLES20.glAttachShader(program, fragShader)
+            android.opengl.GLES20.glLinkProgram(program)
+            android.opengl.GLES20.glDeleteShader(vertShader)
+            android.opengl.GLES20.glDeleteShader(fragShader)
+
+            currentProgram = program
+            currentShaderType = shaderType
+            android.opengl.GLES20.glUseProgram(program)
+
+            when (shaderType) {
+                ShaderType.YUV -> {
+                    android.opengl.GLES20.glUniform1i(android.opengl.GLES20.glGetUniformLocation(program, "y_tex"), 0)
+                    android.opengl.GLES20.glUniform1i(android.opengl.GLES20.glGetUniformLocation(program, "u_tex"), 1)
+                    android.opengl.GLES20.glUniform1i(android.opengl.GLES20.glGetUniformLocation(program, "v_tex"), 2)
+                }
+                else -> {
+                    android.opengl.GLES20.glUniform1i(android.opengl.GLES20.glGetUniformLocation(program, "tex"), 0)
+                }
+            }
+
+            inPosLocation = android.opengl.GLES20.glGetAttribLocation(program, "in_pos")
+            inTcLocation = android.opengl.GLES20.glGetAttribLocation(program, "in_tc")
+            texMatrixLocation = android.opengl.GLES20.glGetUniformLocation(program, "tex_mat")
+            brightnessLoc = android.opengl.GLES20.glGetUniformLocation(program, "u_brightness")
+            contrastLoc = android.opengl.GLES20.glGetUniformLocation(program, "u_contrast")
+            warmthLoc = android.opengl.GLES20.glGetUniformLocation(program, "u_warmth")
+            vignetteLoc = android.opengl.GLES20.glGetUniformLocation(program, "u_vignette")
+            presetLoc = android.opengl.GLES20.glGetUniformLocation(program, "u_preset")
+        } else {
+            android.opengl.GLES20.glUseProgram(currentProgram)
+        }
+
+        if (inPosLocation >= 0) {
+            android.opengl.GLES20.glEnableVertexAttribArray(inPosLocation)
+            android.opengl.GLES20.glVertexAttribPointer(inPosLocation, 2, android.opengl.GLES20.GL_FLOAT, false, 0, vertexCoords)
+        }
+        if (inTcLocation >= 0) {
+            android.opengl.GLES20.glEnableVertexAttribArray(inTcLocation)
+            android.opengl.GLES20.glVertexAttribPointer(inTcLocation, 2, android.opengl.GLES20.GL_FLOAT, false, 0, texCoords)
+        }
+        if (texMatrixLocation >= 0) {
+            android.opengl.GLES20.glUniformMatrix4fv(texMatrixLocation, 1, false, texMatrix, 0)
+        }
+
+        val cfg = currentConfig
+        val presetInt = when (cfg.preset) {
+            VideoFilterPreset.NONE -> 0
+            VideoFilterPreset.BEAUTY_GLOW -> 1
+            VideoFilterPreset.WARM_CINEMA -> 2
+            VideoFilterPreset.CYBER_NEON -> 3
+            VideoFilterPreset.MONOCHROME -> 4
+            VideoFilterPreset.COOL_ARCTIC -> 5
+            VideoFilterPreset.PORTRAIT_FOCUS -> 6
+        }
+        if (brightnessLoc >= 0) android.opengl.GLES20.glUniform1f(brightnessLoc, cfg.brightness)
+        if (contrastLoc >= 0) android.opengl.GLES20.glUniform1f(contrastLoc, cfg.contrast)
+        if (warmthLoc >= 0) android.opengl.GLES20.glUniform1f(warmthLoc, cfg.warmth)
+        if (vignetteLoc >= 0) android.opengl.GLES20.glUniform1f(vignetteLoc, cfg.vignette)
+        if (presetLoc >= 0) android.opengl.GLES20.glUniform1i(presetLoc, presetInt)
+    }
+
+    override fun drawOes(
+        oesTextureId: Int,
+        texMatrix: FloatArray,
+        frameWidth: Int,
+        frameHeight: Int,
+        viewportX: Int,
+        viewportY: Int,
+        viewportWidth: Int,
+        viewportHeight: Int
+    ) {
+        prepareShader(ShaderType.OES, texMatrix)
+        android.opengl.GLES20.glActiveTexture(android.opengl.GLES20.GL_TEXTURE0)
+        android.opengl.GLES20.glBindTexture(android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        android.opengl.GLES20.glViewport(viewportX, viewportY, viewportWidth, viewportHeight)
+        android.opengl.GLES20.glDrawArrays(android.opengl.GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        android.opengl.GLES20.glBindTexture(android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+    }
+
+    override fun drawRgb(
+        textureId: Int,
+        texMatrix: FloatArray,
+        frameWidth: Int,
+        frameHeight: Int,
+        viewportX: Int,
+        viewportY: Int,
+        viewportWidth: Int,
+        viewportHeight: Int
+    ) {
+        prepareShader(ShaderType.RGB, texMatrix)
+        android.opengl.GLES20.glActiveTexture(android.opengl.GLES20.GL_TEXTURE0)
+        android.opengl.GLES20.glBindTexture(android.opengl.GLES20.GL_TEXTURE_2D, textureId)
+        android.opengl.GLES20.glViewport(viewportX, viewportY, viewportWidth, viewportHeight)
+        android.opengl.GLES20.glDrawArrays(android.opengl.GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        android.opengl.GLES20.glBindTexture(android.opengl.GLES20.GL_TEXTURE_2D, 0)
+    }
+
+    override fun drawYuv(
+        yuvTextures: IntArray,
+        texMatrix: FloatArray,
+        frameWidth: Int,
+        frameHeight: Int,
+        viewportX: Int,
+        viewportY: Int,
+        viewportWidth: Int,
+        viewportHeight: Int
+    ) {
+        prepareShader(ShaderType.YUV, texMatrix)
+        for (i in 0..2) {
+            android.opengl.GLES20.glActiveTexture(android.opengl.GLES20.GL_TEXTURE0 + i)
+            android.opengl.GLES20.glBindTexture(android.opengl.GLES20.GL_TEXTURE_2D, yuvTextures[i])
+        }
+        android.opengl.GLES20.glViewport(viewportX, viewportY, viewportWidth, viewportHeight)
+        android.opengl.GLES20.glDrawArrays(android.opengl.GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        for (i in 0..2) {
+            android.opengl.GLES20.glActiveTexture(android.opengl.GLES20.GL_TEXTURE0 + i)
+            android.opengl.GLES20.glBindTexture(android.opengl.GLES20.GL_TEXTURE_2D, 0)
+        }
+    }
+
+    override fun release() {
+        if (currentProgram != 0) {
+            android.opengl.GLES20.glDeleteProgram(currentProgram)
+            currentProgram = 0
+        }
+        currentShaderType = null
+    }
+
+    companion object {
+        private fun createFloatBuffer(coords: FloatArray): java.nio.FloatBuffer {
+            val bb = java.nio.ByteBuffer.allocateDirect(coords.size * 4)
+            bb.order(java.nio.ByteOrder.nativeOrder())
+            val fb = bb.asFloatBuffer()
+            fb.put(coords)
+            fb.position(0)
+            return fb
+        }
+
+        private fun compileShader(shaderType: Int, source: String): Int {
+            val shader = android.opengl.GLES20.glCreateShader(shaderType)
+            android.opengl.GLES20.glShaderSource(shader, source)
+            android.opengl.GLES20.glCompileShader(shader)
+            return shader
+        }
+
+        private const val VERTEX_SHADER = """
+            varying vec2 tc;
+            attribute vec4 in_pos;
+            attribute vec4 in_tc;
+            uniform mat4 tex_mat;
+            void main() {
+              gl_Position = in_pos;
+              tc = (tex_mat * in_tc).xy;
+            }
+        """
+
+        private fun buildFragmentShader(shaderType: ShaderType): String {
+            val sb = StringBuilder()
+            if (shaderType == ShaderType.OES) {
+                sb.append("#extension GL_OES_EGL_image_external : require\n")
+            }
+            sb.append("precision mediump float;\n")
+            sb.append("varying vec2 tc;\n")
+            if (shaderType == ShaderType.YUV) {
+                sb.append("uniform sampler2D y_tex;\n")
+                sb.append("uniform sampler2D u_tex;\n")
+                sb.append("uniform sampler2D v_tex;\n")
+                sb.append("vec4 sample(vec2 p) {\n")
+                sb.append("  float y = texture2D(y_tex, p).r * 1.16438;\n")
+                sb.append("  float u = texture2D(u_tex, p).r;\n")
+                sb.append("  float v = texture2D(v_tex, p).r;\n")
+                sb.append("  return vec4(\n")
+                sb.append("    y + 1.59603 * v - 0.874202,\n")
+                sb.append("    y - 0.391762 * u - 0.812968 * v + 0.531668,\n")
+                sb.append("    y + 2.01723 * u - 1.08563,\n")
+                sb.append("    1.0\n")
+                sb.append("  );\n")
+                sb.append("}\n")
+            } else {
+                val samplerName = if (shaderType == ShaderType.OES) "samplerExternalOES" else "sampler2D"
+                sb.append("uniform ").append(samplerName).append(" tex;\n")
+                sb.append("vec4 sample(vec2 p) { return texture2D(tex, p); }\n")
+            }
+            sb.append(FRAGMENT_SHADER_BODY)
+            return sb.toString()
+        }
+
+        private const val FRAGMENT_SHADER_BODY = """
+            uniform float u_brightness;
+            uniform float u_contrast;
+            uniform float u_warmth;
+            uniform float u_vignette;
+            uniform int u_preset;
+
+            void main() {
+              vec4 base = sample(tc);
+              vec3 rgb = base.rgb;
+
+              // 1. Optical contrast around 0.5 mid-gray pivot + brightness shift
+              rgb = (rgb - 0.5) * u_contrast + 0.5 + u_brightness;
+
+              // 2. Kelvin warmth white-balance shift
+              rgb.r += u_warmth * 0.18;
+              rgb.g += u_warmth * 0.03;
+              rgb.b -= u_warmth * 0.18;
+
+              // 3. Per-pixel GPU LUT preset grading
+              float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+              if (u_preset == 1) {
+                // BEAUTY_GLOW: Natural skin highlight smoothing & warm rose-peach radiance
+                vec3 softCurve = smoothstep(0.0, 1.0, rgb);
+                rgb = mix(rgb, softCurve, 0.24);
+                rgb.r += 0.025;
+                rgb.g += 0.008;
+                rgb = mix(vec3(luma), rgb, 1.08);
+              } else if (u_preset == 2) {
+                // WARM_CINEMA: Anamorphic golden-hour highlights & rich cinema teal shadows
+                vec3 shadowTeal = vec3(-0.02, 0.04, 0.08) * (1.0 - luma);
+                vec3 highGold = vec3(0.07, 0.03, -0.05) * luma;
+                rgb = rgb + shadowTeal + highGold;
+                rgb = mix(vec3(luma), rgb, 1.14);
+              } else if (u_preset == 3) {
+                // CYBER_NEON: Vibrant dual-tone cyan highlights & magenta shadow refraction
+                rgb = mix(vec3(luma), rgb, 1.28);
+                vec3 magentaShadow = vec3(0.09, -0.03, 0.11) * (1.0 - luma);
+                vec3 cyanHigh = vec3(-0.04, 0.07, 0.09) * luma;
+                rgb = rgb + magentaShadow + cyanHigh;
+              } else if (u_preset == 4) {
+                // MONOCHROME: Silver-halide studio noir with crisp S-curve contrast
+                float silver = mix(luma, smoothstep(0.03, 0.97, luma), 0.55);
+                rgb = vec3(silver, silver * 1.005, silver * 1.015);
+              } else if (u_preset == 5) {
+                // COOL_ARCTIC: Crisp sapphire daylight white balance
+                rgb.r *= 0.93;
+                rgb.g *= 1.01;
+                rgb.b = rgb.b * 1.10 + 0.025;
+                rgb = mix(vec3(luma), rgb, 1.10);
+              } else if (u_preset == 6) {
+                // PORTRAIT_FOCUS: Center subject luminance lift + natural portrait depth
+                float dCenter = distance(tc, vec2(0.5, 0.46));
+                float subjectLift = (1.0 - smoothstep(0.0, 0.52, dCenter)) * 0.06;
+                rgb += subjectLift;
+                rgb = mix(vec3(luma), rgb, 1.10);
+              }
+
+              // 4. Multiplicative optical lens vignette (darkens outer edges smoothly without fog)
+              if (u_vignette > 0.01) {
+                float dist = distance(tc, vec2(0.5, 0.5));
+                float vig = smoothstep(0.84, 0.24, dist * (0.82 + u_vignette * 0.72));
+                rgb *= mix(1.0, vig, clamp(u_vignette * 0.90, 0.0, 0.85));
+              }
+
+              gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), base.a);
+            }
+        """
+    }
+}
+
+/**
+ * Wraps a WebRTC video surface with real-time OpenGL ES GPU shader filter grading,
+ * adjustable brightness/contrast/warmth/vignette, Studio Rim Lighting, and Glass HUD overlays.
  */
 @Composable
 fun FilteredVideoViewport(
@@ -167,210 +482,65 @@ fun FilteredVideoViewport(
             modifier
         }
     ) {
-        // 1. Hardware-accelerated WebRTC surface
+        // 1. Hardware-accelerated WebRTC surface with in-pipeline OpenGL ES 2.0 filter shader
         WebRtcVideoRenderer(
             videoTrack = videoTrack,
             eglBaseContext = eglBaseContext,
             modifier = Modifier.fillMaxSize(),
             mirror = mirror,
             isOverlay = isOverlay,
+            filterConfig = filterConfig,
             onFirstFrameRendered = onFirstFrameRendered
         )
 
-        // 2. Optical Color Grading & Custom Filter Layer
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            val maxDim = maxOf(w, h).coerceAtLeast(1f)
+        // 2. Crisp Vector Overlays (Studio Rim Light Ring & Glass HUD Optical Reticle Corners)
+        if (filterConfig.studioRimLight || filterConfig.hudOverlayEnabled) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val cornerPx = cornerRadius.toPx()
 
-            // Preset-specific optical tone wash
-            when (filterConfig.preset) {
-                VideoFilterPreset.NONE -> Unit
-                VideoFilterPreset.BEAUTY_GLOW -> {
-                    // Soft rose-gold skin diffusion + luminous center bloom
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFFFFF1F2).copy(alpha = 0.16f),
-                                Color(0xFFFDA4AF).copy(alpha = 0.10f),
-                                Color(0xFFF43F5E).copy(alpha = 0.05f)
-                            ),
-                            center = Offset(w * 0.5f, h * 0.42f),
-                            radius = maxDim * 0.65f
-                        ),
-                        blendMode = BlendMode.Screen
-                    )
-                }
-                VideoFilterPreset.WARM_CINEMA -> {
-                    // Golden hour amber grade + subtle teal shadow contrast
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0xFFF59E0B).copy(alpha = 0.18f),
-                                Color(0xFFD97706).copy(alpha = 0.10f),
-                                Color(0xFF0F172A).copy(alpha = 0.22f)
-                            )
-                        )
-                    )
-                }
-                VideoFilterPreset.CYBER_NEON -> {
-                    // Dual-tone cyan & magenta diagonal neon refraction
-                    drawRect(
+                if (filterConfig.studioRimLight) {
+                    val rimStroke = if (isOverlay) 4.dp.toPx() else 8.dp.toPx()
+                    val halfStroke = rimStroke * 0.5f
+                    drawRoundRect(
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color(0xFF00F5D4).copy(alpha = 0.20f),
-                                Color.Transparent,
-                                Color(0xFFD946EF).copy(alpha = 0.22f)
-                            ),
-                            start = Offset(0f, 0f),
-                            end = Offset(w, h)
-                        )
-                    )
-                }
-                VideoFilterPreset.MONOCHROME -> {
-                    // Silver-halide studio noir desaturation + charcoal contrast veil
-                    drawRect(
-                        color = Color(0xFF0F172A).copy(alpha = 0.36f),
-                        blendMode = BlendMode.Saturation
-                    )
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFFE2E8F0).copy(alpha = 0.08f),
-                                Color(0xFF020617).copy(alpha = 0.34f)
-                            ),
-                            center = Offset(w * 0.5f, h * 0.5f),
-                            radius = maxDim * 0.68f
-                        )
-                    )
-                }
-                VideoFilterPreset.COOL_ARCTIC -> {
-                    // Crisp sapphire daylight tone
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0xFF38BDF8).copy(alpha = 0.16f),
-                                Color(0xFF60A5FA).copy(alpha = 0.08f),
-                                Color(0xFF1E3A8A).copy(alpha = 0.16f)
+                                Color.White.copy(alpha = 0.85f * rimPulse),
+                                Color(0xFF7DD3FC).copy(alpha = 0.72f * rimPulse),
+                                Color(0xFFFDE68A).copy(alpha = 0.80f * rimPulse),
+                                Color.White.copy(alpha = 0.85f * rimPulse)
                             )
-                        )
-                    )
-                }
-                VideoFilterPreset.PORTRAIT_FOCUS -> {
-                    // Deep radial edge focus vignette simulating f/1.4 portrait lens
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colorStops = arrayOf(
-                                0.0f to Color.Transparent,
-                                0.48f to Color.Transparent,
-                                0.78f to Color(0xFF090D16).copy(alpha = 0.42f),
-                                1.0f to Color(0xFF020617).copy(alpha = 0.72f)
-                            ),
-                            center = Offset(w * 0.5f, h * 0.45f),
-                            radius = maxDim * 0.62f
-                        )
-                    )
-                }
-            }
-
-            // Live Warmth Slider Adjustment (-0.40 .. +0.40)
-            if (abs(filterConfig.warmth) > 0.02f) {
-                val warmthAlpha = (abs(filterConfig.warmth) * 0.42f).coerceIn(0f, 0.25f)
-                val warmthColor = if (filterConfig.warmth > 0f) {
-                    Color(0xFFF59E0B).copy(alpha = warmthAlpha)
-                } else {
-                    Color(0xFF38BDF8).copy(alpha = warmthAlpha)
-                }
-                drawRect(color = warmthColor)
-            }
-
-            // Live Brightness Slider Adjustment (-0.35 .. +0.35)
-            if (abs(filterConfig.brightness) > 0.02f) {
-                val brightAlpha = (abs(filterConfig.brightness) * 0.65f).coerceIn(0f, 0.32f)
-                if (filterConfig.brightness > 0f) {
-                    drawRect(
-                        color = Color.White.copy(alpha = brightAlpha),
-                        blendMode = BlendMode.Screen
-                    )
-                } else {
-                    drawRect(
-                        color = Color.Black.copy(alpha = brightAlpha)
-                    )
-                }
-            }
-
-            // Live Contrast Slider Adjustment (0.70 .. 1.45)
-            val contrastDelta = filterConfig.contrast - 1f
-            if (abs(contrastDelta) > 0.03f) {
-                if (contrastDelta > 0f) {
-                    val cAlpha = (contrastDelta * 0.38f).coerceIn(0f, 0.22f)
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = cAlpha * 0.4f),
-                                Color(0xFF020617).copy(alpha = cAlpha)
-                            ),
-                            center = Offset(w * 0.5f, h * 0.5f),
-                            radius = maxDim * 0.65f
-                        )
-                    )
-                } else {
-                    val softAlpha = (abs(contrastDelta) * 0.40f).coerceIn(0f, 0.18f)
-                    drawRect(color = Color(0xFFCBD5E1).copy(alpha = softAlpha))
-                }
-            }
-
-            // Live Vignette Slider Adjustment (0.00 .. 0.85)
-            if (filterConfig.vignette > 0.05f) {
-                val vigAlpha = (filterConfig.vignette * 0.68f).coerceIn(0f, 0.65f)
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.55f to Color.Transparent,
-                            1.0f to Color(0xFF020617).copy(alpha = vigAlpha)
                         ),
-                        center = Offset(w * 0.5f, h * 0.5f),
-                        radius = maxDim * 0.66f
+                        topLeft = Offset(halfStroke, halfStroke),
+                        size = androidx.compose.ui.geometry.Size(
+                            (w - rimStroke).coerceAtLeast(1f),
+                            (h - rimStroke).coerceAtLeast(1f)
+                        ),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(cornerPx, cornerPx),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = rimStroke)
                     )
-                )
-            }
+                }
 
-            // 3. Studio Rim Light Effect (Illumination Ring for Low-Light & Studio Glow)
-            if (filterConfig.studioRimLight) {
-                val rimStroke = 10.dp.toPx()
-                drawRect(
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = 0.78f * rimPulse),
-                            Color(0xFF7DD3FC).copy(alpha = 0.65f * rimPulse),
-                            Color(0xFFFDE68A).copy(alpha = 0.72f * rimPulse),
-                            Color.White.copy(alpha = 0.78f * rimPulse)
-                        )
-                    ),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = rimStroke)
-                )
-            }
+                if (filterConfig.hudOverlayEnabled) {
+                    val bracketLen = if (isOverlay) 14.dp.toPx() else 22.dp.toPx()
+                    val inset = if (isOverlay) 8.dp.toPx() else 12.dp.toPx()
+                    val strokeW = 2.dp.toPx()
+                    val hudColor = CyberMint.copy(alpha = 0.82f)
 
-            // 4. Glass HUD Optical Reticle Corners
-            if (filterConfig.hudOverlayEnabled) {
-                val bracketLen = 22.dp.toPx()
-                val inset = 12.dp.toPx()
-                val strokeW = 2.dp.toPx()
-                val hudColor = CyberMint.copy(alpha = 0.78f)
-
-                // Top-Left
-                drawLine(hudColor, Offset(inset, inset), Offset(inset + bracketLen, inset), strokeW, StrokeCap.Round)
-                drawLine(hudColor, Offset(inset, inset), Offset(inset, inset + bracketLen), strokeW, StrokeCap.Round)
-                // Top-Right
-                drawLine(hudColor, Offset(w - inset, inset), Offset(w - inset - bracketLen, inset), strokeW, StrokeCap.Round)
-                drawLine(hudColor, Offset(w - inset, inset), Offset(w - inset, inset + bracketLen), strokeW, StrokeCap.Round)
-                // Bottom-Left
-                drawLine(hudColor, Offset(inset, h - inset), Offset(inset + bracketLen, h - inset), strokeW, StrokeCap.Round)
-                drawLine(hudColor, Offset(inset, h - inset), Offset(inset, h - inset - bracketLen), strokeW, StrokeCap.Round)
-                // Bottom-Right
-                drawLine(hudColor, Offset(w - inset, h - inset), Offset(w - inset - bracketLen, h - inset), strokeW, StrokeCap.Round)
-                drawLine(hudColor, Offset(w - inset, h - inset), Offset(w - inset, h - inset - bracketLen), strokeW, StrokeCap.Round)
+                    // Top-Left
+                    drawLine(hudColor, Offset(inset, inset), Offset(inset + bracketLen, inset), strokeW, StrokeCap.Round)
+                    drawLine(hudColor, Offset(inset, inset), Offset(inset, inset + bracketLen), strokeW, StrokeCap.Round)
+                    // Top-Right
+                    drawLine(hudColor, Offset(w - inset, inset), Offset(w - inset - bracketLen, inset), strokeW, StrokeCap.Round)
+                    drawLine(hudColor, Offset(w - inset, inset), Offset(w - inset, inset + bracketLen), strokeW, StrokeCap.Round)
+                    // Bottom-Left
+                    drawLine(hudColor, Offset(inset, h - inset), Offset(inset + bracketLen, h - inset), strokeW, StrokeCap.Round)
+                    drawLine(hudColor, Offset(inset, h - inset), Offset(inset, h - inset - bracketLen), strokeW, StrokeCap.Round)
+                    // Bottom-Right
+                    drawLine(hudColor, Offset(w - inset, h - inset), Offset(w - inset - bracketLen, h - inset), strokeW, StrokeCap.Round)
+                    drawLine(hudColor, Offset(w - inset, h - inset), Offset(w - inset, h - inset - bracketLen), strokeW, StrokeCap.Round)
+                }
             }
         }
 

@@ -44,6 +44,7 @@ import com.example.ui.components.surfaceFinishOverlay
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.Shadow
 
+import androidx.compose.ui.platform.testTag
 import com.example.webrtc.WebRtcEngine
 import com.example.webrtc.WebRtcState
 
@@ -1767,6 +1768,14 @@ fun ActiveAudioCallScreen(
                         )
                     }
                 }
+                Spacer(modifier = Modifier.height(10.dp))
+                GoogleMeetAudioVideoSwitch(
+                    isVideoMode = false,
+                    videoUpgradePhase = state.videoUpgradePhase,
+                    onToggleMode = { wantVideo ->
+                        webRtcEngine.setAudioVideoCallMode(wantVideo)
+                    }
+                )
                 AnimatedVisibility(
                     visible = state.networkQualityBars < 2,
                     enter = fadeIn(),
@@ -2435,8 +2444,12 @@ fun ActiveVideoCallScreen(
                             .pointerInput(Unit) {
                                 detectDragGestures { change, dragAmount ->
                                     change.consume()
-                                    localPipOffsetX += dragAmount.x
-                                    localPipOffsetY += dragAmount.y
+                                    val maxLeft = -620f
+                                    val maxRight = 32f
+                                    val maxUp = -160f
+                                    val maxDown = 950f
+                                    localPipOffsetX = (localPipOffsetX + dragAmount.x).coerceIn(maxLeft, maxRight)
+                                    localPipOffsetY = (localPipOffsetY + dragAmount.y).coerceIn(maxUp, maxDown)
                                 }
                             }
                     }
@@ -2467,7 +2480,8 @@ fun ActiveVideoCallScreen(
                         filterConfig = localFilterConfig,
                         modifier = Modifier.fillMaxSize(),
                         mirror = isPipMirrored,
-                        isOverlay = true
+                        isOverlay = true,
+                        cornerRadius = if (isPipMode) 8.dp else 18.dp
                     )
                 } else {
                     Box(
@@ -2885,6 +2899,21 @@ fun ActiveVideoCallScreen(
                             }
                         }
                     }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 52.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GoogleMeetAudioVideoSwitch(
+                        isVideoMode = true,
+                        videoUpgradePhase = state.videoUpgradePhase,
+                        onToggleMode = { wantVideo ->
+                            lastInteractionTime = System.currentTimeMillis()
+                            webRtcEngine.setAudioVideoCallMode(wantVideo)
+                        }
+                    )
                 }
             }
         }
@@ -3381,71 +3410,177 @@ private fun InCallControlButton(
 }
 
 @Composable
+fun GoogleMeetAudioVideoSwitch(
+    isVideoMode: Boolean,
+    videoUpgradePhase: com.example.webrtc.VideoUpgradePhase,
+    onToggleMode: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isPendingVideo = !isVideoMode && videoUpgradePhase == com.example.webrtc.VideoUpgradePhase.OUTGOING_REQUESTED
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = Color.Black.copy(alpha = 0.52f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+        modifier = modifier.testTag("google_meet_audio_video_switch")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(3.dp)
+        ) {
+            // Audio Segment
+            Surface(
+                onClick = { if (isVideoMode) onToggleMode(false) },
+                shape = RoundedCornerShape(20.dp),
+                color = if (!isVideoMode) CyberMint else Color.Transparent,
+                modifier = Modifier.testTag("switch_to_audio_mode_pill")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PhoneInTalk,
+                        contentDescription = "Audio Call Mode",
+                        tint = if (!isVideoMode) Color(0xFF06131F) else Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "Audio",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp
+                        ),
+                        color = if (!isVideoMode) Color(0xFF06131F) else Color.White.copy(alpha = 0.85f)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(2.dp))
+
+            // Video Segment
+            Surface(
+                onClick = { if (!isVideoMode && !isPendingVideo) onToggleMode(true) },
+                shape = RoundedCornerShape(20.dp),
+                color = when {
+                    isVideoMode -> CyberMint
+                    isPendingVideo -> SignalAmber.copy(alpha = 0.30f)
+                    else -> Color.Transparent
+                },
+                modifier = Modifier.testTag("switch_to_video_mode_pill")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Videocam,
+                        contentDescription = "Video Call Mode",
+                        tint = when {
+                            isVideoMode -> Color(0xFF06131F)
+                            isPendingVideo -> SignalAmber
+                            else -> Color.White.copy(alpha = 0.85f)
+                        },
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (isPendingVideo) "Calling Video..." else "HD Video",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp
+                        ),
+                        color = when {
+                            isVideoMode -> Color(0xFF06131F)
+                            isPendingVideo -> SignalAmber
+                            else -> Color.White.copy(alpha = 0.85f)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun WebRtcVideoRenderer(
     videoTrack: org.webrtc.VideoTrack,
     eglBaseContext: org.webrtc.EglBase.Context,
     modifier: Modifier = Modifier,
     mirror: Boolean = false,
     isOverlay: Boolean = false,
+    filterConfig: com.example.data.model.VideoFilterConfig = com.example.data.model.VideoFilterConfig(),
     onFirstFrameRendered: (() -> Unit)? = null
 ) {
-    AndroidView(
-        factory = { context ->
-            org.webrtc.SurfaceViewRenderer(context).apply {
-                try {
-                    init(eglBaseContext, object : org.webrtc.RendererCommon.RendererEvents {
-                        override fun onFirstFrameRendered() {
-                            post { onFirstFrameRendered?.invoke() }
-                        }
-                        override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {}
-                    })
-                    setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                    setEnableHardwareScaler(true)
-                    setMirror(mirror)
-                    if (isOverlay) {
-                        setZOrderMediaOverlay(true)
+    androidx.compose.runtime.key(isOverlay) {
+        val filterDrawer = remember { LksFilterGlDrawer(filterConfig) }
+        SideEffect {
+            filterDrawer.updateFilterConfig(filterConfig)
+        }
+        AndroidView(
+            factory = { context ->
+                org.webrtc.SurfaceViewRenderer(context).apply {
+                    try {
+                        filterDrawer.updateFilterConfig(filterConfig)
+                        init(
+                            eglBaseContext,
+                            object : org.webrtc.RendererCommon.RendererEvents {
+                                override fun onFirstFrameRendered() {
+                                    post { onFirstFrameRendered?.invoke() }
+                                }
+                                override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {}
+                            },
+                            org.webrtc.EglBase.CONFIG_PLAIN,
+                            filterDrawer
+                        )
+                        setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                        setEnableHardwareScaler(true)
+                        setMirror(mirror)
+                        setZOrderMediaOverlay(isOverlay)
+                        setTag(videoTrack)
+                        videoTrack.addSink(this)
+                    } catch (_: Throwable) {
+                        // Guard against race if track or EGL context is already tearing down
                     }
-                    setTag(videoTrack)
-                    videoTrack.addSink(this)
-                } catch (_: Throwable) {
-                    // Guard against race if track or EGL context is already tearing down
                 }
-            }
-        },
-        update = { view ->
-            try {
-                view.setMirror(mirror)
-                val oldTrack = view.getTag() as? org.webrtc.VideoTrack
-                if (oldTrack != videoTrack) {
-                    if (oldTrack != null) {
+            },
+            update = { view ->
+                try {
+                    filterDrawer.updateFilterConfig(filterConfig)
+                    view.setMirror(mirror)
+                    val oldTrack = view.getTag() as? org.webrtc.VideoTrack
+                    if (oldTrack != videoTrack) {
+                        if (oldTrack != null) {
+                            try {
+                                oldTrack.removeSink(view)
+                            } catch (_: Throwable) {}
+                        }
+                        view.setTag(videoTrack)
                         try {
-                            oldTrack.removeSink(view)
+                            videoTrack.addSink(view)
                         } catch (_: Throwable) {}
                     }
-                    view.setTag(videoTrack)
+                } catch (_: Throwable) {}
+            },
+            onRelease = { view ->
+                val oldTrack = view.getTag() as? org.webrtc.VideoTrack
+                view.setTag(null)
+                if (oldTrack != null) {
                     try {
-                        videoTrack.addSink(view)
-                    } catch (_: Throwable) {}
+                        oldTrack.removeSink(view)
+                    } catch (_: Throwable) {
+                        // Native VideoTrack may already be disposed during rapid hangup
+                    }
                 }
-            } catch (_: Throwable) {}
-        },
-        onRelease = { view ->
-            val oldTrack = view.getTag() as? org.webrtc.VideoTrack
-            view.setTag(null)
-            if (oldTrack != null) {
                 try {
-                    oldTrack.removeSink(view)
-                } catch (_: Throwable) {
-                    // Native VideoTrack may already be disposed during rapid hangup
-                }
-            }
-            try {
-                view.clearImage()
-            } catch (_: Throwable) {}
-            try {
-                view.release()
-            } catch (_: Throwable) {}
-        },
-        modifier = modifier
-    )
+                    view.clearImage()
+                } catch (_: Throwable) {}
+                try {
+                    view.release()
+                } catch (_: Throwable) {}
+            },
+            modifier = modifier
+        )
+    }
 }
+

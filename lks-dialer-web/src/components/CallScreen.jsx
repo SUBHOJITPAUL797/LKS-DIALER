@@ -312,6 +312,58 @@ export default function CallScreen({ callData, onEndCall }) {
               </>
             )}
           </div>
+          {isAnswered && (
+            <div style={{
+              marginTop: '10px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              padding: '3px',
+              borderRadius: '999px',
+              backgroundColor: 'rgba(0,0,0,0.52)',
+              border: '1px solid rgba(255,255,255,0.22)',
+              pointerEvents: 'auto'
+            }}>
+              <button
+                type="button"
+                onClick={() => webRtcEngine.setAudioVideoCallMode(false)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '6px 12px',
+                  borderRadius: '999px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  backgroundColor: 'transparent',
+                  color: 'rgba(255,255,255,0.85)',
+                  fontSize: '11px',
+                  fontWeight: '800'
+                }}
+              >
+                <Volume2 size={13} />
+                <span>Audio</span>
+              </button>
+              <button
+                type="button"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '6px 12px',
+                  borderRadius: '999px',
+                  border: 'none',
+                  cursor: 'default',
+                  backgroundColor: '#00E676',
+                  color: '#06131F',
+                  fontSize: '11px',
+                  fontWeight: '800'
+                }}
+              >
+                <Video size={14} />
+                <span>HD Video</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -474,6 +526,63 @@ export default function CallScreen({ callData, onEndCall }) {
                   </>
                 )}
               </div>
+
+              {isAnswered && (
+                <div style={{
+                  marginTop: '4px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  padding: '3px',
+                  borderRadius: '999px',
+                  backgroundColor: 'rgba(0,0,0,0.52)',
+                  border: '1px solid rgba(255,255,255,0.22)'
+                }}>
+                  <button
+                    type="button"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      padding: '6px 12px',
+                      borderRadius: '999px',
+                      border: 'none',
+                      cursor: 'default',
+                      backgroundColor: '#00E676',
+                      color: '#06131F',
+                      fontSize: '11px',
+                      fontWeight: '800'
+                    }}
+                  >
+                    <Volume2 size={13} />
+                    <span>Audio</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!webRtcEngine.didIRequestVideoUpgrade) {
+                        setUpgradeNotice("Requesting video call...");
+                        webRtcEngine.setAudioVideoCallMode(true);
+                      }
+                    }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      padding: '6px 12px',
+                      borderRadius: '999px',
+                      border: 'none',
+                      cursor: 'pointer',
+                      backgroundColor: webRtcEngine.didIRequestVideoUpgrade ? 'rgba(255, 179, 0, 0.3)' : 'transparent',
+                      color: webRtcEngine.didIRequestVideoUpgrade ? '#FFB300' : 'rgba(255,255,255,0.85)',
+                      fontSize: '11px',
+                      fontWeight: '800'
+                    }}
+                  >
+                    <Video size={14} />
+                    <span>{webRtcEngine.didIRequestVideoUpgrade ? 'Calling Video...' : 'HD Video'}</span>
+                  </button>
+                </div>
+              )}
 
               {/* Active Caller Tune Banner while ringing */}
               {!isAnswered && isMeCaller && callData.callerTuneTitle && (

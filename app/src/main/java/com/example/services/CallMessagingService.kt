@@ -326,10 +326,12 @@ class CallMessagingService : FirebaseMessagingService() {
                 val callerTuneTitle = remoteMessage.data["callerTuneTitle"]
                 val callerTuneUrl = remoteMessage.data["callerTuneUrl"]
                 val callerTuneStartMs = remoteMessage.data["callerTuneStartMs"]?.toLongOrNull() ?: 0L
-                Log.d("FCM", "Received call_ringing push for callId: $callId (tune: $callerTuneTitle)")
+                val preAnswerSdp = decodePushSdp(remoteMessage.data["answerSdp"]).ifBlank { null }
+                val calleeCandidates = remoteMessage.data["candidates"]
+                Log.d("FCM", "Received call_ringing push for callId: $callId (tune: $callerTuneTitle, hasPreAnswer=${preAnswerSdp != null})")
                 val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
                     ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
-                engine.onCallRingingFromPush(callId, callerTuneTitle, callerTuneUrl, callerTuneStartMs)
+                engine.onCallRingingFromPush(callId, callerTuneTitle, callerTuneUrl, callerTuneStartMs, preAnswerSdp, calleeCandidates)
                 try {
                     if (wakeLock?.isHeld == true) wakeLock.release()
                 } catch (_: Exception) {}

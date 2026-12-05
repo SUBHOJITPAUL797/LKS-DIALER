@@ -48,6 +48,11 @@ export class P2pFileTransferWeb {
   }
 
   async getDynamicIceServers() {
+    const cfExtras = [
+      'turn:turn.cloudflare.com:3478?transport=udp',
+      'turn:turn.cloudflare.com:3478?transport=tcp',
+      'turns:turn.cloudflare.com:443?transport=tcp'
+    ];
     try {
       const res = await fetch("https://lks-dialer-call-notifier.subhojit.workers.dev/turn-credentials", {
         headers: { "X-Worker-Secret": "LKS_DIALER_EsA2u7uNJMiE0ZhbtRUnzs7tkZPe4WvJ" }
@@ -55,8 +60,40 @@ export class P2pFileTransferWeb {
       if (res.ok) {
         const data = await res.json();
         if (data.iceServers && data.iceServers.length > 0) {
+          const filtered = data.iceServers.filter(
+            s => String(s.username || '').toLowerCase() !== 'openrelayproject'
+          );
+          const hasCfTurn = filtered.some(s =>
+            s.username && s.credential && Array.isArray(s.urls) &&
+            s.urls.some(u => String(u).toLowerCase().includes('turn.cloudflare.com'))
+          );
+          if (hasCfTurn) {
+            return {
+              iceServers: filtered,
+              iceCandidatePoolSize: 10,
+              bundlePolicy: 'max-bundle',
+              rtcpMuxPolicy: 'require'
+            };
+          }
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const cfRes = await fetch("https://speed.cloudflare.com/turn-creds");
+      if (cfRes.ok) {
+        const cfData = await cfRes.json();
+        if (cfData && cfData.username && cfData.credential) {
           return {
-            iceServers: data.iceServers,
+            iceServers: [
+              { urls: ['stun:stun.l.google.com:19302'] },
+              { urls: ['stun:stun.cloudflare.com:3478'] },
+              {
+                urls: cfExtras,
+                username: cfData.username,
+                credential: cfData.credential
+              }
+            ],
             iceCandidatePoolSize: 10,
             bundlePolicy: 'max-bundle',
             rtcpMuxPolicy: 'require'

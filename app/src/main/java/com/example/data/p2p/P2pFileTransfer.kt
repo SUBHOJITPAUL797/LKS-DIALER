@@ -122,17 +122,17 @@ class P2pFileTransfer(private val context: Context) {
         )
 
         suspend fun getEffectiveIceServers(context: Context? = null): List<PeerConnection.IceServer> {
-            // Fast path (0ms): use already-warmed ICE/TURN servers from WebRtcEngine without blocking on network
+            // Fast path (0ms): use already-warmed Cloudflare Anycast TURN servers from WebRtcEngine without blocking on network
             val cachedEngineServers = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()?.getIceServers()
             if (!cachedEngineServers.isNullOrEmpty() && cachedEngineServers.any { srv ->
-                    srv.urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
+                    srv.urls.any { it.contains("turn.cloudflare.com", ignoreCase = true) }
                 }
             ) {
                 return cachedEngineServers
             }
             if (context != null) {
                 try {
-                    val fresh = withTimeoutOrNull(1200L) {
+                    val fresh = withTimeoutOrNull(1800L) {
                         com.example.webrtc.WebRtcEngine.getInstance(context).getFreshIceServers()
                     }
                     if (!fresh.isNullOrEmpty()) return fresh
