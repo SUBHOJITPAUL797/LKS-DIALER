@@ -23,9 +23,60 @@ service cloud.firestore {
     //      - `{critical_crashes|user_shake_reports|app_logs}/{id}/log_chunks/{chunk}`
     // =========================================================================
 
-    // Users & subcollections (contacts, callLogs, linked_devices)
+    // Helper functions for User Registration Schema & Anti-Hijack Device Binding
+    function isValidUserId(userId) {
+      return userId is string && userId.size() >= 3 && userId.size() <= 40;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidUserSchema(data) {
+      return isValidOptionalString(data, 'phoneNumber', 40)
+        && isValidOptionalString(data, 'displayName', 120)
+        && isValidOptionalString(data, 'statusMessage', 250)
+        && isValidOptionalString(data, 'registeredDeviceId', 128)
+        && isValidOptionalString(data, 'hardwareFingerprint', 128)
+        && isValidOptionalString(data, 'fcmToken', 4096)
+        && isValidOptionalString(data, 'webToken', 4096)
+        && isValidOptionalString(data, 'publicKey', 2048)
+        && isValidOptionalString(data, 'privacyWhoCanCall', 40);
+    }
+
+    // Server-side Anti-Hijack Protection with Same-Device Reinstall Support:
+    // Allows updates when:
+    // 1. Document is new or has an empty registeredDeviceId
+    // 2. registeredDeviceId matches the existing registeredDeviceId (standard same-device relogin after uninstall)
+    // 3. hardwareFingerprint matches the existing hardwareFingerprint (same physical phone after uninstall/reinstall)
+    // 4. Existing registeredDeviceId was a temporary Web session or legacy random UUID being healed to a hardware ID
+    function isDeviceBindingPreserved(existingRes, incomingData) {
+      return existingRes == null
+        || !('registeredDeviceId' in existingRes.data)
+        || !(existingRes.data.registeredDeviceId is string)
+        || existingRes.data.registeredDeviceId.size() == 0
+        || (('registeredDeviceId' in incomingData) && incomingData.registeredDeviceId == existingRes.data.registeredDeviceId)
+        || (
+          ('hardwareFingerprint' in existingRes.data)
+          && (existingRes.data.hardwareFingerprint is string)
+          && existingRes.data.hardwareFingerprint.size() >= 8
+          && ('hardwareFingerprint' in incomingData)
+          && incomingData.hardwareFingerprint == existingRes.data.hardwareFingerprint
+        )
+        || existingRes.data.registeredDeviceId.matches('^web-(device|session)-.*')
+        || existingRes.data.registeredDeviceId.matches('^DEV-UUID-.*');
+    }
+
+    // Users & subcollections (contacts, callLogs, linked_devices, scheduled_messages)
     match /users/{userId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create: if isValidUserId(userId) && isValidUserSchema(request.resource.data);
+      allow update: if isValidUserId(userId)
+        && isValidUserSchema(request.resource.data)
+        && isDeviceBindingPreserved(resource, request.resource.data);
+      allow delete: if resource == null
+        || !('registeredDeviceId' in resource.data)
+        || resource.data.registeredDeviceId == '';
       match /{document=**} {
         allow read, write: if true;
       }

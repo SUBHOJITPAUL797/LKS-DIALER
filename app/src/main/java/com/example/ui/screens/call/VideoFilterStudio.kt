@@ -235,20 +235,20 @@ class LksFilterGlDrawer(
         }
 
         val cfg = currentConfig
-        val presetInt = when (cfg.preset) {
-            VideoFilterPreset.NONE -> 0
-            VideoFilterPreset.BEAUTY_GLOW -> 1
-            VideoFilterPreset.WARM_CINEMA -> 2
-            VideoFilterPreset.CYBER_NEON -> 3
-            VideoFilterPreset.MONOCHROME -> 4
-            VideoFilterPreset.COOL_ARCTIC -> 5
-            VideoFilterPreset.PORTRAIT_FOCUS -> 6
+        val presetFloat = when (cfg.preset) {
+            VideoFilterPreset.NONE -> 0f
+            VideoFilterPreset.BEAUTY_GLOW -> 1f
+            VideoFilterPreset.WARM_CINEMA -> 2f
+            VideoFilterPreset.CYBER_NEON -> 3f
+            VideoFilterPreset.MONOCHROME -> 4f
+            VideoFilterPreset.COOL_ARCTIC -> 5f
+            VideoFilterPreset.PORTRAIT_FOCUS -> 6f
         }
         if (brightnessLoc >= 0) android.opengl.GLES20.glUniform1f(brightnessLoc, cfg.brightness)
         if (contrastLoc >= 0) android.opengl.GLES20.glUniform1f(contrastLoc, cfg.contrast)
         if (warmthLoc >= 0) android.opengl.GLES20.glUniform1f(warmthLoc, cfg.warmth)
         if (vignetteLoc >= 0) android.opengl.GLES20.glUniform1f(vignetteLoc, cfg.vignette)
-        if (presetLoc >= 0) android.opengl.GLES20.glUniform1i(presetLoc, presetInt)
+        if (presetLoc >= 0) android.opengl.GLES20.glUniform1f(presetLoc, presetFloat)
     }
 
     override fun drawOes(
@@ -316,6 +316,14 @@ class LksFilterGlDrawer(
             currentProgram = 0
         }
         currentShaderType = null
+        inPosLocation = -1
+        inTcLocation = -1
+        texMatrixLocation = -1
+        brightnessLoc = -1
+        contrastLoc = -1
+        warmthLoc = -1
+        vignetteLoc = -1
+        presetLoc = -1
     }
 
     companion object {
@@ -330,8 +338,15 @@ class LksFilterGlDrawer(
 
         private fun compileShader(shaderType: Int, source: String): Int {
             val shader = android.opengl.GLES20.glCreateShader(shaderType)
+            if (shader == 0) return 0
             android.opengl.GLES20.glShaderSource(shader, source)
             android.opengl.GLES20.glCompileShader(shader)
+            val compileStatus = IntArray(1)
+            android.opengl.GLES20.glGetShaderiv(shader, android.opengl.GLES20.GL_COMPILE_STATUS, compileStatus, 0)
+            if (compileStatus[0] != android.opengl.GLES20.GL_TRUE) {
+                val info = android.opengl.GLES20.glGetShaderInfoLog(shader)
+                android.util.Log.e("LksFilterGlDrawer", "Shader compile error: $info")
+            }
             return shader
         }
 
@@ -382,7 +397,7 @@ class LksFilterGlDrawer(
             uniform float u_contrast;
             uniform float u_warmth;
             uniform float u_vignette;
-            uniform int u_preset;
+            uniform float u_preset;
 
             void main() {
               vec4 base = sample(tc);
@@ -396,38 +411,38 @@ class LksFilterGlDrawer(
               rgb.g += u_warmth * 0.03;
               rgb.b -= u_warmth * 0.18;
 
-              // 3. Per-pixel GPU LUT preset grading
+              // 3. Per-pixel GPU LUT preset grading (float thresholds for full ESSL 1.00 driver compatibility)
               float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
-              if (u_preset == 1) {
+              if (u_preset > 0.5 && u_preset < 1.5) {
                 // BEAUTY_GLOW: Natural skin highlight smoothing & warm rose-peach radiance
                 vec3 softCurve = smoothstep(0.0, 1.0, rgb);
                 rgb = mix(rgb, softCurve, 0.24);
                 rgb.r += 0.025;
                 rgb.g += 0.008;
                 rgb = mix(vec3(luma), rgb, 1.08);
-              } else if (u_preset == 2) {
+              } else if (u_preset >= 1.5 && u_preset < 2.5) {
                 // WARM_CINEMA: Anamorphic golden-hour highlights & rich cinema teal shadows
                 vec3 shadowTeal = vec3(-0.02, 0.04, 0.08) * (1.0 - luma);
                 vec3 highGold = vec3(0.07, 0.03, -0.05) * luma;
                 rgb = rgb + shadowTeal + highGold;
                 rgb = mix(vec3(luma), rgb, 1.14);
-              } else if (u_preset == 3) {
+              } else if (u_preset >= 2.5 && u_preset < 3.5) {
                 // CYBER_NEON: Vibrant dual-tone cyan highlights & magenta shadow refraction
                 rgb = mix(vec3(luma), rgb, 1.28);
                 vec3 magentaShadow = vec3(0.09, -0.03, 0.11) * (1.0 - luma);
                 vec3 cyanHigh = vec3(-0.04, 0.07, 0.09) * luma;
                 rgb = rgb + magentaShadow + cyanHigh;
-              } else if (u_preset == 4) {
+              } else if (u_preset >= 3.5 && u_preset < 4.5) {
                 // MONOCHROME: Silver-halide studio noir with crisp S-curve contrast
                 float silver = mix(luma, smoothstep(0.03, 0.97, luma), 0.55);
                 rgb = vec3(silver, silver * 1.005, silver * 1.015);
-              } else if (u_preset == 5) {
+              } else if (u_preset >= 4.5 && u_preset < 5.5) {
                 // COOL_ARCTIC: Crisp sapphire daylight white balance
                 rgb.r *= 0.93;
                 rgb.g *= 1.01;
                 rgb.b = rgb.b * 1.10 + 0.025;
                 rgb = mix(vec3(luma), rgb, 1.10);
-              } else if (u_preset == 6) {
+              } else if (u_preset >= 5.5) {
                 // PORTRAIT_FOCUS: Center subject luminance lift + natural portrait depth
                 float dCenter = distance(tc, vec2(0.5, 0.46));
                 float subjectLift = (1.0 - smoothstep(0.0, 0.52, dCenter)) * 0.06;

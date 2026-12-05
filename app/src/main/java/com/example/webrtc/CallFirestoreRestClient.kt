@@ -4,6 +4,7 @@ import android.util.Log
 import com.example.data.model.CallDto
 import com.example.data.model.CallStatus
 import com.example.data.model.CallType
+import com.example.data.model.UserDto
 import com.example.data.model.VideoUpgradeStatus
 import com.example.util.CallerTuneInfo
 import com.example.util.ContactsHelper
@@ -220,6 +221,246 @@ internal class CallFirestoreRestClient(
             }
             return out
         }
+        private val sharedUserRestHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dns(ResilientDns)
+                .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
+                .connectTimeout(3000, TimeUnit.MILLISECONDS)
+                .readTimeout(4000, TimeUnit.MILLISECONDS)
+                .writeTimeout(4000, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        internal fun parseUserDtoFromDocJson(fallbackPhone: String, docObj: JSONObject): UserDto? {
+            val fields = docObj.optJSONObject("fields") ?: return null
+            val docNameId = docObj.optString("name").substringAfterLast('/').takeIf { it.isNotBlank() }
+            val resolvedFallbackPhone = fallbackPhone.ifBlank { docNameId ?: "" }
+            fun str(k: String) = fields.optJSONObject(k)?.optString("stringValue") ?: ""
+            fun num(k: String) = fields.optJSONObject(k)?.optString("integerValue")?.toLongOrNull() ?: 0L
+            fun boolVal(k: String, defaultVal: Boolean = false) =
+                fields.optJSONObject(k)?.optBoolean("booleanValue", defaultVal) ?: defaultVal
+            fun strList(k: String): List<String> {
+                val vals = fields.optJSONObject(k)?.optJSONObject("arrayValue")?.optJSONArray("values") ?: return emptyList()
+                return (0 until vals.length()).mapNotNull { i ->
+                    vals.optJSONObject(i)?.optString("stringValue")?.takeIf { it.isNotBlank() }
+                }
+            }
+            val phone = str("phoneNumber").ifBlank { resolvedFallbackPhone }
+            if (phone.isBlank()) return null
+            val isOnlineVal = if (fields.has("isOnline")) boolVal("isOnline", true) else boolVal("online", true)
+            return UserDto(
+                phoneNumber = phone,
+                displayName = str("displayName"),
+                profilePictureUrl = str("profilePictureUrl"),
+                statusMessage = str("statusMessage").ifBlank { "Available on RB DIALER" },
+                fcmToken = str("fcmToken"),
+                webToken = str("webToken"),
+                isOnline = isOnlineVal,
+                online = isOnlineVal,
+                lastSeen = num("lastSeen"),
+                createdAt = num("createdAt"),
+                privacyWhoCanCall = str("privacyWhoCanCall").ifBlank { "EVERYONE" },
+                registeredDeviceId = str("registeredDeviceId"),
+                hardwareFingerprint = str("hardwareFingerprint"),
+                blockedNumbers = strList("blockedNumbers"),
+                isDndEnabled = boolVal("isDndEnabled", false),
+                publicKey = str("publicKey"),
+                callerTuneTitle = str("callerTuneTitle"),
+                callerTuneArtist = str("callerTuneArtist"),
+                callerTuneUrl = str("callerTuneUrl"),
+                callerTuneAudioBase64 = str("callerTuneAudioBase64"),
+                callerTuneSource = str("callerTuneSource").ifBlank { "DEFAULT" },
+                callerTuneStartMs = num("callerTuneStartMs"),
+                callerTuneEndMs = num("callerTuneEndMs")
+            )
+        }
+
+        internal fun buildUserDocRestPayload(user: UserDto, targetPhone: String = user.phoneNumber): Pair<String, List<String>> {
+            val fieldsObj = JSONObject()
+            val maskKeys = mutableListOf<String>()
+            fun putStr(k: String, v: String, onlyIfNonBlank: Boolean = false) {
+                if (onlyIfNonBlank && v.isBlank()) return
+                maskKeys.add(k)
+                fieldsObj.put(k, JSONObject().put("stringValue", v))
+            }
+            fun putLong(k: String, v: Long, onlyIfPositive: Boolean = false) {
+                if (onlyIfPositive && v <= 0L) return
+                maskKeys.add(k)
+                fieldsObj.put(k, JSONObject().put("integerValue", v.toString()))
+            }
+            fun putBool(k: String, v: Boolean) {
+                maskKeys.add(k)
+                fieldsObj.put(k, JSONObject().put("booleanValue", v))
+            }
+            fun putStrList(k: String, list: List<String>) {
+                maskKeys.add(k)
+                val arr = JSONArray()
+                list.forEach { item -> arr.put(JSONObject().put("stringValue", item)) }
+                fieldsObj.put(k, JSONObject().put("arrayValue", JSONObject().put("values", arr)))
+            }
+
+            putStr("phoneNumber", targetPhone.ifBlank { user.phoneNumber })
+            putStr("displayName", user.displayName)
+            putStr("statusMessage", user.statusMessage.ifBlank { "Available on RB DIALER" })
+            putStr("profilePictureUrl", user.profilePictureUrl, onlyIfNonBlank = true)
+            putStr("registeredDeviceId", user.registeredDeviceId)
+            putStr("hardwareFingerprint", user.hardwareFingerprint, onlyIfNonBlank = true)
+            putStr("fcmToken", user.fcmToken, onlyIfNonBlank = true)
+            putStr("webToken", user.webToken, onlyIfNonBlank = true)
+            putBool("isOnline", user.isOnline)
+            putBool("online", user.isOnline)
+            putLong("lastSeen", if (user.lastSeen > 0L) user.lastSeen else System.currentTimeMillis())
+            putLong("createdAt", if (user.createdAt > 0L) user.createdAt else System.currentTimeMillis())
+            putStr("privacyWhoCanCall", user.privacyWhoCanCall.ifBlank { "EVERYONE" })
+            putStrList("blockedNumbers", user.blockedNumbers)
+            putBool("isDndEnabled", user.isDndEnabled)
+            putStr("publicKey", user.publicKey, onlyIfNonBlank = true)
+            putStr("callerTuneTitle", user.callerTuneTitle, onlyIfNonBlank = true)
+            putStr("callerTuneArtist", user.callerTuneArtist, onlyIfNonBlank = true)
+            putStr("callerTuneUrl", user.callerTuneUrl, onlyIfNonBlank = true)
+            putStr("callerTuneAudioBase64", user.callerTuneAudioBase64, onlyIfNonBlank = true)
+            putStr("callerTuneSource", user.callerTuneSource.ifBlank { "DEFAULT" })
+            putLong("callerTuneStartMs", user.callerTuneStartMs, onlyIfPositive = true)
+            putLong("callerTuneEndMs", user.callerTuneEndMs, onlyIfPositive = true)
+
+            val bodyJson = JSONObject().put("fields", fieldsObj).toString()
+            return bodyJson to maskKeys
+        }
+
+        internal suspend fun fetchUserDocViaRestSuspend(phoneNumber: String): Pair<Int, UserDto?> =
+            suspendCancellableCoroutine { cont ->
+                val clean = phoneNumber.trim()
+                if (clean.isBlank()) {
+                    cont.resume(-1 to null) {}
+                    return@suspendCancellableCoroutine
+                }
+                val encodedId = URLEncoder.encode(clean, "UTF-8")
+                val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/users/$encodedId"
+                val req = Request.Builder().url(url).get().build()
+                val call = sharedUserRestHttpClient.newCall(req)
+                cont.invokeOnCancellation {
+                    try { call.cancel() } catch (_: Exception) {}
+                }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resume(-1 to null) {}
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val result = try {
+                            response.use { resp ->
+                                val code = resp.code
+                                if (!resp.isSuccessful) {
+                                    code to null
+                                } else {
+                                    val body = resp.body?.string()
+                                    val dto = if (!body.isNullOrBlank()) {
+                                        parseUserDtoFromDocJson(clean, JSONObject(body))
+                                    } else null
+                                    code to dto
+                                }
+                            }
+                        } catch (_: Exception) {
+                            -2 to null
+                        }
+                        if (cont.isActive) cont.resume(result) {}
+                    }
+                })
+            }
+
+        internal suspend fun upsertUserDocViaRestSuspend(user: UserDto, targetDocId: String = user.phoneNumber): Boolean =
+            suspendCancellableCoroutine { cont ->
+                val cleanDocId = targetDocId.trim()
+                if (cleanDocId.isBlank()) {
+                    cont.resume(false) {}
+                    return@suspendCancellableCoroutine
+                }
+                val (bodyJson, maskKeys) = buildUserDocRestPayload(user, cleanDocId)
+                val maskQuery = maskKeys.joinToString("&") {
+                    "updateMask.fieldPaths=${URLEncoder.encode(it, "UTF-8")}"
+                }
+                val encodedId = URLEncoder.encode(cleanDocId, "UTF-8")
+                val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/users/$encodedId?$maskQuery"
+                val req = Request.Builder()
+                    .url(url)
+                    .patch(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+                val call = sharedUserRestHttpClient.newCall(req)
+                cont.invokeOnCancellation {
+                    try { call.cancel() } catch (_: Exception) {}
+                }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resume(false) {}
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val ok = try {
+                            response.use { it.isSuccessful }
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (cont.isActive) cont.resume(ok) {}
+                    }
+                })
+            }
+
+        internal suspend fun patchUserFieldsViaRestSuspend(
+            phoneNumber: String,
+            stringFields: Map<String, String> = emptyMap(),
+            boolFields: Map<String, Boolean> = emptyMap(),
+            longFields: Map<String, Long> = emptyMap()
+        ): Boolean = suspendCancellableCoroutine { cont ->
+            val cleanDocId = phoneNumber.trim()
+            if (cleanDocId.isBlank() || (stringFields.isEmpty() && boolFields.isEmpty() && longFields.isEmpty())) {
+                cont.resume(false) {}
+                return@suspendCancellableCoroutine
+            }
+            val fieldsObj = JSONObject()
+            val maskKeys = mutableListOf<String>()
+            for ((k, v) in stringFields) {
+                maskKeys.add(k)
+                fieldsObj.put(k, JSONObject().put("stringValue", v))
+            }
+            for ((k, v) in boolFields) {
+                maskKeys.add(k)
+                fieldsObj.put(k, JSONObject().put("booleanValue", v))
+            }
+            for ((k, v) in longFields) {
+                maskKeys.add(k)
+                fieldsObj.put(k, JSONObject().put("integerValue", v.toString()))
+            }
+            val maskQuery = maskKeys.joinToString("&") {
+                "updateMask.fieldPaths=${URLEncoder.encode(it, "UTF-8")}"
+            }
+            val encodedId = URLEncoder.encode(cleanDocId, "UTF-8")
+            val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/users/$encodedId?$maskQuery"
+            val bodyJson = JSONObject().put("fields", fieldsObj).toString()
+            val req = Request.Builder()
+                .url(url)
+                .patch(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            val call = sharedUserRestHttpClient.newCall(req)
+            cont.invokeOnCancellation {
+                try { call.cancel() } catch (_: Exception) {}
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(false) {}
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val ok = try {
+                        response.use { it.isSuccessful }
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (cont.isActive) cont.resume(ok) {}
+                }
+            })
+        }
+
         internal suspend fun <T> raceWithGrace(
             firstDeferred: kotlinx.coroutines.Deferred<T?>,
             secondDeferred: kotlinx.coroutines.Deferred<T?>,

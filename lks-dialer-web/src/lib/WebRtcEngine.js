@@ -758,6 +758,7 @@ class WebRtcEngine {
   }
 
   async registerUser(phoneNumber, displayName, profilePictureUrl = '', statusMessage = '', linkedSessionId = '') {
+    console.info('[USER_REGISTRATION] Starting Web registration/login flow for:', phoneNumber);
     let webToken = null;
     try {
       if (typeof window !== 'undefined' && 'Notification' in window && 'serviceWorker' in navigator && messaging) {
@@ -783,64 +784,151 @@ class WebRtcEngine {
       console.warn('Failed to get E2EE public key during registration:', e);
     }
 
+    let stableWebDeviceId = '';
+    try {
+      stableWebDeviceId = localStorage.getItem('lksWebDeviceId') || '';
+      if (!stableWebDeviceId) {
+        stableWebDeviceId = 'web-device-' + Math.random().toString(36).substring(2, 10);
+        localStorage.setItem('lksWebDeviceId', stableWebDeviceId);
+      }
+    } catch {
+      stableWebDeviceId = 'web-device-' + Math.random().toString(36).substring(2, 10);
+    }
+
     const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
     const userRef = doc(db, 'users', phoneNumber);
-    const userSnap = await getDoc(userRef);
+    let existingData = null;
+    try {
+      const userSnap = await getDoc(userRef);
+      if (userSnap.exists()) {
+        existingData = userSnap.data() || {};
+      }
+    } catch (e) {
+      console.warn('[USER_REGISTRATION] Firestore SDK getDoc failed, trying HTTPS REST fallback:', e?.message);
+      try {
+        const restResp = await fetch(
+          `https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/users/${encodeURIComponent(phoneNumber)}`
+        );
+        if (restResp.ok) {
+          const restJson = await restResp.json();
+          const f = restJson?.fields || {};
+          existingData = {
+            phoneNumber: f.phoneNumber?.stringValue || phoneNumber,
+            displayName: f.displayName?.stringValue || displayName,
+            registeredDeviceId: f.registeredDeviceId?.stringValue || '',
+            profilePictureUrl: f.profilePictureUrl?.stringValue || '',
+            statusMessage: f.statusMessage?.stringValue || ''
+          };
+        }
+      } catch (restErr) {
+        console.warn('[USER_REGISTRATION] HTTPS REST user lookup fallback failed:', restErr?.message);
+      }
+    }
+
     const now = Date.now();
+    // CRITICAL ANTI-HIJACK FIX: Never overwrite a primary Android device's `registeredDeviceId` when linking or signing in from Web.
+    const preservedDeviceId = (existingData && existingData.registeredDeviceId)
+      ? existingData.registeredDeviceId
+      : (linkedSessionId ? `web-session-${linkedSessionId}` : stableWebDeviceId);
+
     const userData = {
       phoneNumber,
-      displayName,
-      registeredDeviceId: linkedSessionId ? `web-session-${linkedSessionId}` : 'web-device-' + Math.random().toString(36).substring(7),
+      displayName: displayName || existingData?.displayName || phoneNumber,
+      registeredDeviceId: preservedDeviceId,
       isOnline: true,
       online: true,
       lastSeen: now,
+      createdAt: existingData?.createdAt || now,
       ...(profilePictureUrl && { profilePictureUrl }),
       ...(statusMessage && { statusMessage }),
       ...(linkedSessionId && { linkedSessionId }),
       ...(webToken && { webToken }),
       ...(publicKey && { publicKey })
     };
-    
-    if (userSnap.exists()) {
-      await updateDoc(userRef, { 
-        registeredDeviceId: userData.registeredDeviceId,
+
+    const syncViaRestFallback = async (targetDocId, payloadObj) => {
+      try {
+        const fields = {};
+        const maskParams = [];
+        Object.entries(payloadObj).forEach(([k, v]) => {
+          if (v === undefined || v === null) return;
+          maskParams.push(`updateMask.fieldPaths=${encodeURIComponent(k)}`);
+          if (typeof v === 'boolean') fields[k] = { booleanValue: v };
+          else if (typeof v === 'number') fields[k] = { integerValue: String(Math.trunc(v)) };
+          else if (Array.isArray(v)) {
+            fields[k] = { arrayValue: { values: v.map(item => ({ stringValue: String(item) })) } };
+          } else {
+            fields[k] = { stringValue: String(v) };
+          }
+        });
+        const url = `https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/users/${encodeURIComponent(targetDocId)}?${maskParams.join('&')}`;
+        const resp = await fetch(url, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fields })
+        });
+        return resp.ok;
+      } catch (err) {
+        console.warn('[USER_REGISTRATION] REST PATCH fallback failed for', targetDocId, err?.message);
+        return false;
+      }
+    };
+
+    if (existingData) {
+      const updatePayload = {
+        registeredDeviceId: preservedDeviceId,
         isOnline: true,
         online: true,
         lastSeen: now,
         ...(profilePictureUrl && { profilePictureUrl }),
         ...(statusMessage && { statusMessage }),
+        ...(linkedSessionId && { linkedSessionId }),
         ...(webToken && { webToken }),
         ...(publicKey && { publicKey })
-      });
-      // Merge existing data back into currentUser so we don't lose profilePictureUrl or blockedNumbers
-      const existingData = userSnap.data();
-      this.setCurrentUser({ 
-        ...existingData, 
+      };
+      try {
+        await setDoc(userRef, updatePayload, { merge: true });
+        console.info('[USER_REGISTRATION] Existing user synced via Firestore SDK:', phoneNumber);
+      } catch (e) {
+        console.warn('[USER_REGISTRATION] Firestore SDK update failed, using REST fallback:', e?.message);
+        await syncViaRestFallback(phoneNumber, updatePayload);
+      }
+      this.setCurrentUser({
+        ...existingData,
         ...userData,
-        blockedNumbers: existingData.blockedNumbers || [] 
+        blockedNumbers: existingData.blockedNumbers || []
       });
     } else {
       userData.blockedNumbers = [];
-      await setDoc(userRef, userData);
+      try {
+        await setDoc(userRef, userData, { merge: true });
+        console.info('[USER_REGISTRATION] New user created via Firestore SDK:', phoneNumber);
+      } catch (e) {
+        console.warn('[USER_REGISTRATION] Firestore SDK create failed, using REST fallback:', e?.message);
+        await syncViaRestFallback(phoneNumber, userData);
+      }
       this.setCurrentUser(userData);
     }
 
     // Also persist webToken and publicKey on clean phone variation so lookup from Android or Web never misses
     if (cleanPhone && cleanPhone !== phoneNumber) {
+      const variantPayload = {
+        ...(webToken && { webToken }),
+        ...(publicKey && { publicKey }),
+        phoneNumber: cleanPhone,
+        displayName: userData.displayName,
+        registeredDeviceId: preservedDeviceId,
+        isOnline: true,
+        online: true,
+        lastSeen: now
+      };
       try {
-        await setDoc(doc(db, 'users', cleanPhone), { 
-          ...(webToken && { webToken }),
-          ...(publicKey && { publicKey }),
-          phoneNumber: cleanPhone,
-          displayName,
-          registeredDeviceId: userData.registeredDeviceId,
-          isOnline: true,
-          online: true,
-          lastSeen: now
-        }, { merge: true });
-      } catch {}
+        await setDoc(doc(db, 'users', cleanPhone), variantPayload, { merge: true });
+      } catch {
+        await syncViaRestFallback(cleanPhone, variantPayload);
+      }
     }
-    
+
     this.listenForIncomingCalls();
     return this.currentUser;
   }

@@ -2439,7 +2439,7 @@ fun ActiveVideoCallScreen(
                             .align(Alignment.TopEnd)
                             .statusBarsPadding()
                             .displayCutoutPadding()
-                            .padding(top = 76.dp, end = 16.dp)
+                            .padding(top = 108.dp, end = 16.dp)
                             .offset { IntOffset(localPipOffsetX.roundToInt(), localPipOffsetY.roundToInt()) }
                             .pointerInput(Unit) {
                                 detectDragGestures { change, dragAmount ->
@@ -2521,7 +2521,7 @@ fun ActiveVideoCallScreen(
                 .align(Alignment.TopCenter)
                 .zIndex(30f)
         ) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(
@@ -2535,7 +2535,8 @@ fun ActiveVideoCallScreen(
                     )
                     .statusBarsPadding()
                     .displayCutoutPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2747,25 +2748,6 @@ fun ActiveVideoCallScreen(
                             )
                         }
 
-                        IconButton(
-                            onClick = {
-                                lastInteractionTime = System.currentTimeMillis()
-                                webRtcEngine.revertToAudioCall("Switched to Audio Call")
-                            },
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.55f))
-                                .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Phone,
-                                contentDescription = "Switch to Audio",
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-
                         Box {
                             IconButton(
                                 onClick = {
@@ -2900,21 +2882,15 @@ fun ActiveVideoCallScreen(
                         }
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 52.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    GoogleMeetAudioVideoSwitch(
-                        isVideoMode = true,
-                        videoUpgradePhase = state.videoUpgradePhase,
-                        onToggleMode = { wantVideo ->
-                            lastInteractionTime = System.currentTimeMillis()
-                            webRtcEngine.setAudioVideoCallMode(wantVideo)
-                        }
-                    )
-                }
+                Spacer(modifier = Modifier.height(6.dp))
+                GoogleMeetAudioVideoSwitch(
+                    isVideoMode = true,
+                    videoUpgradePhase = state.videoUpgradePhase,
+                    onToggleMode = { wantVideo ->
+                        lastInteractionTime = System.currentTimeMillis()
+                        webRtcEngine.setAudioVideoCallMode(wantVideo)
+                    }
+                )
             }
         }
 
@@ -2926,7 +2902,7 @@ fun ActiveVideoCallScreen(
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .displayCutoutPadding()
-                .padding(top = 74.dp)
+                .padding(top = 108.dp)
         ) {
             Surface(
                 color = Color(0xFFE53935).copy(alpha = 0.88f),
@@ -2963,7 +2939,7 @@ fun ActiveVideoCallScreen(
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .displayCutoutPadding()
-                .padding(top = if (state.isOnHold) 124.dp else 74.dp)
+                .padding(top = if (state.isOnHold) 154.dp else 108.dp)
         ) {
             Surface(
                 color = Color(0xFFEF4444).copy(alpha = 0.9f),
@@ -3429,9 +3405,9 @@ fun GoogleMeetAudioVideoSwitch(
         ) {
             // Audio Segment
             Surface(
-                onClick = { if (isVideoMode) onToggleMode(false) },
+                onClick = { if (isVideoMode || isPendingVideo) onToggleMode(false) },
                 shape = RoundedCornerShape(20.dp),
-                color = if (!isVideoMode) CyberMint else Color.Transparent,
+                color = if (!isVideoMode && !isPendingVideo) CyberMint else Color.Transparent,
                 modifier = Modifier.testTag("switch_to_audio_mode_pill")
             ) {
                 Row(

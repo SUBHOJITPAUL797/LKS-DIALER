@@ -14,6 +14,7 @@ import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -24,6 +25,13 @@ sealed class RegisterResult {
     data class NewUser(val phoneNumber: String) : RegisterResult()
     data class DeviceBlocked(val phoneNumber: String, val lockedToDeviceId: String) : RegisterResult()
 }
+
+data class UserRegistrationSyncResult(
+    val user: UserDto,
+    val syncedToCloud: Boolean,
+    val transportUsed: String,
+    val attempts: Int
+)
 
 class FirebaseManager private constructor(private val context: Context) {
 
@@ -92,15 +100,18 @@ class FirebaseManager private constructor(private val context: Context) {
         val savedStatus = prefs.getString("user_status", "Available on RB DIALER")?.replace("LKS DIALER", "RB DIALER")
         val savedFcmToken = prefs.getString("fcm_token", "") ?: ""
         if (savedPhone != null) {
+            val cleanSavedPhone = ContactsHelper.normalizePhoneNumber(savedPhone).ifBlank { savedPhone.trim() }
             val savedProfilePic = prefs.getString("user_profile_pic", "") ?: ""
             val myPublicKey = com.example.data.crypto.ChatCryptoManager.getInstance(context).getMyPublicKeyBase64()
             val savedTune = com.example.util.LksCallerTuneManager.getMyCallerTune(context)
+            val hwFingerprint = com.example.util.DeviceUtils.getPhysicalModelFingerprint()
             val user = UserDto(
-                phoneNumber = savedPhone,
+                phoneNumber = cleanSavedPhone,
                 displayName = savedName ?: "",
                 statusMessage = savedStatus ?: "Available on RB DIALER",
                 profilePictureUrl = savedProfilePic,
-                registeredDeviceId = savedDeviceId ?: "",
+                registeredDeviceId = (savedDeviceId ?: "").ifBlank { com.example.util.DeviceUtils.getDeviceId(context) },
+                hardwareFingerprint = hwFingerprint,
                 fcmToken = savedFcmToken,
                 isOnline = true,
                 lastSeen = System.currentTimeMillis(),
@@ -116,22 +127,14 @@ class FirebaseManager private constructor(private val context: Context) {
                 callerTuneEndMs = savedTune.endMs
             )
             _currentUser.value = user
-        syncCallerTuneToLocal(user)
+            syncCallerTuneToLocal(user)
 
             if (_isFirebaseConfigured.value) {
-                // CRITICAL: Always attach listeners and write user to Firestore on startup.
-                // This ensures the user document exists in the DB so others can call them.
-                attachUserSpecificListeners(savedPhone)
-                Log.d(TAG, "Syncing restored user $savedPhone to Firestore on startup")
-                FirebaseFirestore.getInstance().collection("users")
-                    .document(savedPhone)
-                    .set(user, com.google.firebase.firestore.SetOptions.merge())
-                    .addOnSuccessListener {
-                        Log.d(TAG, "User $savedPhone synced to Firestore successfully on startup")
-                    }
-                    .addOnFailureListener { e ->
-                        Log.e(TAG, "Failed to sync restored user to Firestore (check Firestore rules!): ${e.message}")
-                    }
+                attachUserSpecificListeners(cleanSavedPhone)
+                Log.d(TAG, "Syncing restored user $cleanSavedPhone to Firestore on startup (gRPC + REST redundancy)")
+            }
+            scope.launch {
+                syncUserDocumentWithRedundancy(user, reason = "startup_restore")
             }
             // Refresh FCM token so push notifications work
             fetchAndUpdateFcmToken()
@@ -551,25 +554,40 @@ class FirebaseManager private constructor(private val context: Context) {
             ?: _registeredUsers.value.find { ContactsHelper.numbersMatch(it.phoneNumber, phoneNumber) }
         if (found != null) return found
 
-        // Asynchronously query Firestore for this specific number if not in memory cache
-        if (_isFirebaseConfigured.value && cleanNumber.length >= 7 && pendingLookups.add(cleanNumber)) {
+        // Asynchronously query Firestore (gRPC + HTTPS REST fallback) for this specific number if not in memory cache
+        if (cleanNumber.length >= 7 && pendingLookups.add(cleanNumber)) {
             scope.launch {
                 try {
-                    val db = FirebaseFirestore.getInstance()
                     val variations = ContactsHelper.generateNumberVariations(cleanNumber)
-                    for (variant in variations) {
-                        try {
-                            val doc = db.collection("users").document(variant).get().await()
-                            val user = doc.toObject(UserDto::class.java)
-                            if (user != null && user.phoneNumber.isNotBlank()) {
-                                val list = _registeredUsers.value.toMutableList()
-                                if (list.none { it.phoneNumber == user.phoneNumber }) {
-                                    list.add(user)
-                                    _registeredUsers.value = list
+                    var resolvedUser: UserDto? = null
+                    if (_isFirebaseConfigured.value) {
+                        val db = FirebaseFirestore.getInstance()
+                        for (variant in variations) {
+                            try {
+                                val doc = kotlinx.coroutines.withTimeoutOrNull(1800L) {
+                                    db.collection("users").document(variant).get().await()
                                 }
-                                break
-                            }
-                        } catch (_: Exception) {}
+                                val user = doc?.toObject(UserDto::class.java)
+                                if (user != null && user.phoneNumber.isNotBlank()) {
+                                    resolvedUser = user
+                                    break
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    if (resolvedUser == null) {
+                        for (variant in variations) {
+                            try {
+                                val (code, restUser) = com.example.webrtc.CallFirestoreRestClient.fetchUserDocViaRestSuspend(variant)
+                                if (code == 200 && restUser != null && restUser.phoneNumber.isNotBlank()) {
+                                    resolvedUser = restUser
+                                    break
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    if (resolvedUser != null) {
+                        cacheRegisteredUserInMemory(resolvedUser)
                     }
                     pendingLookups.remove(cleanNumber)
                 } catch (_: Exception) {
@@ -580,40 +598,115 @@ class FirebaseManager private constructor(private val context: Context) {
         return null
     }
 
+    private fun cacheRegisteredUserInMemory(user: UserDto) {
+        if (user.phoneNumber.isBlank()) return
+        val currentList = _registeredUsers.value.toMutableList()
+        val index = currentList.indexOfFirst {
+            it.phoneNumber == user.phoneNumber || ContactsHelper.numbersMatch(it.phoneNumber, user.phoneNumber)
+        }
+        if (index != -1) {
+            currentList[index] = user
+        } else {
+            currentList.add(user)
+        }
+        _registeredUsers.value = currentList
+    }
+
     fun verifyAndRegisterNumber(phoneNumber: String, currentDeviceId: String): RegisterResult {
-        val existingUser = lookupUserByNumber(phoneNumber)
-        return resolveRegistrationForUser(existingUser, phoneNumber, currentDeviceId)
+        val cleanNumber = ContactsHelper.normalizePhoneNumber(phoneNumber).ifBlank { phoneNumber.trim() }
+        val existingUser = lookupUserByNumber(cleanNumber)
+        return resolveRegistrationForUser(existingUser, cleanNumber, currentDeviceId)
     }
 
     suspend fun verifyAndRegisterNumberAsync(phoneNumber: String, currentDeviceId: String): RegisterResult {
-        var existingUser = lookupUserByNumber(phoneNumber)
-        if (existingUser == null && _isFirebaseConfigured.value) {
-            val cleanNumber = ContactsHelper.normalizePhoneNumber(phoneNumber)
-            val variations = ContactsHelper.generateNumberVariations(cleanNumber)
-            val db = FirebaseFirestore.getInstance()
-            existingUser = kotlinx.coroutines.withTimeoutOrNull(3000L) {
-                var fetched: UserDto? = null
+        val startMs = System.currentTimeMillis()
+        val cleanNumber = ContactsHelper.normalizePhoneNumber(phoneNumber).ifBlank { phoneNumber.trim() }
+        com.example.util.logging.LksLogger.event(
+            subsystem = "USER_REGISTRATION",
+            eventName = "VERIFY_NUMBER_START",
+            details = mapOf("phone" to cleanNumber, "deviceIdPrefix" to currentDeviceId.take(10))
+        )
+
+        val cachedUser = lookupUserByNumber(cleanNumber)
+        var existingUser: UserDto? = cachedUser
+        var winningSource = if (cachedUser != null) "MEMORY_CACHE" else "NONE"
+
+        val variations = ContactsHelper.generateNumberVariations(cleanNumber).ifEmpty { listOf(cleanNumber) }
+        // Always perform a fast live check racing Firestore gRPC against direct HTTPS REST so
+        // 1) new or uncached users on CGNAT/Jio/BSNL cellular networks never fail when gRPC is cold, and
+        // 2) device-lock (`registeredDeviceId`) is verified against the latest authoritative server record.
+        val liveLookupResult = kotlinx.coroutines.withTimeoutOrNull(3200L) {
+            kotlinx.coroutines.coroutineScope {
                 for (variant in variations) {
-                    try {
-                        val doc = db.collection("users").document(variant).get().await()
-                        val user = doc.toObject(UserDto::class.java)
-                        if (user != null && user.phoneNumber.isNotBlank()) {
-                            fetched = user
-                            val list = _registeredUsers.value.toMutableList()
-                            if (list.none { it.phoneNumber == user.phoneNumber }) {
-                                list.add(user)
-                                _registeredUsers.value = list
-                            }
-                            break
+                    val grpcDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+                        if (!_isFirebaseConfigured.value) return@async null
+                        try {
+                            val doc = FirebaseFirestore.getInstance()
+                                .collection("users")
+                                .document(variant)
+                                .get()
+                                .await()
+                            val u = doc.toObject(UserDto::class.java)
+                            if (u != null && u.phoneNumber.isNotBlank()) ("FIRESTORE_GRPC" to u) else null
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            null
                         }
-                    } catch (ce: kotlinx.coroutines.CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {}
+                    }
+                    val restDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+                        try {
+                            val (code, u) = com.example.webrtc.CallFirestoreRestClient.fetchUserDocViaRestSuspend(variant)
+                            if (code == 200 && u != null && u.phoneNumber.isNotBlank()) {
+                                "FIRESTORE_REST" to u
+                            } else if (code == 404) {
+                                "FIRESTORE_REST_404" to null
+                            } else {
+                                null
+                            }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+
+                    val firstPair = grpcDeferred.await()
+                    if (firstPair?.second != null) {
+                        restDeferred.cancel()
+                        return@coroutineScope firstPair
+                    }
+                    val secondPair = restDeferred.await()
+                    if (secondPair?.second != null) {
+                        return@coroutineScope secondPair
+                    }
+                    if (secondPair?.first == "FIRESTORE_REST_404" && winningSource == "NONE") {
+                        winningSource = "FIRESTORE_REST_404"
+                    }
                 }
-                fetched
+                null
             }
         }
-        return resolveRegistrationForUser(existingUser, phoneNumber, currentDeviceId)
+
+        if (liveLookupResult?.second != null) {
+            existingUser = liveLookupResult.second
+            winningSource = liveLookupResult.first
+            cacheRegisteredUserInMemory(liveLookupResult.second!!)
+        }
+
+        val elapsedMs = System.currentTimeMillis() - startMs
+        com.example.util.logging.LksLogger.event(
+            subsystem = "USER_REGISTRATION",
+            eventName = "VERIFY_NUMBER_RESULT",
+            details = mapOf(
+                "phone" to cleanNumber,
+                "found" to (existingUser != null),
+                "source" to winningSource,
+                "elapsedMs" to elapsedMs
+            )
+        )
+
+        return resolveRegistrationForUser(existingUser, cleanNumber, currentDeviceId)
     }
 
     private fun resolveRegistrationForUser(
@@ -621,10 +714,23 @@ class FirebaseManager private constructor(private val context: Context) {
         phoneNumber: String,
         currentDeviceId: String
     ): RegisterResult {
+        val cleanPhone = ContactsHelper.normalizePhoneNumber(phoneNumber).ifBlank { phoneNumber.trim() }
         return if (existingUser != null) {
             val registeredDev = existingUser.registeredDeviceId
-            if (registeredDev.isBlank() || registeredDev == currentDeviceId) {
-                val targetPhone = existingUser.phoneNumber.ifBlank { phoneNumber }
+            val isAuthorizedSameDevice = registeredDev.isBlank() ||
+                registeredDev.equals(currentDeviceId, ignoreCase = true) ||
+                com.example.util.DeviceUtils.isAuthorizedDeviceForRelogin(
+                    context = context,
+                    remoteRegisteredDeviceId = registeredDev,
+                    remoteHardwareFingerprint = existingUser.hardwareFingerprint,
+                    phoneNumber = cleanPhone
+                )
+            if (isAuthorizedSameDevice) {
+                val targetPhone = ContactsHelper.normalizePhoneNumber(existingUser.phoneNumber).ifBlank { cleanPhone }
+                val isReinstallRelogin = prefs.getString("user_phone", null).isNullOrBlank()
+                val deviceIdWasHealed = registeredDev.isNotBlank() && !registeredDev.equals(currentDeviceId, ignoreCase = true)
+                // Cache existingUser under canonical targetPhone so prepareAndPersistLocalUserSession restores full profile
+                cacheRegisteredUserInMemory(existingUser.copy(phoneNumber = targetPhone))
                 loginWithPhone(
                     phoneNumber = targetPhone,
                     name = existingUser.displayName,
@@ -632,41 +738,96 @@ class FirebaseManager private constructor(private val context: Context) {
                     status = existingUser.statusMessage
                 )
                 val loggedInUser = _currentUser.value ?: existingUser.copy(
+                    phoneNumber = targetPhone,
                     registeredDeviceId = currentDeviceId,
+                    hardwareFingerprint = com.example.util.DeviceUtils.getPhysicalModelFingerprint(),
                     isOnline = true,
                     lastSeen = System.currentTimeMillis()
                 )
+                com.example.util.logging.LksLogger.event(
+                    subsystem = "USER_REGISTRATION",
+                    eventName = if (isReinstallRelogin) "REINSTALL_RELOGIN_VERIFIED" else "EXISTING_USER_VERIFIED",
+                    details = mapOf(
+                        "phone" to targetPhone,
+                        "deviceBound" to true,
+                        "reinstallRelogin" to isReinstallRelogin,
+                        "deviceIdHealed" to deviceIdWasHealed
+                    )
+                )
                 RegisterResult.Success(loggedInUser)
             } else {
-                RegisterResult.DeviceBlocked(phoneNumber, registeredDev)
+                com.example.util.logging.LksLogger.errorEvent(
+                    subsystem = "USER_REGISTRATION",
+                    errorName = "DEVICE_LOCK_REJECTED",
+                    details = mapOf(
+                        "phone" to cleanPhone,
+                        "attemptDevicePrefix" to currentDeviceId.take(10),
+                        "ownerDevicePrefix" to registeredDev.take(10)
+                    )
+                )
+                RegisterResult.DeviceBlocked(cleanPhone, registeredDev)
             }
         } else {
-            Log.d(TAG, "User $phoneNumber not found — treating as NewUser for registration")
-            RegisterResult.NewUser(phoneNumber)
+            Log.d(TAG, "User $cleanPhone not found — treating as NewUser for registration")
+            com.example.util.logging.LksLogger.event(
+                subsystem = "USER_REGISTRATION",
+                eventName = "NEW_USER_ELIGIBLE",
+                details = mapOf("phone" to cleanPhone)
+            )
+            RegisterResult.NewUser(cleanPhone)
         }
     }
 
-    fun loginWithPhone(phoneNumber: String, name: String, deviceId: String = "", status: String = "") {
-        val existing = lookupUserByNumber(phoneNumber)
-        val finalDeviceId = deviceId.ifBlank { existing?.registeredDeviceId ?: "DEV-${UUID.randomUUID().toString().take(8)}" }
-        // BUG-24 FIX: Use the provided status, fall back to existing/default
-        val finalStatus = status.ifBlank { existing?.statusMessage ?: "Available on RB DIALER" }.replace("LKS DIALER", "RB DIALER")
+    private fun prepareAndPersistLocalUserSession(
+        phoneNumber: String,
+        name: String,
+        deviceId: String = "",
+        status: String = ""
+    ): UserDto {
+        val cleanPhone = ContactsHelper.normalizePhoneNumber(phoneNumber).ifBlank { phoneNumber.trim() }
+        val existing = lookupUserByNumber(cleanPhone)
+        val fallbackHwId = try {
+            com.example.util.DeviceUtils.getDeviceId(context)
+        } catch (_: Exception) {
+            com.example.util.DeviceUtils.getPhysicalModelFingerprint()
+        }
+        val finalDeviceId = deviceId
+            .ifBlank { fallbackHwId }
+            .ifBlank { existing?.registeredDeviceId ?: "" }
+            .ifBlank { com.example.util.DeviceUtils.getPhysicalModelFingerprint() }
 
+        val hwFingerprint = com.example.util.DeviceUtils.getPhysicalModelFingerprint()
+
+        val finalStatus = status
+            .ifBlank { existing?.statusMessage ?: "Available on RB DIALER" }
+            .replace("LKS DIALER", "RB DIALER")
+
+        // CRITICAL REINSTALL FIX: Only use the locally persisted FCM token for this app installation!
+        // Never copy `existing?.fcmToken` from Firestore into local SharedPreferences on a fresh reinstall,
+        // because `existing?.fcmToken` belonged to the previous uninstalled app instance and is now UNREGISTERED.
         val savedFcmToken = prefs.getString("fcm_token", "") ?: ""
-        val finalFcmToken = existing?.fcmToken?.ifBlank { savedFcmToken } ?: savedFcmToken
 
-        val myPublicKey = com.example.data.crypto.ChatCryptoManager.getInstance(context).getMyPublicKeyBase64()
+        val myPublicKey = try {
+            com.example.data.crypto.ChatCryptoManager.getInstance(context).getMyPublicKeyBase64()
+        } catch (_: Exception) {
+            existing?.publicKey ?: ""
+        }
         val localTune = com.example.util.LksCallerTuneManager.getMyCallerTune(context)
+        val now = System.currentTimeMillis()
         val user = UserDto(
-            phoneNumber = phoneNumber,
-            displayName = name.ifBlank { existing?.displayName ?: "User ${phoneNumber.takeLast(4)}" },
+            phoneNumber = cleanPhone,
+            displayName = name.trim().ifBlank { existing?.displayName ?: "User ${cleanPhone.takeLast(4)}" },
             statusMessage = finalStatus,
-            profilePictureUrl = existing?.profilePictureUrl ?: "",
+            profilePictureUrl = existing?.profilePictureUrl ?: (prefs.getString("user_profile_pic", "") ?: ""),
             registeredDeviceId = finalDeviceId,
-            fcmToken = finalFcmToken,
+            hardwareFingerprint = hwFingerprint,
+            fcmToken = savedFcmToken,
+            webToken = existing?.webToken ?: "",
             isOnline = true,
-            lastSeen = System.currentTimeMillis(),
-            createdAt = existing?.createdAt?.takeIf { it > 0 } ?: System.currentTimeMillis(),
+            online = true,
+            lastSeen = now,
+            createdAt = existing?.createdAt?.takeIf { it > 0L } ?: now,
+            privacyWhoCanCall = existing?.privacyWhoCanCall?.ifBlank { "EVERYONE" } ?: "EVERYONE",
             blockedNumbers = existing?.blockedNumbers?.ifEmpty { _blockedNumbers.value } ?: _blockedNumbers.value,
             isDndEnabled = existing?.isDndEnabled ?: _isDndEnabled.value,
             publicKey = myPublicKey,
@@ -674,13 +835,13 @@ class FirebaseManager private constructor(private val context: Context) {
             callerTuneArtist = existing?.callerTuneArtist?.ifBlank { localTune.artist } ?: localTune.artist,
             callerTuneUrl = existing?.callerTuneUrl?.ifBlank { localTune.audioUrl } ?: localTune.audioUrl,
             callerTuneAudioBase64 = existing?.callerTuneAudioBase64?.ifBlank { localTune.audioBase64 } ?: localTune.audioBase64,
-            callerTuneSource = existing?.callerTuneSource ?: localTune.source,
-            callerTuneStartMs = existing?.callerTuneStartMs?.takeIf { it > 0 } ?: localTune.startMs,
-            callerTuneEndMs = existing?.callerTuneEndMs?.takeIf { it > 0 } ?: localTune.endMs
+            callerTuneSource = existing?.callerTuneSource?.ifBlank { localTune.source } ?: localTune.source,
+            callerTuneStartMs = existing?.callerTuneStartMs?.takeIf { it > 0L } ?: localTune.startMs,
+            callerTuneEndMs = existing?.callerTuneEndMs?.takeIf { it > 0L } ?: localTune.endMs
         )
         _currentUser.value = user
         syncCallerTuneToLocal(user)
-        
+
         prefs.edit()
             .putString("user_phone", user.phoneNumber)
             .putString("user_name", user.displayName)
@@ -694,57 +855,246 @@ class FirebaseManager private constructor(private val context: Context) {
         _isDndEnabled.value = user.isDndEnabled
         _blockedNumbers.value = user.blockedNumbers
 
-        // Attach listeners for this user (and re-attach global users listener if logged out previously)
         if (_isFirebaseConfigured.value) {
             if (usersListener == null) {
                 listenToFirestoreUsers()
             }
-            attachUserSpecificListeners(phoneNumber)
+            attachUserSpecificListeners(cleanPhone)
         }
 
-        // Sync with Firestore immediately
-        if (_isFirebaseConfigured.value) {
+        cacheRegisteredUserInMemory(user)
+        return user
+    }
+
+    /**
+     * Multi-path redundant user document synchronization (Firestore gRPC SDK + direct HTTPS REST API)
+     * with 3-round exponential backoff and post-write verification.
+     * Guarantees that new and returning users have their `users/{phoneNumber}` document created
+     * even on cellular CGNAT networks where gRPC streams stall on cold start.
+     */
+    internal suspend fun syncUserDocumentWithRedundancy(
+        user: UserDto,
+        reason: String = "registration"
+    ): UserRegistrationSyncResult {
+        val cleanPhone = ContactsHelper.normalizePhoneNumber(user.phoneNumber).ifBlank { user.phoneNumber.trim() }
+        if (cleanPhone.isBlank()) {
+            return UserRegistrationSyncResult(user, syncedToCloud = false, transportUsed = "INVALID_PHONE", attempts = 0)
+        }
+        // On fresh install or reinstall relogin, local fcmToken may still be empty; mint/fetch fresh token inline before cloud sync
+        val resolvedFcmToken = if (user.fcmToken.isNotBlank()) {
+            user.fcmToken
+        } else {
             try {
-                FirebaseFirestore.getInstance().collection("users")
-                    .document(phoneNumber)
-                    .set(user, com.google.firebase.firestore.SetOptions.merge())
-                    .addOnSuccessListener {
-                        Log.d(TAG, "User $phoneNumber saved to Firestore successfully.")
+                kotlinx.coroutines.withTimeoutOrNull(1200L) {
+                    FirebaseMessaging.getInstance().token.await()
+                }?.takeIf { it.isNotBlank() }?.also { freshToken ->
+                    prefs.edit()
+                        .putString("fcm_token", freshToken)
+                        .putLong("fcm_token_rotated_at", System.currentTimeMillis())
+                        .apply()
+                    _currentUser.value = _currentUser.value?.copy(fcmToken = freshToken)
+                } ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+        val hwFp = user.hardwareFingerprint.ifBlank { com.example.util.DeviceUtils.getPhysicalModelFingerprint() }
+        val canonicalUser = user.copy(
+            phoneNumber = cleanPhone,
+            fcmToken = resolvedFcmToken,
+            hardwareFingerprint = hwFp
+        )
+        val cleanDigits = cleanPhone.replace(Regex("[^0-9]"), "")
+        val targetDocIds = listOfNotNull(
+            cleanPhone,
+            cleanDigits.takeIf { it.length >= 10 && it != cleanPhone }
+        ).distinct()
+
+        val retryBackoffsMs = longArrayOf(0L, 600L, 1400L)
+        var synced = false
+        var transportUsed = "NONE"
+        var attemptCount = 0
+
+        for (attemptIdx in retryBackoffsMs.indices) {
+            val backoff = retryBackoffsMs[attemptIdx]
+            if (backoff > 0L) delay(backoff)
+            attemptCount = attemptIdx + 1
+
+            val roundResult = kotlinx.coroutines.coroutineScope {
+                val grpcDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+                    if (!_isFirebaseConfigured.value) return@async false
+                    try {
+                        kotlinx.coroutines.withTimeoutOrNull(2600L) {
+                            val db = FirebaseFirestore.getInstance()
+                            for (docId in targetDocIds) {
+                                db.collection("users")
+                                    .document(docId)
+                                    .set(canonicalUser.copy(phoneNumber = docId), com.google.firebase.firestore.SetOptions.merge())
+                                    .await()
+                            }
+                            true
+                        } ?: false
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        Log.w(TAG, "gRPC user sync attempt $attemptCount failed for $cleanPhone: ${e.message}")
+                        false
                     }
-                    .addOnFailureListener { e ->
-                        Log.e(TAG, "Error saving user to Firestore: ${e.message}")
+                }
+
+                val restDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+                    try {
+                        kotlinx.coroutines.withTimeoutOrNull(3200L) {
+                            var primaryOk = false
+                            for ((idx, docId) in targetDocIds.withIndex()) {
+                                val ok = com.example.webrtc.CallFirestoreRestClient.upsertUserDocViaRestSuspend(
+                                    user = canonicalUser,
+                                    targetDocId = docId
+                                )
+                                if (idx == 0) primaryOk = ok
+                            }
+                            primaryOk
+                        } ?: false
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        Log.w(TAG, "REST user sync attempt $attemptCount failed for $cleanPhone: ${e.message}")
+                        false
                     }
-            } catch (e: Exception) {
-                Log.e(TAG, "Exception saving user to Firestore: ${e.message}")
+                }
+
+                val grpcOk = grpcDeferred.await()
+                val restOk = restDeferred.await()
+                when {
+                    grpcOk && restOk -> "DUAL_GRPC_AND_REST"
+                    grpcOk -> "FIRESTORE_GRPC"
+                    restOk -> "FIRESTORE_REST_FALLBACK"
+                    else -> null
+                }
+            }
+
+            if (roundResult != null) {
+                synced = true
+                transportUsed = roundResult
+                break
             }
         }
 
-        // Add to local registered users list
-        val currentList = _registeredUsers.value.toMutableList()
-        val index = currentList.indexOfFirst { it.phoneNumber == phoneNumber }
-        if (index != -1) {
-            currentList[index] = user
+        if (synced) {
+            prefs.edit().putBoolean("pending_user_cloud_sync", false).apply()
+            if (transportUsed == "FIRESTORE_REST_FALLBACK") {
+                com.example.util.logging.LksLogger.selfHealEvent(
+                    subsystem = "USER_REGISTRATION",
+                    actionName = "USER_DOC_SYNCED_VIA_REST_FALLBACK",
+                    details = mapOf(
+                        "phone" to cleanPhone,
+                        "reason" to reason,
+                        "attempts" to attemptCount
+                    )
+                )
+            } else {
+                com.example.util.logging.LksLogger.event(
+                    subsystem = "USER_REGISTRATION",
+                    eventName = "USER_DOC_CLOUD_SYNC_SUCCESS",
+                    details = mapOf(
+                        "phone" to cleanPhone,
+                        "reason" to reason,
+                        "transport" to transportUsed,
+                        "attempts" to attemptCount,
+                        "hasPublicKey" to canonicalUser.publicKey.isNotBlank(),
+                        "hasFcmToken" to canonicalUser.fcmToken.isNotBlank()
+                    )
+                )
+            }
+            Log.i(TAG, "✅ User $cleanPhone synced to Firestore ($transportUsed, attempts=$attemptCount, reason=$reason)")
         } else {
-            currentList.add(user)
+            prefs.edit().putBoolean("pending_user_cloud_sync", true).apply()
+            com.example.util.logging.LksLogger.errorEvent(
+                subsystem = "USER_REGISTRATION",
+                errorName = "USER_DOC_CLOUD_SYNC_DEFERRED",
+                details = mapOf(
+                    "phone" to cleanPhone,
+                    "reason" to reason,
+                    "attempts" to attemptCount
+                )
+            )
+            Log.w(TAG, "⚠️ User $cleanPhone cloud sync deferred after $attemptCount attempts — will auto-retry on next heartbeat")
         }
-        _registeredUsers.value = currentList
 
+        return UserRegistrationSyncResult(
+            user = canonicalUser,
+            syncedToCloud = synced,
+            transportUsed = transportUsed,
+            attempts = attemptCount
+        )
+    }
+
+    suspend fun registerUserWithRedundancyAsync(
+        phoneNumber: String,
+        name: String,
+        deviceId: String = "",
+        status: String = ""
+    ): UserRegistrationSyncResult {
+        val user = prepareAndPersistLocalUserSession(phoneNumber, name, deviceId, status)
+        com.example.util.logging.LksLogger.event(
+            subsystem = "USER_REGISTRATION",
+            eventName = "REGISTER_PIPELINE_START",
+            details = mapOf(
+                "phone" to user.phoneNumber,
+                "nameLen" to user.displayName.length,
+                "hasPublicKey" to user.publicKey.isNotBlank()
+            )
+        )
+        val syncResult = syncUserDocumentWithRedundancy(user, reason = "onboarding_registration")
+        fetchAndUpdateFcmToken()
+        return syncResult
+    }
+
+    fun loginWithPhone(phoneNumber: String, name: String, deviceId: String = "", status: String = "") {
+        val user = prepareAndPersistLocalUserSession(phoneNumber, name, deviceId, status)
+        scope.launch {
+            syncUserDocumentWithRedundancy(user, reason = "login_with_phone")
+        }
         // Fetch & update FCM token asynchronously
         fetchAndUpdateFcmToken()
     }
 
     fun syncChatPublicKey(publicKey: String) {
-        if (publicKey.isBlank() || !_isFirebaseConfigured.value) return
+        if (publicKey.isBlank()) return
         val currentPhone = _currentUser.value?.phoneNumber
             ?: prefs.getString("user_phone", null)
             ?: return
-        if (currentPhone.isBlank()) return
-        try {
-            FirebaseFirestore.getInstance().collection("users")
-                .document(currentPhone)
-                .set(mapOf("publicKey" to publicKey), com.google.firebase.firestore.SetOptions.merge())
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to sync chat public key: ${e.message}")
+        val cleanPhone = ContactsHelper.normalizePhoneNumber(currentPhone).ifBlank { currentPhone.trim() }
+        if (cleanPhone.isBlank()) return
+        if (_isFirebaseConfigured.value) {
+            try {
+                FirebaseFirestore.getInstance().collection("users")
+                    .document(cleanPhone)
+                    .set(mapOf("publicKey" to publicKey), com.google.firebase.firestore.SetOptions.merge())
+                    .addOnFailureListener {
+                        scope.launch {
+                            com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                                phoneNumber = cleanPhone,
+                                stringFields = mapOf("publicKey" to publicKey)
+                            )
+                        }
+                    }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to sync chat public key via gRPC, using REST fallback: ${e.message}")
+                scope.launch {
+                    com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                        phoneNumber = cleanPhone,
+                        stringFields = mapOf("publicKey" to publicKey)
+                    )
+                }
+            }
+        } else {
+            scope.launch {
+                com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                    phoneNumber = cleanPhone,
+                    stringFields = mapOf("publicKey" to publicKey)
+                )
+            }
         }
     }
 
@@ -1017,9 +1367,16 @@ class FirebaseManager private constructor(private val context: Context) {
         val phone = _currentUser.value?.phoneNumber?.ifBlank { null }
             ?: prefs.getString("user_phone", "")?.ifBlank { null }
             ?: return
+        val cleanPhone = ContactsHelper.normalizePhoneNumber(phone).ifBlank { phone.trim() }
         val now = System.currentTimeMillis()
         _currentUser.value?.let { user ->
-            _currentUser.value = user.copy(isOnline = isOnline, lastSeen = now)
+            val updated = user.copy(isOnline = isOnline, online = isOnline, lastSeen = now)
+            _currentUser.value = updated
+            if (isOnline && prefs.getBoolean("pending_user_cloud_sync", false)) {
+                scope.launch {
+                    syncUserDocumentWithRedundancy(updated, reason = "deferred_presence_retry")
+                }
+            }
         }
         if (_isFirebaseConfigured.value) {
             val updates = mapOf<String, Any>(
@@ -1027,15 +1384,24 @@ class FirebaseManager private constructor(private val context: Context) {
                 "online" to isOnline,
                 "lastSeen" to now
             )
-            FirebaseFirestore.getInstance().collection("users").document(phone)
+            FirebaseFirestore.getInstance().collection("users").document(cleanPhone)
                 .update(updates)
                 .addOnSuccessListener {
-                    Log.d(TAG, "Presence updated: isOnline=$isOnline for $phone")
+                    Log.d(TAG, "Presence updated: isOnline=$isOnline for $cleanPhone")
                 }
                 .addOnFailureListener {
                     try {
-                        FirebaseFirestore.getInstance().collection("users").document(phone)
+                        FirebaseFirestore.getInstance().collection("users").document(cleanPhone)
                             .set(updates, com.google.firebase.firestore.SetOptions.merge())
+                            .addOnFailureListener {
+                                scope.launch {
+                                    com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                                        phoneNumber = cleanPhone,
+                                        boolFields = mapOf("isOnline" to isOnline, "online" to isOnline),
+                                        longFields = mapOf("lastSeen" to now)
+                                    )
+                                }
+                            }
                     } catch (_: Exception) {}
                 }
         }
@@ -1222,31 +1588,53 @@ class FirebaseManager private constructor(private val context: Context) {
         if (current != null) {
             val updated = current.copy(fcmToken = token)
             _currentUser.value = updated
+            cacheRegisteredUserInMemory(updated)
         }
 
-        val phone = current?.phoneNumber ?: prefs.getString("user_phone", null) ?: return
-        if (_isFirebaseConfigured.value && phone.isNotBlank()) {
+        val rawPhone = current?.phoneNumber ?: prefs.getString("user_phone", null) ?: return
+        val phone = ContactsHelper.normalizePhoneNumber(rawPhone).ifBlank { rawPhone.trim() }
+        if (phone.isBlank()) return
+        val now = System.currentTimeMillis()
+        val cleanDigits = phone.replace(Regex("[^0-9]"), "")
+        val targetDocIds = listOfNotNull(
+            phone,
+            cleanDigits.takeIf { it.length >= 10 && it != phone }
+        ).distinct()
+
+        if (_isFirebaseConfigured.value) {
             val db = FirebaseFirestore.getInstance()
             val tokenData = mapOf(
                 "fcmToken" to token,
                 "invalidatedFcmToken" to "",
-                "lastSeen" to System.currentTimeMillis()
+                "lastSeen" to now
             )
-            db.collection("users")
-                .document(phone)
-                .set(tokenData, com.google.firebase.firestore.SetOptions.merge())
-                .addOnSuccessListener {
-                    Log.d(TAG, "FCM token updated in Firestore for $phone")
-                }
-                .addOnFailureListener { e ->
-                    Log.e(TAG, "Failed to update FCM token in Firestore: ${e.message}")
-                }
-
-            val cleanDigits = phone.replace(Regex("[^0-9]"), "")
-            if (cleanDigits.isNotBlank() && cleanDigits != phone) {
+            for (docId in targetDocIds) {
                 db.collection("users")
-                    .document(cleanDigits)
+                    .document(docId)
                     .set(tokenData, com.google.firebase.firestore.SetOptions.merge())
+                    .addOnSuccessListener {
+                        Log.d(TAG, "FCM token updated in Firestore for $docId")
+                    }
+                    .addOnFailureListener { e ->
+                        Log.w(TAG, "Failed to update FCM token via gRPC for $docId (${e.message}), using HTTPS REST fallback")
+                        scope.launch {
+                            com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                                phoneNumber = docId,
+                                stringFields = mapOf("fcmToken" to token, "invalidatedFcmToken" to ""),
+                                longFields = mapOf("lastSeen" to now)
+                            )
+                        }
+                    }
+            }
+        } else {
+            scope.launch {
+                for (docId in targetDocIds) {
+                    com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                        phoneNumber = docId,
+                        stringFields = mapOf("fcmToken" to token, "invalidatedFcmToken" to ""),
+                        longFields = mapOf("lastSeen" to now)
+                    )
+                }
             }
         }
     }

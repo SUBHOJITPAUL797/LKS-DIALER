@@ -806,6 +806,22 @@ class WebRtcEngine private constructor(private val context: Context) {
 
     private fun createVideoTrack(startCaptureNow: Boolean = true) {
         if (peerConnectionFactory == null) return
+        // Clean up any leftover video capturer/source/helper before creating a new track on re-upgrade
+        val prevCapturer = videoCapturer
+        val prevSource = videoSource
+        val prevHelper = surfaceTextureHelper
+        val prevTrack = _state.value.localVideoTrack
+        if (prevCapturer != null || prevSource != null || prevHelper != null || prevTrack != null) {
+            videoCapturer = null
+            videoSource = null
+            surfaceTextureHelper = null
+            _state.value = _state.value.copy(localVideoTrack = null)
+            try { prevCapturer?.stopCapture() } catch (_: Throwable) {}
+            try { prevCapturer?.dispose() } catch (_: Throwable) {}
+            try { prevTrack?.dispose() } catch (_: Throwable) {}
+            try { prevSource?.dispose() } catch (_: Throwable) {}
+            try { prevHelper?.dispose() } catch (_: Throwable) {}
+        }
         try {
             val enumerator = Camera2Enumerator(context)
             val deviceNames = enumerator.deviceNames
@@ -4676,8 +4692,8 @@ class WebRtcEngine private constructor(private val context: Context) {
             // Fallback: If remote callType reverted to AUDIO while local is still in VIDEO
             if (call.callType == CallType.AUDIO && _state.value.callType == CallType.VIDEO &&
                 call.videoUpgradeStatus != com.example.data.model.VideoUpgradeStatus.REQUESTED &&
-                call.videoUpgradeStatus != com.example.data.model.VideoUpgradeStatus.ACCEPTED &&
-                !isDirectVideoCall) {
+                call.videoUpgradeStatus != com.example.data.model.VideoUpgradeStatus.ACCEPTED
+            ) {
                 Log.i("WebRtcEngine", "Remote callType is AUDIO while local is VIDEO -> reverting to AUDIO")
                 revertToAudioCall("Switched to Audio")
             }
@@ -4897,10 +4913,6 @@ class WebRtcEngine private constructor(private val context: Context) {
             return
         }
         val currentCall = _state.value.activeCall
-        if (currentCall?.callType == CallType.VIDEO || isDirectVideoCall) {
-            Log.w("WebRtcEngine", "requestVideoUpgrade skipped: call is already VIDEO")
-            return
-        }
         val callId = currentCall?.callId?.takeIf { it.isNotBlank() } ?: activeCallSessionId ?: ""
         if (callId.isBlank()) {
             Log.w("WebRtcEngine", "Cannot request video upgrade: callId is blank!")
@@ -5058,6 +5070,7 @@ class WebRtcEngine private constructor(private val context: Context) {
     fun revertToAudioCall(reason: String = "Switched to Audio") {
         if (_state.value.callType != CallType.VIDEO) return
         Log.i("WebRtcEngine", "reverting to audio call: reason=$reason")
+        isDirectVideoCall = false
         videoUpgradeWatchdogJob?.cancel()
         videoUpgradeWatchdogJob = null
 
@@ -5083,6 +5096,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         // 2. Immediately update state back to AUDIO so UI detaches video renderers cleanly
         _state.value = _state.value.copy(
             callType = CallType.AUDIO,
+            activeCall = currentCall?.copy(callType = CallType.AUDIO, videoUpgradeStatus = null),
             localVideoTrack = null,
             remoteVideoTrack = null,
             isCameraOn = false,
@@ -5100,9 +5114,13 @@ class WebRtcEngine private constructor(private val context: Context) {
             try { oldSurfaceHelper?.dispose() } catch (_: Throwable) {}
         }
 
-        // 4. Update Firestore so peer device immediately knows to revert to AUDIO
+        // 4. Update Firestore (gRPC + REST) so peer device immediately knows to revert to AUDIO
         val callId = currentCall?.callId?.takeIf { it.isNotBlank() } ?: activeCallSessionId ?: ""
         if (callId.isNotBlank()) {
+            patchCallDocViaRest(
+                callId = callId,
+                stringFields = mapOf("callType" to CallType.AUDIO.name)
+            )
             try {
                 firestore.collection("calls").document(callId).update(
                     "callType", CallType.AUDIO.name,
@@ -5134,14 +5152,21 @@ class WebRtcEngine private constructor(private val context: Context) {
             return
         }
         
-        // 1. Create and add local video track safely
+        // 1. Create and attach local video track safely (reusing an existing vacant video RtpSender if present)
         try {
             createVideoTrack(startCaptureNow = true)
             _state.value.localVideoTrack?.let { track ->
                 try {
-                    peerConnection?.addTrack(track, listOf("ARDAMS"))
+                    val audioSender = peerConnection?.senders?.find { it.track()?.kind() == "audio" }
+                    val vacantVideoSender = peerConnection?.senders?.find { it != audioSender && it.track() == null }
+                    if (vacantVideoSender != null && vacantVideoSender.setTrack(track, false)) {
+                        Log.i("WebRtcEngine", "Reused existing video RtpSender on video re-upgrade")
+                    } else {
+                        peerConnection?.addTrack(track, listOf("ARDAMS"))
+                    }
+                    adaptVideoQuality(_state.value.networkQualityBars)
                 } catch (e: Exception) {
-                    Log.w("WebRtcEngine", "peerConnection.addTrack for video failed: ${e.message}")
+                    Log.w("WebRtcEngine", "peerConnection attach video track failed: ${e.message}")
                 }
             }
         } catch (e: Exception) {
@@ -5151,6 +5176,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         // 2. Update UI state to video
         _state.value = _state.value.copy(
             callType = CallType.VIDEO,
+            activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO),
             isCameraOn = true,
             connectionStatusText = "Connecting Video..."
         )
@@ -5561,6 +5587,22 @@ class WebRtcEngine private constructor(private val context: Context) {
             if (_state.value.callType == CallType.VIDEO) {
                 isDirectVideoCall = false
                 revertToAudioCall("Switched to Audio")
+            } else if (_state.value.videoUpgradePhase == VideoUpgradePhase.OUTGOING_REQUESTED) {
+                val callId = _state.value.activeCall?.callId?.takeIf { it.isNotBlank() } ?: activeCallSessionId ?: ""
+                _state.value = _state.value.copy(
+                    videoUpgradePhase = VideoUpgradePhase.NONE,
+                    connectionStatusText = if (isPeerOrIceConnected()) "Connected" else "Connecting audio..."
+                )
+                if (callId.isNotBlank()) {
+                    try {
+                        firestore.collection("calls").document(callId).update(
+                            mapOf(
+                                "videoUpgradeStatus" to null,
+                                "videoUpgradeRequestedBy" to null
+                            )
+                        )
+                    } catch (_: Exception) {}
+                }
             }
         }
     }

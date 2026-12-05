@@ -1157,8 +1157,8 @@ class MainActivity : ComponentActivity() {
                                     ProfileSetupScreen(
                                         phoneNumber = route.phoneNumber,
                                         deviceId = route.deviceId,
-                                        onProfileComplete = { name, status ->
-                                            firebaseManager.loginWithPhone(route.phoneNumber, name, route.deviceId, status)
+                                        firebaseManager = firebaseManager,
+                                        onProfileComplete = { _, _ ->
                                             currentRoute = AppRoute.Main()
                                         },
                                         onBackClick = { currentRoute = AppRoute.PhoneInput }

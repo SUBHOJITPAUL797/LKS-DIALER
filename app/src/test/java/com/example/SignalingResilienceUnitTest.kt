@@ -525,4 +525,174 @@ class SignalingResilienceUnitTest {
             cfTurnUrls
         )
     }
+
+    @Test
+    fun restClient_serializesAndParsesUserDtoRoundTripWithUpdateMask() {
+        val originalUser = com.example.data.model.UserDto(
+            phoneNumber = "+919876543210",
+            displayName = "Subhojit LKS",
+            statusMessage = "Online • Ready for Calls",
+            registeredDeviceId = "DEV-AND-a1b2c3d4e5f60718",
+            hardwareFingerprint = "DEV-HW-9988776655443322",
+            fcmToken = "fcm_token_sample_123",
+            publicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE123456",
+            isOnline = true,
+            online = true,
+            lastSeen = 1796400000000L,
+            createdAt = 1796300000000L,
+            blockedNumbers = listOf("+911111222233"),
+            isDndEnabled = false
+        )
+
+        val (bodyJson, maskKeys) = CallFirestoreRestClient.buildUserDocRestPayload(originalUser)
+        assertTrue(maskKeys.contains("phoneNumber"))
+        assertTrue(maskKeys.contains("displayName"))
+        assertTrue(maskKeys.contains("registeredDeviceId"))
+        assertTrue(maskKeys.contains("hardwareFingerprint"))
+        assertTrue(maskKeys.contains("publicKey"))
+        assertTrue(maskKeys.contains("fcmToken"))
+        // Blank optional fields like webToken or profilePictureUrl should be omitted from mask so merge preserves existing values
+        org.junit.Assert.assertFalse(maskKeys.contains("webToken"))
+        org.junit.Assert.assertFalse(maskKeys.contains("profilePictureUrl"))
+
+        val parsedUser = CallFirestoreRestClient.parseUserDtoFromDocJson(
+            fallbackPhone = "+919876543210",
+            docObj = org.json.JSONObject(bodyJson)
+        )
+        org.junit.Assert.assertNotNull(parsedUser)
+        assertEquals("+919876543210", parsedUser!!.phoneNumber)
+        assertEquals("Subhojit LKS", parsedUser.displayName)
+        assertEquals("Online • Ready for Calls", parsedUser.statusMessage)
+        assertEquals("DEV-AND-a1b2c3d4e5f60718", parsedUser.registeredDeviceId)
+        assertEquals("DEV-HW-9988776655443322", parsedUser.hardwareFingerprint)
+        assertEquals("fcm_token_sample_123", parsedUser.fcmToken)
+        assertEquals("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE123456", parsedUser.publicKey)
+        assertTrue(parsedUser.isOnline)
+        assertEquals(listOf("+911111222233"), parsedUser.blockedNumbers)
+    }
+
+    @Test
+    fun deviceUtils_allowsUninstallReinstallReloginOnSameDeviceAndBlocksDifferentPhone() {
+        // 1. Exact ANDROID_ID match after uninstall & reinstall on the same phone -> ALLOWED
+        assertTrue(
+            com.example.util.DeviceUtils.isAuthorizedDeviceForReloginPure(
+                remoteRegisteredDeviceId = "DEV-AND-8f9e1a2b3c4d5e6f",
+                remoteHardwareFingerprint = "DEV-HW-1122334455667788",
+                currentDeviceId = "DEV-AND-8f9e1a2b3c4d5e6f",
+                currentHardwareFingerprint = "DEV-HW-1122334455667788",
+                currentModelFingerprint = "DEV-MOD-aabbccddeeff",
+                phoneNumber = "+919876543210",
+                detectedSimNumber = null
+            )
+        )
+
+        // 2. ANDROID_ID changed across debug/release APK signing key reinstall, OR legacy DEV-UUID-* record,
+        //    but physical hardware fingerprint matches -> ALLOWED
+        assertTrue(
+            com.example.util.DeviceUtils.isAuthorizedDeviceForReloginPure(
+                remoteRegisteredDeviceId = "DEV-UUID-7a8b9c0d",
+                remoteHardwareFingerprint = "DEV-HW-1122334455667788",
+                currentDeviceId = "DEV-AND-newsigningkey999",
+                currentHardwareFingerprint = "DEV-HW-1122334455667788",
+                currentModelFingerprint = "DEV-MOD-aabbccddeeff",
+                phoneNumber = "+919876543210",
+                detectedSimNumber = null
+            )
+        )
+
+        // 3. Self-heal when remote registeredDeviceId was previously overwritten by Web companion login -> ALLOWED
+        assertTrue(
+            com.example.util.DeviceUtils.isAuthorizedDeviceForReloginPure(
+                remoteRegisteredDeviceId = "web-device-1796001122",
+                remoteHardwareFingerprint = "",
+                currentDeviceId = "DEV-AND-8f9e1a2b3c4d5e6f",
+                currentHardwareFingerprint = "DEV-HW-1122334455667788",
+                currentModelFingerprint = "DEV-MOD-aabbccddeeff",
+                phoneNumber = "+919876543210",
+                detectedSimNumber = null
+            )
+        )
+
+        // 4. Physical SIM card match on the device for the target phone number -> ALLOWED
+        assertTrue(
+            com.example.util.DeviceUtils.isAuthorizedDeviceForReloginPure(
+                remoteRegisteredDeviceId = "DEV-UUID-oldrandom123",
+                remoteHardwareFingerprint = "",
+                currentDeviceId = "DEV-AND-8f9e1a2b3c4d5e6f",
+                currentHardwareFingerprint = "DEV-HW-1122334455667788",
+                currentModelFingerprint = "DEV-MOD-aabbccddeeff",
+                phoneNumber = "+919876543210",
+                detectedSimNumber = "9876543210"
+            )
+        )
+
+        // 5. Completely different phone (different deviceId, different hardwareFingerprint, no matching SIM) -> BLOCKED
+        org.junit.Assert.assertFalse(
+            com.example.util.DeviceUtils.isAuthorizedDeviceForReloginPure(
+                remoteRegisteredDeviceId = "DEV-AND-originalphone111",
+                remoteHardwareFingerprint = "DEV-HW-originalhw111111",
+                currentDeviceId = "DEV-AND-attackerphone999",
+                currentHardwareFingerprint = "DEV-HW-attackerhw999999",
+                currentModelFingerprint = "DEV-MOD-attackermod9",
+                phoneNumber = "+919876543210",
+                detectedSimNumber = "+919111222333"
+            )
+        )
+    }
+
+    @Test
+    fun restClient_parsesPreAnswerSdpAndCallIdentitySanitizerPreservesIt() {
+        val callDocJson = """
+            {
+              "name": "projects/lks-dialer/databases/(default)/documents/calls/call-0ms-test",
+              "fields": {
+                "callId": {"stringValue": "call-0ms-test"},
+                "callerNumber": {"stringValue": "+918927408840"},
+                "calleeNumber": {"stringValue": "+912631200445"},
+                "callType": {"stringValue": "AUDIO"},
+                "status": {"stringValue": "RINGING"},
+                "offerSdp": {"stringValue": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:off1"},
+                "preAnswerSdp": {"stringValue": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:preAns1"}
+              }
+            }
+        """.trimIndent()
+
+        val parsed = CallFirestoreRestClient.parseCallDtoFromDocJson("call-0ms-test", org.json.JSONObject(callDocJson))
+        org.junit.Assert.assertNotNull(parsed)
+        assertEquals("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:preAns1", parsed!!.preAnswerSdp)
+
+        // Partial update arriving later without preAnswerSdp must preserve the existing preAnswerSdp
+        val partialUpdate = parsed.copy(preAnswerSdp = null, status = CallStatus.ANSWERED)
+        val merged = com.example.data.model.CallIdentitySanitizer.mergeCallPreservingIdentity(
+            existing = parsed,
+            incoming = partialUpdate
+        )
+        assertEquals("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:preAns1", merged.preAnswerSdp)
+        assertEquals(CallStatus.ANSWERED, merged.status)
+    }
+
+    @Test
+    fun videoFilterConfig_roundTripsCompactWireFormatAndLksFilterGlDrawerUpdatesConfig() {
+        val drawer = com.example.ui.screens.call.LksFilterGlDrawer()
+        for (preset in com.example.data.model.VideoFilterPreset.entries) {
+            val cfg = com.example.data.model.VideoFilterConfig(
+                preset = preset,
+                brightness = 0.12f,
+                contrast = 1.15f,
+                warmth = -0.08f,
+                vignette = 0.25f,
+                studioRimLight = true
+            )
+            drawer.updateFilterConfig(cfg)
+            val wire = cfg.toCompactString()
+            val decoded = com.example.data.model.VideoFilterConfig.fromCompactString(wire)
+            assertEquals(preset, decoded.preset)
+            assertEquals(0.12f, decoded.brightness, 0.01f)
+            assertEquals(1.15f, decoded.contrast, 0.01f)
+            assertEquals(-0.08f, decoded.warmth, 0.01f)
+            assertEquals(0.25f, decoded.vignette, 0.01f)
+            assertTrue(decoded.studioRimLight)
+        }
+        drawer.release()
+    }
 }

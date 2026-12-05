@@ -913,11 +913,23 @@ fun PhoneInputScreen(
             // Phone Number Input
             OutlinedTextField(
                 value = phoneNumberInput,
-                onValueChange = {
+                onValueChange = { rawInput ->
                     if (verificationPhase is PhoneVerificationPhase.Blocked) {
                         verificationPhase = PhoneVerificationPhase.Idle
                     }
-                    if (it.length <= 15) phoneNumberInput = it.filter { ch -> ch.isDigit() }
+                    val digitsOnly = rawInput.filter { ch -> ch.isDigit() }
+                    val dialDigits = selectedCountry.dialCode.filter { ch -> ch.isDigit() }
+                    val sanitized = if (dialDigits.isNotEmpty() &&
+                        digitsOnly.length > 10 &&
+                        digitsOnly.startsWith(dialDigits)
+                    ) {
+                        digitsOnly.removePrefix(dialDigits).trimStart('0')
+                    } else if (digitsOnly.length == 11 && digitsOnly.startsWith("0")) {
+                        digitsOnly.trimStart('0')
+                    } else {
+                        digitsOnly
+                    }
+                    if (sanitized.length <= 15) phoneNumberInput = sanitized
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1057,21 +1069,35 @@ fun PhoneInputScreen(
                 onClick = {
                     scope.launch {
                         verificationPhase = PhoneVerificationPhase.Verifying
-                        delay(350)
-
                         val fullNumber = CountryCodes.formatPhoneNumber(selectedCountry.dialCode, phoneNumberInput)
+                        com.example.util.logging.LksLogger.breadcrumb(
+                            "ONBOARDING",
+                            "User tapped Continue & Verify for $fullNumber"
+                        )
                         val result = firebaseManager.verifyAndRegisterNumberAsync(fullNumber, currentDeviceId)
 
                         when (result) {
                             is RegisterResult.Success -> {
+                                com.example.util.logging.LksLogger.breadcrumb(
+                                    "ONBOARDING",
+                                    "Existing user verified for ${result.user.phoneNumber} — entering main app"
+                                )
                                 verificationPhase = PhoneVerificationPhase.Idle
                                 onLoginSuccess(result.user)
                             }
                             is RegisterResult.NewUser -> {
+                                com.example.util.logging.LksLogger.breadcrumb(
+                                    "ONBOARDING",
+                                    "New user eligible for ${result.phoneNumber} — proceeding to profile setup"
+                                )
                                 verificationPhase = PhoneVerificationPhase.Idle
                                 onNewUser(result.phoneNumber, currentDeviceId)
                             }
                             is RegisterResult.DeviceBlocked -> {
+                                com.example.util.logging.LksLogger.breadcrumb(
+                                    "ONBOARDING",
+                                    "Registration blocked for ${result.phoneNumber} (bound to another device)"
+                                )
                                 verificationPhase = PhoneVerificationPhase.Blocked(
                                     "This phone number (${result.phoneNumber}) is already registered on another device. For your security, another device cannot sign in with this number."
                                 )
@@ -1098,7 +1124,7 @@ fun PhoneInputScreen(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "VERIFYING ACCOUNT...",
+                        text = "VERIFYING (gRPC + REST)...",
                         fontFamily = JetBrainsMonoFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
@@ -1137,13 +1163,16 @@ private sealed interface PhoneVerificationPhase {
 fun ProfileSetupScreen(
     phoneNumber: String,
     deviceId: String,
+    firebaseManager: FirebaseManager? = null,
     onProfileComplete: (name: String, status: String) -> Unit,
     onBackClick: (() -> Unit)? = null
 ) {
     val surfaceStyle = LocalSurfaceStyle.current
+    val scope = rememberCoroutineScope()
 
     var nameInput by remember { mutableStateOf("") }
     var statusMessageInput by remember { mutableStateOf("Available on RB DIALER") }
+    var isRegisteringProfile by remember { mutableStateOf(false) }
 
     val statusPresets = remember {
         listOf(
@@ -1167,7 +1196,7 @@ fun ProfileSetupScreen(
             totalSteps = 3,
             stepLabel = "COMPLETE YOUR PROFILE",
             accentColor = CyberMint,
-            onBackClick = onBackClick
+            onBackClick = if (isRegisteringProfile) null else onBackClick
         )
 
         Column(
@@ -1290,6 +1319,7 @@ fun ProfileSetupScreen(
             OutlinedTextField(
                 value = nameInput,
                 onValueChange = { if (it.length <= 40) nameInput = it },
+                enabled = !isRegisteringProfile,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("operator_name_input"),
@@ -1316,6 +1346,7 @@ fun ProfileSetupScreen(
             OutlinedTextField(
                 value = statusMessageInput,
                 onValueChange = { if (it.length <= 80) statusMessageInput = it },
+                enabled = !isRegisteringProfile,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("operator_status_input"),
@@ -1347,7 +1378,7 @@ fun ProfileSetupScreen(
                 statusPresets.forEach { preset ->
                     val isSelected = statusMessageInput == preset
                     Surface(
-                        onClick = { statusMessageInput = preset },
+                        onClick = { if (!isRegisteringProfile) statusMessageInput = preset },
                         shape = RoundedCornerShape(50),
                         color = if (isSelected) CyberMint.copy(alpha = 0.20f) else HudSurfaceContainer,
                         border = BorderStroke(
@@ -1376,33 +1407,77 @@ fun ProfileSetupScreen(
                 .padding(horizontal = 20.dp, vertical = 14.dp)
         ) {
             Button(
-                onClick = { onProfileComplete(nameInput.trim(), statusMessageInput.trim()) },
+                onClick = {
+                    if (isRegisteringProfile) return@Button
+                    val cleanName = nameInput.trim()
+                    val cleanStatus = statusMessageInput.trim().ifBlank { "Available on RB DIALER" }
+                    if (firebaseManager != null) {
+                        scope.launch {
+                            isRegisteringProfile = true
+                            com.example.util.logging.LksLogger.breadcrumb(
+                                "ONBOARDING",
+                                "Completing new user registration for $phoneNumber ($cleanName)"
+                            )
+                            kotlinx.coroutines.withTimeoutOrNull(1800L) {
+                                firebaseManager.registerUserWithRedundancyAsync(
+                                    phoneNumber = phoneNumber,
+                                    name = cleanName,
+                                    deviceId = deviceId,
+                                    status = cleanStatus
+                                )
+                            } ?: run {
+                                // Ensure local session is persisted and background redundant sync continues
+                                firebaseManager.loginWithPhone(phoneNumber, cleanName, deviceId, cleanStatus)
+                            }
+                            isRegisteringProfile = false
+                            onProfileComplete(cleanName, cleanStatus)
+                        }
+                    } else {
+                        onProfileComplete(cleanName, cleanStatus)
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp)
                     .testTag("save_profile_button"),
-                enabled = nameInput.trim().isNotBlank(),
+                enabled = nameInput.trim().isNotBlank() && !isRegisteringProfile,
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = CyberMint,
                     contentColor = Color(0xFF0B1118)
                 )
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.RocketLaunch,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
+                if (isRegisteringProfile) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        color = Color(0xFF0B1118),
+                        strokeWidth = 2.2.dp
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "COMPLETE & LAUNCH RB DIALER",
-                        fontFamily = SpaceGroteskFontFamily,
+                        text = "SECURING E2EE PROFILE...",
+                        fontFamily = JetBrainsMonoFontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        fontSize = 13.sp,
+                        maxLines = 1
                     )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.RocketLaunch,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "COMPLETE & LAUNCH RB DIALER",
+                            fontFamily = SpaceGroteskFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

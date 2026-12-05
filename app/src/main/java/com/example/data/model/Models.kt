@@ -18,6 +18,7 @@ data class UserDto(
     val createdAt: Long = 0L,
     val privacyWhoCanCall: String = "EVERYONE",
     val registeredDeviceId: String = "",
+    val hardwareFingerprint: String = "",
     val blockedNumbers: List<String> = emptyList(),
     @get:PropertyName("isDndEnabled") @set:PropertyName("isDndEnabled")
     var isDndEnabled: Boolean = false,
