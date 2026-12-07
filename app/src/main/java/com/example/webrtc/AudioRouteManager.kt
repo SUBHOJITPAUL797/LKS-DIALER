@@ -31,7 +31,8 @@ sealed interface AudioRoutePhase {
         val explicitOverrideAtMs: Long = 0L,
         val lastNonBtDevice: AudioDeviceType = AudioDeviceType.EARPIECE,
         val focusGrantedAtMs: Long = 0L,
-        val lastTelecomRoute: Int? = null
+        val lastTelecomRoute: Int? = null,
+        val callType: CallType = CallType.AUDIO
     ) : AudioRoutePhase
     data class InterruptedByCellular(val resumeState: Active) : AudioRoutePhase
 }
@@ -187,15 +188,30 @@ class AudioRouteManager(
     }
 
     fun configureAudio(callType: CallType) {
-        val preferred = (phase as? AudioRoutePhase.Unconfigured)?.preferredDevice ?: currentSelectedDevice
-        val isSpeaker = callType == CallType.VIDEO || preferred == AudioDeviceType.SPEAKERPHONE
+        val prevActive = activePhaseOrNull()
+        val isDowngradingFromVideo = callType == CallType.AUDIO && prevActive?.callType == CallType.VIDEO
+        val rawPreferred = (phase as? AudioRoutePhase.Unconfigured)?.preferredDevice ?: currentSelectedDevice
+        val preferred = if (isDowngradingFromVideo && rawPreferred == AudioDeviceType.SPEAKERPHONE) {
+            AudioDeviceType.EARPIECE
+        } else {
+            rawPreferred
+        }
+        val isSpeaker = callType == CallType.VIDEO || (!isDowngradingFromVideo && preferred == AudioDeviceType.SPEAKERPHONE)
         val initialNonBt = if (isSpeaker) AudioDeviceType.SPEAKERPHONE else AudioDeviceType.EARPIECE
         phase = AudioRoutePhase.Active(
             selectedDevice = if (isSpeaker) AudioDeviceType.SPEAKERPHONE else preferred,
             lastNonBtDevice = initialNonBt,
-            explicitOverride = if (preferred == AudioDeviceType.SPEAKERPHONE) AudioDeviceType.SPEAKERPHONE else null
+            explicitOverride = if (!isDowngradingFromVideo && preferred == AudioDeviceType.SPEAKERPHONE) AudioDeviceType.SPEAKERPHONE else null,
+            callType = callType
         )
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        if (!isSpeaker) {
+            // Immediately clear any residual loudspeaker state left over from incoming ringtone playback
+            try {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = false
+            } catch (_: Exception) {}
+        }
 
         // Activate Samsung One UI Voice Focus hardware noise suppression pipeline
         com.example.util.SamsungVoiceFocusManager.start(isSpeaker = isSpeaker, context = context)
@@ -914,10 +930,41 @@ class AudioRouteManager(
         Log.d(TAG, "Telecom onTelecomAudioRouteChanged: targetType=$targetType, current=$current, explicit=$explicit")
         com.example.util.logging.LksLogger.breadcrumb("AUDIO_ROUTE", "Telecom route event: target=$targetType, current=$current, explicit=$explicit")
 
+        // 🛡️ UNSOLICITED TELECOM LOUDSPEAKER HIJACK GUARD (AUDIO CALLS):
+        // During incoming ringing, LksIncomingRingtonePlayer sets isSpeakerphoneOn=true so the ringtone plays loudly.
+        // When the call is answered, Android Telecom often emits a delayed onCallAudioStateChanged(ROUTE_SPEAKER)
+        // even though the user never pressed Speaker in our UI. Never let Telecom flip an AUDIO call to SPEAKERPHONE
+        // unless the user explicitly selected SPEAKERPHONE!
+        if (active.callType == CallType.AUDIO &&
+            targetType == AudioDeviceType.SPEAKERPHONE &&
+            explicit != AudioDeviceType.SPEAKERPHONE &&
+            current != AudioDeviceType.SPEAKERPHONE
+        ) {
+            Log.i(TAG, "🛡️ Ignoring unsolicited Telecom transition to SPEAKERPHONE during AUDIO call (staying on $current)")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    val desiredTelecomRoute = when (current) {
+                        AudioDeviceType.BLUETOOTH -> android.telecom.CallAudioState.ROUTE_BLUETOOTH
+                        AudioDeviceType.WIRED_HEADSET -> android.telecom.CallAudioState.ROUTE_WIRED_HEADSET
+                        else -> android.telecom.CallAudioState.ROUTE_EARPIECE
+                    }
+                    if (com.example.services.LksConnectionService.setAudioRoute(desiredTelecomRoute)) {
+                        updateActivePhase { it.copy(lastTelecomRoute = desiredTelecomRoute) }
+                    }
+                } catch (_: Exception) {}
+            }
+            val currentOption = active.availableDevices.firstOrNull { it.type == current }
+                ?: AudioDeviceOption(id = "${current.name.lowercase()}_default", name = current.name, type = current)
+            selectAudioDevice(currentOption, updateDeviceList = false, forceApply = true, isUserSelection = false)
+            return
+        }
+
         // 🛡️ PERMANENT LOUDSPEAKER PROTECTION:
-        // If the call is currently on SPEAKERPHONE or user explicitly selected SPEAKERPHONE,
+        // If the user explicitly selected SPEAKERPHONE or this is a VIDEO call on SPEAKERPHONE,
         // Telecom MUST NEVER automatically degrade the audio route to EARPIECE!
-        if ((current == AudioDeviceType.SPEAKERPHONE || explicit == AudioDeviceType.SPEAKERPHONE) && targetType == AudioDeviceType.EARPIECE) {
+        if ((explicit == AudioDeviceType.SPEAKERPHONE || (active.callType == CallType.VIDEO && current == AudioDeviceType.SPEAKERPHONE)) &&
+            targetType == AudioDeviceType.EARPIECE
+        ) {
             Log.d(TAG, "🛡️ Ignoring Telecom transition to EARPIECE because call is locked on SPEAKERPHONE")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {

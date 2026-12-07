@@ -143,7 +143,8 @@ internal class CallFirestoreRestClient(
             val resolvedFallbackId = fallbackCallId.ifBlank { docNameId ?: "" }
             fun str(k: String) = fields.optJSONObject(k)?.optString("stringValue")?.takeIf { it.isNotBlank() }
             fun num(k: String) = fields.optJSONObject(k)?.optString("integerValue")?.toLongOrNull() ?: 0L
-            fun boolVal(k: String) = fields.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
+            fun boolVal(k: String, defaultVal: Boolean = false) =
+                fields.optJSONObject(k)?.optBoolean("booleanValue", defaultVal) ?: defaultVal
             fun strList(k: String): List<String> {
                 val vals = fields.optJSONObject(k)?.optJSONObject("arrayValue")?.optJSONArray("values") ?: return emptyList()
                 return (0 until vals.length()).mapNotNull { i -> vals.optJSONObject(i)?.optString("stringValue")?.takeIf { it.isNotBlank() } }
@@ -170,6 +171,10 @@ internal class CallFirestoreRestClient(
                 videoUpgradeRequestedBy = str("videoUpgradeRequestedBy"),
                 isOnHold = boolVal("isOnHold") || boolVal("onHold"),
                 heldBy = str("heldBy"),
+                callerMuted = boolVal("callerMuted", false),
+                calleeMuted = boolVal("calleeMuted", false),
+                callerCameraOn = boolVal("callerCameraOn", true),
+                calleeCameraOn = boolVal("calleeCameraOn", true),
                 callerCandidates = strList("callerCandidates"),
                 calleeCandidates = strList("calleeCandidates"),
                 callerTuneTitle = str("callerTuneTitle"),
@@ -572,10 +577,11 @@ internal class CallFirestoreRestClient(
         callId: String,
         stringFields: Map<String, String> = emptyMap(),
         longFields: Map<String, Long> = emptyMap(),
+        boolFields: Map<String, Boolean> = emptyMap(),
         listFields: Map<String, List<String>> = emptyMap()
     ) {
-        if (callId.isBlank() || (stringFields.isEmpty() && longFields.isEmpty() && listFields.isEmpty())) return
-        val isCandidateOnlyPatch = stringFields.isEmpty() && longFields.isEmpty() &&
+        if (callId.isBlank() || (stringFields.isEmpty() && longFields.isEmpty() && boolFields.isEmpty() && listFields.isEmpty())) return
+        val isCandidateOnlyPatch = stringFields.isEmpty() && longFields.isEmpty() && boolFields.isEmpty() &&
             listFields.keys.all { it == "callerCandidates" || it == "calleeCandidates" }
         val snapshotLists = listFields.mapValues { it.value.toList() }
         if (snapshotLists.isNotEmpty()) {
@@ -620,6 +626,10 @@ internal class CallFirestoreRestClient(
                 for ((k, v) in longFields) {
                     allKeys.add(k)
                     fieldsObj.put(k, JSONObject().put("integerValue", v.toString()))
+                }
+                for ((k, v) in boolFields) {
+                    allKeys.add(k)
+                    fieldsObj.put(k, JSONObject().put("booleanValue", v))
                 }
                 for ((k, list) in effectiveListFields) {
                     allKeys.add(k)

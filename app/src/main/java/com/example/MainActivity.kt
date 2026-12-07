@@ -1508,7 +1508,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                                 CallStatus.ANSWERED -> {
-                                    if (rtcState.callType == CallType.VIDEO || activeCall.callType == CallType.VIDEO) {
+                                    if (rtcState.callType == CallType.VIDEO) {
                                         ActiveVideoCallScreen(
                                             state = rtcState,
                                             profilePicUrl = otherPartyProfilePic,

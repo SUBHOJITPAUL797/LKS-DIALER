@@ -50,8 +50,15 @@ class WebRtcEngine private constructor(private val context: Context) {
         callId: String,
         stringFields: Map<String, String> = emptyMap(),
         longFields: Map<String, Long> = emptyMap(),
-        listFields: Map<String, List<String>> = emptyMap()
-    ) = restClient.patchCallDocViaRest(callId, stringFields, longFields, listFields)
+        listFields: Map<String, List<String>> = emptyMap(),
+        boolFields: Map<String, Boolean> = emptyMap()
+    ) = restClient.patchCallDocViaRest(
+        callId = callId,
+        stringFields = stringFields,
+        longFields = longFields,
+        boolFields = boolFields,
+        listFields = listFields
+    )
 
     private suspend fun fetchCallDocRaceServerAndRest(
         callId: String,
@@ -623,6 +630,10 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
     }
 
+    private val voiceIsolationProcessor = StudioVoiceIsolationProcessor()
+    @Volatile
+    private var controlDataChannel: DataChannel? = null
+
     private fun initWebRtc() {
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context)
@@ -668,6 +679,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
+            .setAudioRecordDataCallback { _, channelCount, sampleRate, byteBuffer ->
+                // Real-time in-place Studio Voice Isolation & Surrounding Noise Cancellation
+                // Runs right before WebRTC nativeDataIsRecorded & Opus encoding
+                try {
+                    voiceIsolationProcessor.processInPlace(sampleRate, channelCount, byteBuffer)
+                } catch (_: Throwable) {}
+            }
             .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
                 override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
                     Log.e("WebRtcEngine", "AudioRecord Init Error: $errorMessage")
@@ -692,10 +710,11 @@ class WebRtcEngine private constructor(private val context: Context) {
             })
             .setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
                 override fun onWebRtcAudioRecordStart() {
+                    voiceIsolationProcessor.reset()
                     if (_state.value.callStatus == CallStatus.RINGING || com.example.util.LksIncomingRingtonePlayer.isRinging) {
                         try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
                     }
-                    Log.i("WebRtcEngine", "WebRTC AudioRecord started - attaching hardware DSP NoiseSuppressor/AEC/AGC")
+                    Log.i("WebRtcEngine", "WebRTC AudioRecord started - attaching hardware DSP NoiseSuppressor/AEC + StudioVoiceIsolation")
                     attachHardwareDspAudioEffects()
                 }
                 override fun onWebRtcAudioRecordStop() {
@@ -705,8 +724,10 @@ class WebRtcEngine private constructor(private val context: Context) {
             })
             .setAudioTrackStateCallback(object : JavaAudioDeviceModule.AudioTrackStateCallback {
                 override fun onWebRtcAudioTrackStart() {
-                    if (_state.value.callStatus == CallStatus.RINGING || com.example.util.LksIncomingRingtonePlayer.isRinging) {
-                        Log.i("WebRtcEngine", "🛡️ WebRTC AudioTrack started during RINGING — keeping speaker/mic muted and preserving ringtone loudspeaker")
+                    val isCalleeRinging = (!_state.value.isCaller && _state.value.callStatus == CallStatus.RINGING) ||
+                        com.example.util.LksIncomingRingtonePlayer.isRinging
+                    if (isCalleeRinging) {
+                        Log.i("WebRtcEngine", "🛡️ WebRTC AudioTrack started during incoming CALLEE RINGING — keeping speaker/mic muted and preserving ringtone loudspeaker")
                         try { audioDeviceModule?.setSpeakerMute(true) } catch (_: Exception) {}
                         try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
                         try {
@@ -715,6 +736,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                             @Suppress("DEPRECATION")
                             am.isSpeakerphoneOn = true
                         } catch (_: Exception) {}
+                        return
+                    }
+                    if (_state.value.isCaller && (_state.value.callStatus == CallStatus.CALLING || _state.value.callStatus == CallStatus.RINGING)) {
+                        Log.i("WebRtcEngine", "🛡️ WebRTC AudioTrack started during outgoing CALLER RINGING — muting early track while preserving selected audio route (${_state.value.selectedAudioDevice})")
+                        try { audioDeviceModule?.setSpeakerMute(true) } catch (_: Exception) {}
+                        try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
+                        audioRouteManager.reassertCurrentRoute()
                         return
                     }
                     Log.i("WebRtcEngine", "WebRTC AudioTrack started - reasserting route & injecting recording tap")
@@ -804,9 +832,34 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
     }
 
+    private fun hasCameraPermission(): Boolean {
+        return try {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.CAMERA
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun createVideoTrack(startCaptureNow: Boolean = true) {
         if (peerConnectionFactory == null) return
-        // Clean up any leftover video capturer/source/helper before creating a new track on re-upgrade
+        if (!hasCameraPermission()) {
+            Log.w("WebRtcEngine", "🛡️ Skipping createVideoTrack: CAMERA permission not yet granted")
+            return
+        }
+        // Reuse existing healthy video track & capturer instead of tearing down an active track bound to SurfaceViewRenderer/RtpSender
+        val existingTrack = _state.value.localVideoTrack
+        if (existingTrack != null && videoCapturer != null && videoSource != null && surfaceTextureHelper != null) {
+            if (startCaptureNow) {
+                startVideoCaptureIfNeeded()
+            } else {
+                try { existingTrack.setEnabled(false) } catch (_: Throwable) {}
+            }
+            return
+        }
+        // Clean up any partial/stale video capturer/source/helper asynchronously after detaching from RtpSenders & UI state
         val prevCapturer = videoCapturer
         val prevSource = videoSource
         val prevHelper = surfaceTextureHelper
@@ -815,12 +868,21 @@ class WebRtcEngine private constructor(private val context: Context) {
             videoCapturer = null
             videoSource = null
             surfaceTextureHelper = null
+            try { prevTrack?.setEnabled(false) } catch (_: Throwable) {}
+            try {
+                peerConnection?.senders?.filter { it.track() == prevTrack }?.forEach { sender ->
+                    sender.setTrack(null, false)
+                }
+            } catch (_: Throwable) {}
             _state.value = _state.value.copy(localVideoTrack = null)
-            try { prevCapturer?.stopCapture() } catch (_: Throwable) {}
-            try { prevCapturer?.dispose() } catch (_: Throwable) {}
-            try { prevTrack?.dispose() } catch (_: Throwable) {}
-            try { prevSource?.dispose() } catch (_: Throwable) {}
-            try { prevHelper?.dispose() } catch (_: Throwable) {}
+            mediaTeardownScope.launch {
+                delay(120)
+                try { prevCapturer?.stopCapture() } catch (_: Throwable) {}
+                try { prevCapturer?.dispose() } catch (_: Throwable) {}
+                try { prevTrack?.dispose() } catch (_: Throwable) {}
+                try { prevSource?.dispose() } catch (_: Throwable) {}
+                try { prevHelper?.dispose() } catch (_: Throwable) {}
+            }
         }
         try {
             val enumerator = Camera2Enumerator(context)
@@ -868,10 +930,33 @@ class WebRtcEngine private constructor(private val context: Context) {
     }
 
     private fun startVideoCaptureIfNeeded() {
+        if (!hasCameraPermission()) return
         try {
             videoCapturer?.startCapture(1280, 720, 30)
             _state.value.localVideoTrack?.setEnabled(true)
         } catch (_: Exception) {}
+    }
+
+    fun ensureLocalVideoTrackReady() {
+        if (!hasCameraPermission() || _state.value.callType != CallType.VIDEO) return
+        if (_state.value.localVideoTrack == null) {
+            createVideoTrack(startCaptureNow = _state.value.isCameraOn)
+            val pc = peerConnection
+            val track = _state.value.localVideoTrack
+            if (pc != null && track != null) {
+                val hasExistingVideoTransceiver = try {
+                    pc.transceivers.any { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && !it.isStopped }
+                } catch (_: Throwable) {
+                    false
+                }
+                if (_state.value.isCaller || hasExistingVideoTransceiver) {
+                    attachLocalVideoTrackToPeerConnection(pc, track)
+                    adaptVideoQuality(_state.value.networkQualityBars)
+                }
+            }
+        } else if (_state.value.isCameraOn) {
+            startVideoCaptureIfNeeded()
+        }
     }
 
     private val mediaTeardownScope = CoroutineScope(
@@ -895,6 +980,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         val oldCapturer = videoCapturer
         val oldVideoSource = videoSource
         val oldSurfaceHelper = surfaceTextureHelper
+        val oldDataChannel = controlDataChannel
         val oldPc = peerConnection
 
         localAudioTrack = null
@@ -902,6 +988,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         videoCapturer = null
         videoSource = null
         surfaceTextureHelper = null
+        controlDataChannel = null
         peerConnection = null
 
         // Immediately clear video tracks from UI state so Compose detaches SurfaceViewRenderer sinks right away
@@ -913,12 +1000,18 @@ class WebRtcEngine private constructor(private val context: Context) {
         try { oldLocalVideoTrack?.setEnabled(false) } catch (_: Throwable) {}
 
         if (oldAudioTrack != null || oldAudioSource != null || oldLocalVideoTrack != null ||
-            oldCapturer != null || oldVideoSource != null || oldSurfaceHelper != null || oldPc != null
+            oldCapturer != null || oldVideoSource != null || oldSurfaceHelper != null || oldPc != null || oldDataChannel != null
         ) {
             mediaTeardownScope.launch {
                 // Allow 90ms for Compose AndroidView onRelease to call removeSink(view) on Main thread
                 // before native MediaStreamTrack / PeerConnection objects are disposed
                 delay(90)
+                try {
+                    oldDataChannel?.unregisterObserver()
+                } catch (_: Throwable) {}
+                try {
+                    oldDataChannel?.close()
+                } catch (_: Throwable) {}
                 try {
                     oldCapturer?.stopCapture()
                 } catch (_: Throwable) {}
@@ -1007,8 +1100,12 @@ class WebRtcEngine private constructor(private val context: Context) {
             cachedIncomingOfferSdp = offerSdp
             val cur = _state.value.activeCall
             if (cur?.callId == callId) {
+                val offerHasVideo = IceTurnConfigManager.hasVideoMediaSection(offerSdp)
                 _state.value = _state.value.copy(
-                    activeCall = cur.copy(offerSdp = offerSdp)
+                    activeCall = cur.copy(
+                        offerSdp = offerSdp,
+                        callType = if (offerHasVideo) CallType.VIDEO else cur.callType
+                    )
                 )
                 val isDuplicateOffer = hasProcessedOffer && IceTurnConfigManager.isSameSdpIceSession(
                     prevRawSdp = callSession.lastProcessedOfferSdp,
@@ -1017,7 +1114,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                     newRawSdp = offerSdp
                 )
                 if (_state.value.callStatus == CallStatus.ANSWERED && !isDuplicateOffer) {
-                    Log.i("WebRtcEngine", "⚡ cacheIncomingOffer: processing new/pending offer SDP for answered call $callId")
+                    Log.i("WebRtcEngine", "⚡ cacheIncomingOffer: processing new/pending offer SDP for answered call $callId (hasVideo=$offerHasVideo)")
+                    if (offerHasVideo && _state.value.callType == CallType.AUDIO) {
+                        executeVideoUpgrade(isCaller = false)
+                    }
                     processOfferSdpIfAvailable()
                 } else if (_state.value.callStatus == CallStatus.RINGING && !isDuplicateOffer) {
                     preNegotiateAnswerDuringRinging(callId)
@@ -1200,22 +1300,28 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
 
         val pcForAnswer = peerConnection
-        val isDuplicateAnswer = hasProcessedAnswer && IceTurnConfigManager.isSameSdpIceSession(
-            prevRawSdp = callSession.lastProcessedAnswerSdp,
-            prevIceUfrag = callSession.lastProcessedAnswerIceUfrag,
-            prevHasVideo = callSession.lastProcessedAnswerHasVideo,
-            newRawSdp = answerSdp.orEmpty()
+        val answerHasVideoNow = IceTurnConfigManager.hasVideoMediaSection(answerSdp)
+        val isStaleAudioOnlyAnswerDuringVideoUpgrade =
+            (_state.value.callType == CallType.VIDEO || _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED) &&
+                !answerHasVideoNow && callSession.lastProcessedAnswerSdp != null
+        val isDuplicateAnswer = isStaleAudioOnlyAnswerDuringVideoUpgrade || (
+            hasProcessedAnswer && IceTurnConfigManager.isSameSdpIceSession(
+                prevRawSdp = callSession.lastProcessedAnswerSdp,
+                prevIceUfrag = callSession.lastProcessedAnswerIceUfrag,
+                prevHasVideo = callSession.lastProcessedAnswerHasVideo,
+                newRawSdp = answerSdp.orEmpty()
+            )
         )
         val canApplyAnswerNow = (!isDuplicateAnswer) && (
             !hasProcessedAnswer ||
             pcForAnswer?.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER
         )
         if (!answerSdp.isNullOrBlank() && canApplyAnswerNow && pcForAnswer != null) {
-            Log.i("WebRtcEngine", "⚡ Fast-path answer: processing in-band push answerSdp immediately (<0ms)")
+            Log.i("WebRtcEngine", "⚡ Fast-path answer: processing in-band push answerSdp immediately (<0ms, hasVideo=$answerHasVideoNow)")
             hasProcessedAnswer = true
             callSession.lastProcessedAnswerSdp = answerSdp
             callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(answerSdp)
-            callSession.lastProcessedAnswerHasVideo = IceTurnConfigManager.hasVideoMediaSection(answerSdp)
+            callSession.lastProcessedAnswerHasVideo = answerHasVideoNow
             com.example.util.logging.LksLogger.mutateCallDiagnostic(callId) {
                 if (it.answeredAtMs == 0L) it.answeredAtMs = System.currentTimeMillis()
                 if (it.answerTransport.isBlank()) it.answerTransport = "PUSH"
@@ -1231,9 +1337,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
                     drainQueuedRemoteIceCandidates()
                     scheduleZeroDelayPostAnswerAudioVerification(callId)
-                    if (isDirectVideoCall) {
+                    if (isDirectVideoCall || answerHasVideoNow) {
                         _state.value = _state.value.copy(
                             callType = CallType.VIDEO,
+                            videoUpgradePhase = VideoUpgradePhase.NONE,
                             activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO)
                         )
                     }
@@ -1729,49 +1836,43 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
             }
             override fun onRemoveStream(stream: MediaStream?) {}
-            override fun onDataChannel(dataChannel: DataChannel?) {}
-            override fun onRenegotiationNeeded() {}
-            override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
-                val track = receiver?.track()
-                scope.launch {
-                    val shouldEnable = _state.value.callStatus == CallStatus.ANSWERED
-                    val isPcConnectedNow = isPeerOrIceConnected()
-                    if (shouldEnable) {
-                        _state.value = _state.value.copy(
-                            connectionStatusText = if (isPcConnectedNow) "Connected" else "Connecting audio..."
-                        )
-                    }
-                    if (track is VideoTrack) {
-                        videoUpgradeWatchdogJob?.cancel()
-                        videoUpgradeWatchdogJob = null
-                        _state.value = _state.value.copy(
-                            remoteVideoTrack = track,
-                            callType = CallType.VIDEO,
-                            connectionStatusText = if (isPcConnectedNow) "Connected" else "Connecting audio..."
-                        )
-                    } else if (track is AudioTrack) {
-                        try {
-                            track.setEnabled(shouldEnable)
-                            track.setVolume(if (shouldEnable) 1.0 else 0.0)
-                            Log.i("WebRtcEngine", "Remote AudioTrack enabled=$shouldEnable: ${track.id()}")
-                            if (shouldEnable) {
-                                audioRouteManager.reassertCurrentRoute()
-                                hookWebRtcAudioTrackPlayout()
-                            }
-                        } catch (e: Exception) {
-                            Log.w("WebRtcEngine", "Failed to configure remote AudioTrack: ${e.message}")
-                        }
-                    }
+            override fun onDataChannel(dataChannel: DataChannel?) {
+                if (dataChannel != null) {
+                    Log.i("WebRtcEngine", "⚡ P2P Control DataChannel received from peer: ${dataChannel.label()}")
+                    registerControlDataChannel(dataChannel, callId)
                 }
             }
+            override fun onRenegotiationNeeded() {}
+            override fun onTrack(transceiver: RtpTransceiver?) {
+                val track = transceiver?.receiver?.track() ?: return
+                handleRemoteTrackAdded(track)
+            }
+            override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
+                val track = receiver?.track() ?: return
+                handleRemoteTrackAdded(track)
+            }
         })
+
+        if (isCaller) {
+            try {
+                val dcInit = DataChannel.Init().apply {
+                    ordered = true
+                }
+                val dc = peerConnection?.createDataChannel("lks_control", dcInit)
+                if (dc != null) {
+                    registerControlDataChannel(dc, callId)
+                }
+            } catch (e: Exception) {
+                Log.w("WebRtcEngine", "Failed to create lks_control DataChannel: ${e.message}")
+            }
+        }
 
         if (!isPreWarm) {
             if (_state.value.callType == CallType.VIDEO) {
                 val startCapture = isCaller || _state.value.callStatus == CallStatus.ANSWERED
                 createVideoTrack(startCaptureNow = startCapture)
                 _state.value.localVideoTrack?.let {
-                    peerConnection?.addTrack(it, listOf("ARDAMS"))
+                    peerConnection?.let { pc -> attachLocalVideoTrackToPeerConnection(pc, it) }
                 }
             }
 
@@ -1782,6 +1883,277 @@ class WebRtcEngine private constructor(private val context: Context) {
             }
         } else {
             Log.i("WebRtcEngine", "🛡️ Pre-warm PeerConnection created for $callId (iceCandidatePoolSize=3, audio/remoteSDP deferred until Answer)")
+        }
+    }
+
+    private fun handleRemoteTrackAdded(track: MediaStreamTrack) {
+        scope.launch {
+            val shouldEnable = _state.value.callStatus == CallStatus.ANSWERED
+            val isPcConnectedNow = isPeerOrIceConnected()
+            if (shouldEnable) {
+                _state.value = _state.value.copy(
+                    connectionStatusText = if (isPcConnectedNow) "Connected" else "Connecting audio..."
+                )
+            }
+            if (track is VideoTrack) {
+                Log.i("WebRtcEngine", "📹 Remote VideoTrack received (${track.id()}) — activating live video view")
+                videoUpgradeWatchdogJob?.cancel()
+                videoUpgradeWatchdogJob = null
+                callSession.isVideoUpgradeInFlight = false
+                _state.value = _state.value.copy(
+                    remoteVideoTrack = track,
+                    callType = CallType.VIDEO,
+                    videoUpgradePhase = VideoUpgradePhase.NONE,
+                    connectionStatusText = if (isPcConnectedNow) "Connected" else "Connecting video..."
+                )
+            } else if (track is AudioTrack) {
+                try {
+                    track.setEnabled(shouldEnable)
+                    track.setVolume(if (shouldEnable) 1.0 else 0.0)
+                    Log.i("WebRtcEngine", "Remote AudioTrack enabled=$shouldEnable: ${track.id()}")
+                    if (shouldEnable) {
+                        audioRouteManager.reassertCurrentRoute()
+                        hookWebRtcAudioTrackPlayout()
+                    }
+                } catch (e: Exception) {
+                    Log.w("WebRtcEngine", "Failed to configure remote AudioTrack: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun attachLocalVideoTrackToPeerConnection(pc: PeerConnection, track: VideoTrack) {
+        try {
+            val existingVideoTransceiver = try {
+                pc.transceivers.lastOrNull { t ->
+                    t.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && !t.isStopped
+                } ?: pc.transceivers.lastOrNull { t ->
+                    t.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            if (existingVideoTransceiver != null) {
+                existingVideoTransceiver.sender.setTrack(track, false)
+                try {
+                    existingVideoTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                } catch (_: Throwable) {}
+                Log.i("WebRtcEngine", "Attached local VideoTrack to existing Unified Plan VIDEO transceiver (SEND_RECV)")
+                return
+            }
+            val audioSender = pc.senders.find { it.track()?.kind() == "audio" }
+            val vacantVideoSender = pc.senders.find { it != audioSender && (it.track() == null || it.track()?.kind() == "video") }
+            if (vacantVideoSender != null && vacantVideoSender.setTrack(track, false)) {
+                Log.i("WebRtcEngine", "Reused existing RtpSender for local VideoTrack")
+                return
+            }
+            pc.addTrack(track, listOf("ARDAMS"))
+            Log.i("WebRtcEngine", "Added new local VideoTrack to PeerConnection via addTrack")
+        } catch (e: Exception) {
+            Log.w("WebRtcEngine", "attachLocalVideoTrackToPeerConnection failed: ${e.message}")
+        }
+    }
+
+    private fun registerControlDataChannel(dc: DataChannel, callId: String) {
+        controlDataChannel = dc
+        dc.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {
+                Log.d("WebRtcEngine", "Control DataChannel state=${dc.state()} for $callId")
+            }
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                if (buffer == null) return
+                try {
+                    val data = buffer.data
+                    val bytes = ByteArray(data.remaining())
+                    data.get(bytes)
+                    val msg = String(bytes, Charsets.UTF_8)
+                    handleControlChannelMessage(callId, msg)
+                } catch (e: Exception) {
+                    Log.w("WebRtcEngine", "Failed to parse DataChannel control message: ${e.message}")
+                }
+            }
+        })
+    }
+
+    private fun sendControlSignal(type: String, payload: String = ""): Boolean {
+        val dc = controlDataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        return try {
+            val raw = "$type|$payload"
+            val bytes = raw.toByteArray(Charsets.UTF_8)
+            val buf = java.nio.ByteBuffer.allocateDirect(bytes.size).apply {
+                put(bytes)
+                flip()
+            }
+            val sent = dc.send(DataChannel.Buffer(buf, false))
+            if (sent) {
+                Log.i("WebRtcEngine", "⚡ Sent instant P2P DataChannel control signal: $type (${bytes.size} bytes)")
+            }
+            sent
+        } catch (e: Exception) {
+            Log.w("WebRtcEngine", "sendControlSignal failed for $type: ${e.message}")
+            false
+        }
+    }
+
+    private fun handleControlChannelMessage(callId: String, rawMessage: String) {
+        val separatorIdx = rawMessage.indexOf('|')
+        val type = if (separatorIdx >= 0) rawMessage.substring(0, separatorIdx) else rawMessage
+        val payload = if (separatorIdx >= 0) rawMessage.substring(separatorIdx + 1) else ""
+        Log.i("WebRtcEngine", "⚡ Received instant P2P DataChannel control signal: $type for $callId")
+        scope.launch(Dispatchers.Main) {
+            val activeId = _state.value.activeCall?.callId ?: activeCallSessionId
+            if (activeId != null && activeId != callId) return@launch
+            when (type) {
+                "VIDEO_UPGRADE_REQ" -> {
+                    if (_state.value.callType == CallType.AUDIO && !isDirectVideoCall) {
+                        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+                        val updatedCall = _state.value.activeCall?.copy(
+                            videoUpgradeStatus = com.example.data.model.VideoUpgradeStatus.REQUESTED,
+                            videoUpgradeRequestedBy = payload.ifBlank { _state.value.activeCall?.videoUpgradeRequestedBy }
+                        )
+                        _state.value = _state.value.copy(
+                            activeCall = updatedCall,
+                            videoUpgradePhase = VideoUpgradePhase.INCOMING_REQUESTED
+                        )
+                    }
+                }
+                "VIDEO_UPGRADE_ACC" -> {
+                    callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+                    val updatedCall = _state.value.activeCall?.copy(
+                        videoUpgradeStatus = com.example.data.model.VideoUpgradeStatus.ACCEPTED,
+                        callType = CallType.VIDEO
+                    )
+                    _state.value = _state.value.copy(
+                        activeCall = updatedCall,
+                        videoUpgradePhase = VideoUpgradePhase.ACCEPTED
+                    )
+                    if (_state.value.callType == CallType.AUDIO) {
+                        executeVideoUpgrade(_state.value.isCaller)
+                    }
+                }
+                "VIDEO_UPGRADE_DEC" -> {
+                    callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+                    if (_state.value.callType == CallType.VIDEO) {
+                        revertToAudioCall("Video Declined • Switched to Audio")
+                    }
+                    if (_state.value.videoUpgradePhase == VideoUpgradePhase.OUTGOING_REQUESTED) {
+                        _state.value = _state.value.copy(
+                            connectionStatusText = "Video Request Declined",
+                            videoUpgradePhase = VideoUpgradePhase.DECLINED
+                        )
+                        scope.launch {
+                            delay(3000)
+                            if (_state.value.callStatus == CallStatus.ANSWERED && _state.value.callType == CallType.AUDIO) {
+                                _state.value = _state.value.copy(
+                                    connectionStatusText = if (isPeerOrIceConnected()) "Connected" else "Connecting audio...",
+                                    videoUpgradePhase = VideoUpgradePhase.NONE
+                                )
+                            }
+                        }
+                    }
+                }
+                "VIDEO_UPGRADE_CANCEL" -> {
+                    callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+                    if (_state.value.videoUpgradePhase == VideoUpgradePhase.INCOMING_REQUESTED) {
+                        _state.value = _state.value.copy(
+                            activeCall = _state.value.activeCall?.copy(
+                                videoUpgradeStatus = null,
+                                videoUpgradeRequestedBy = null
+                            ),
+                            videoUpgradePhase = VideoUpgradePhase.NONE
+                        )
+                    }
+                }
+                "VIDEO_DOWNGRADE_AUDIO" -> {
+                    callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+                    if (_state.value.callType == CallType.VIDEO) {
+                        revertToAudioCall("Switched to Audio")
+                    }
+                }
+                "VIDEO_RENEG_OFFER" -> {
+                    if (payload.isNotBlank() && !_state.value.isCaller) {
+                        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+                        cachedIncomingOfferSdp = payload
+                        val cur = _state.value.activeCall
+                        if (cur != null) {
+                            _state.value = _state.value.copy(
+                                activeCall = cur.copy(offerSdp = payload, callType = CallType.VIDEO)
+                            )
+                        }
+                        if (_state.value.callType == CallType.AUDIO) {
+                            executeVideoUpgrade(isCaller = false)
+                        }
+                        hasProcessedOffer = false
+                        processOfferSdpIfAvailable()
+                    }
+                }
+                "VIDEO_RENEG_ANSWER" -> {
+                    if (payload.isNotBlank() && _state.value.isCaller) {
+                        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+                        val pc = peerConnection
+                        if (pc != null && pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                            hasProcessedAnswer = true
+                            callSession.lastProcessedAnswerSdp = payload
+                            callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(payload)
+                            callSession.lastProcessedAnswerHasVideo = IceTurnConfigManager.hasVideoMediaSection(payload)
+                            val sessionDescription = SessionDescription(SessionDescription.Type.ANSWER, payload)
+                            pc.setRemoteDescription(object : SimpleSdpObserver() {
+                                override fun onSetSuccess() {
+                                    Log.i("WebRtcEngine", "⚡ Video renegotiation ANSWER applied in 0ms via P2P DataChannel!")
+                                    drainQueuedRemoteIceCandidates()
+                                    unmuteAllAudioTracks()
+                                }
+                                override fun onSetFailure(error: String?) {
+                                    Log.w("WebRtcEngine", "DataChannel video answer setRemoteDescription failed: $error")
+                                    hasProcessedAnswer = false
+                                }
+                            }, sessionDescription)
+                        }
+                    }
+                }
+                "PEER_MUTE" -> {
+                    val peerMuted = payload == "1" || payload.equals("true", ignoreCase = true)
+                    _state.value = _state.value.copy(isRemoteMuted = peerMuted)
+                }
+                "PEER_CAM" -> {
+                    val peerCamOn = payload != "0" && !payload.equals("false", ignoreCase = true)
+                    _state.value = _state.value.copy(isRemoteCameraOn = peerCamOn)
+                }
+                "PEER_HOLD" -> {
+                    val parts = payload.split("|", limit = 2)
+                    val isPeerHold = parts.firstOrNull() == "1" || parts.firstOrNull().equals("true", ignoreCase = true)
+                    val targetPhase = if (isPeerHold) CallHoldPhase.REMOTE_HOLD else CallHoldPhase.ACTIVE
+                    if (_state.value.holdPhase != targetPhase) {
+                        val statusMsg = when (targetPhase) {
+                            CallHoldPhase.ACTIVE -> if (isPeerOrIceConnected()) "Connected" else "Connecting audio..."
+                            CallHoldPhase.REMOTE_HOLD -> "Call On Hold (Other Party)"
+                            CallHoldPhase.LOCAL_HOLD -> "Call On Hold"
+                            CallHoldPhase.CELLULAR_HOLD -> "On Hold (Cellular Call)"
+                        }
+                        _state.value = _state.value.copy(
+                            holdPhase = targetPhase,
+                            connectionStatusText = statusMsg
+                        )
+                        if (isPeerHold) {
+                            com.example.util.CallSoundEffectsManager.playHoldTone(context)
+                            localAudioTrack?.setEnabled(false)
+                            _state.value.localVideoTrack?.setEnabled(false)
+                            try {
+                                val receivers = peerConnection?.receivers ?: emptyList()
+                                for (receiver in receivers) {
+                                    (receiver.track() as? AudioTrack)?.setVolume(0.0)
+                                }
+                            } catch (_: Exception) {}
+                        } else {
+                            com.example.util.CallSoundEffectsManager.playUnholdTone(context)
+                            _state.value.localVideoTrack?.setEnabled(_state.value.isCameraOn)
+                            unmuteAllAudioTracks()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3843,7 +4215,8 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         // ⚡ INSTANT PATH: Pre-warm completed during ringing — just write the answer SDP to Firestore.
         // This is a single Firestore write (~100ms) vs. the normal 5-8s SDP negotiation chain.
-        val cachedAnswer = if (prebuiltCallId == call.callId) prebuiltAnswerSdp else null
+        val cachedAnswer = (if (prebuiltCallId == call.callId) prebuiltAnswerSdp else null)
+            ?: peerConnection?.localDescription?.takeIf { it.type == SessionDescription.Type.ANSWER }?.description
         if (cachedAnswer != null && peerConnection != null) {
             Log.i("WebRtcEngine", "⚡ INSTANT ANSWER: using pre-warmed SDP for ${call.callId}")
             // Snapshot & clear pre-warm state for the next call
@@ -3963,6 +4336,8 @@ class WebRtcEngine private constructor(private val context: Context) {
             prebuiltCallId = null
             preWarmDone = false
             hasProcessedOffer = false
+            callSession.lastProcessedOfferSdp = null
+            callSession.lastProcessedOfferIceUfrag = null
 
             val nowAnsweredAt = System.currentTimeMillis()
             reuseOrCreatePeerConnectionForAnswer(callId = call.callId, callType = call.callType)
@@ -4100,6 +4475,14 @@ class WebRtcEngine private constructor(private val context: Context) {
         val call = _state.value.activeCall ?: return
         val offerSdp = call.offerSdp ?: cachedIncomingOfferSdp ?: return
         val pc = peerConnection ?: return
+        val offerHasVideo = IceTurnConfigManager.hasVideoMediaSection(offerSdp)
+        // If we are upgrading to video (CallType.VIDEO or VideoUpgradePhase.ACCEPTED), ignore stale 1-m-line audio-only offerSdp from initial call setup!
+        if ((_state.value.callType == CallType.VIDEO || _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED) &&
+            !offerHasVideo && callSession.lastProcessedOfferSdp != null
+        ) {
+            Log.d("WebRtcEngine", "🛡️ Waiting for video renegotiation offer containing m=video (skipping stale audio-only offerSdp)")
+            return
+        }
         val isDuplicateOffer = hasProcessedOffer && IceTurnConfigManager.isSameSdpIceSession(
             prevRawSdp = callSession.lastProcessedOfferSdp,
             prevIceUfrag = callSession.lastProcessedOfferIceUfrag,
@@ -4108,7 +4491,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         )
         if (isDuplicateOffer) {
             com.example.util.logging.LksLogger.mutateCallDiagnostic(call.callId) { it.duplicateOfferSkippedCount += 1 }
-            Log.d("WebRtcEngine", "🛡️ Skipping duplicate offer SDP for ${call.callId} (same ice-ufrag=${callSession.lastProcessedOfferIceUfrag})")
+            Log.d("WebRtcEngine", "🛡️ Skipping duplicate offer SDP for ${call.callId} (same ice-ufrag=${callSession.lastProcessedOfferIceUfrag}, hasVideo=$offerHasVideo)")
             return
         }
         val isIceRestart = hasProcessedOffer && IceTurnConfigManager.isIceRestartSdp(
@@ -4123,11 +4506,11 @@ class WebRtcEngine private constructor(private val context: Context) {
         hasProcessedOffer = true
         callSession.lastProcessedOfferSdp = offerSdp
         callSession.lastProcessedOfferIceUfrag = IceTurnConfigManager.extractIceUfrag(offerSdp)
-        callSession.lastProcessedOfferHasVideo = IceTurnConfigManager.hasVideoMediaSection(offerSdp)
+        callSession.lastProcessedOfferHasVideo = offerHasVideo
         com.example.util.logging.LksLogger.mutateCallDiagnostic(call.callId) {
             if (it.offerTransport.isBlank()) it.offerTransport = "SDP_APPLIED"
         }
-        Log.i("WebRtcEngine", "⚡ processOfferSdpIfAvailable: setting remote offer description (ufrag=${callSession.lastProcessedOfferIceUfrag})")
+        Log.i("WebRtcEngine", "⚡ processOfferSdpIfAvailable: setting remote offer description (ufrag=${callSession.lastProcessedOfferIceUfrag}, hasVideo=$offerHasVideo)")
         val sessionDescription = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
@@ -4148,12 +4531,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
                 }
 
-                val isVideo = _state.value.callType == CallType.VIDEO || call.callType == CallType.VIDEO || isDirectVideoCall
-                if (offerSdp.contains("m=video") && isVideo) {
-                    isDirectVideoCall = true
+                val isVideo = offerHasVideo || _state.value.callType == CallType.VIDEO || call.callType == CallType.VIDEO || isDirectVideoCall || _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED
+                if (offerHasVideo && isVideo) {
                     if (_state.value.callType != CallType.VIDEO) {
                         _state.value = _state.value.copy(
                             callType = CallType.VIDEO,
+                            videoUpgradePhase = VideoUpgradePhase.NONE,
                             activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO)
                         )
                     }
@@ -4163,15 +4546,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                         startVideoCaptureIfNeeded()
                     }
                     _state.value.localVideoTrack?.let { track ->
-                        val alreadyAdded = pc.senders.any { it.track()?.kind() == "video" }
-                        if (!alreadyAdded) {
-                            try {
-                                pc.addTrack(track, listOf("ARDAMS"))
-                                Log.i("WebRtcEngine", "Added video track to PeerConnection before createAnswer")
-                            } catch (e: Exception) {
-                                Log.w("WebRtcEngine", "Failed to add video track before createAnswer: ${e.message}")
-                            }
-                        }
+                        attachLocalVideoTrackToPeerConnection(pc, track)
+                        adaptVideoQuality(_state.value.networkQualityBars)
                     }
                 }
 
@@ -4188,6 +4564,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                             pc.setLocalDescription(object : SimpleSdpObserver() {
                                 override fun onSetSuccess() {
                                     Log.i("WebRtcEngine", "⚡ Local answer SDP set successfully, preparing zero-delay in-band push & Firestore sync")
+                                    if (offerHasVideo) {
+                                        sendControlSignal("VIDEO_RENEG_ANSWER", tunedSdp)
+                                    }
                                     com.example.util.logging.LksLogger.mutateCallDiagnostic(call.callId) {
                                         if (it.localAnswerSetAtMs == 0L) it.localAnswerSetAtMs = System.currentTimeMillis()
                                     }
@@ -4479,9 +4858,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     (!hasProcessedAnswer && !dto.preAnswerSdp.isNullOrBlank()) ||
                                     (curStatus == CallStatus.CALLING && dto.status == CallStatus.RINGING)
                             isCaller && !hasProcessedAnswer ->
-                                !dto.answerSdp.isNullOrBlank() || !dto.preAnswerSdp.isNullOrBlank() || dto.status == CallStatus.ANSWERED
+                                (!dto.answerSdp.isNullOrBlank() && dto.answerSdp != callSession.lastProcessedAnswerSdp) ||
+                                    (!dto.preAnswerSdp.isNullOrBlank() && dto.preAnswerSdp != callSession.lastProcessedAnswerSdp) ||
+                                    dto.status == CallStatus.ANSWERED
                             !isCaller && !hasProcessedOffer ->
-                                !dto.offerSdp.isNullOrBlank()
+                                !dto.offerSdp.isNullOrBlank() && dto.offerSdp != callSession.lastProcessedOfferSdp
                             isCaller && !connectedNow ->
                                 dto.calleeCandidates.any { it !in processedCandidateStrings } ||
                                     dto.calleeCandidates.any { it.contains("typ relay") }
@@ -4490,6 +4871,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     dto.callerCandidates.any { it.contains("typ relay") }
                             connectedNow ->
                                 dto.videoUpgradeStatus != null ||
+                                    dto.callType != _state.value.callType ||
+                                    (isCaller && !dto.answerSdp.isNullOrBlank() && dto.answerSdp != callSession.lastProcessedAnswerSdp) ||
+                                    (!isCaller && !dto.offerSdp.isNullOrBlank() && dto.offerSdp != callSession.lastProcessedOfferSdp) ||
                                     dto.iceRestartRequested > lastProcessedIceRestartTimestamp
                             else -> true
                         }
@@ -4626,36 +5010,57 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
             }
 
-            // Video Upgrade Logic (explicit VideoUpgradePhase transition)
-            val requesterNumber = call.videoUpgradeRequestedBy ?: snapshot?.getString("videoUpgradeRequestedBy")
+            // Video Upgrade Logic (explicit VideoUpgradePhase transition with anti-flicker cooldown)
+            val requesterNumber = call.videoUpgradeRequestedBy
+                ?: snapshot?.getString("videoUpgradeRequestedBy")
+                ?: currentCall?.videoUpgradeRequestedBy
             val myNumber = getEffectivePhoneNumber()
-            val didIRequest = _state.value.videoUpgradePhase == VideoUpgradePhase.OUTGOING_REQUESTED || (!requesterNumber.isNullOrBlank() && (
-                requesterNumber == myNumber ||
-                requesterNumber.replace(Regex("[^0-9]"), "") == myNumber.replace(Regex("[^0-9]"), "")
-            ))
+            val didIRequest = _state.value.videoUpgradePhase == VideoUpgradePhase.OUTGOING_REQUESTED ||
+                (!requesterNumber.isNullOrBlank() && com.example.util.ContactsHelper.numbersMatch(requesterNumber, myNumber))
+            val msSinceLocalVideoAction = System.currentTimeMillis() - callSession.lastVideoUpgradeActionAtMs
+            val isWithinVideoActionCooldown = msSinceLocalVideoAction < 5000L
 
             if (call.videoUpgradeStatus == com.example.data.model.VideoUpgradeStatus.REQUESTED && _state.value.callType == CallType.AUDIO && !isDirectVideoCall) {
-                if (didIRequest) {
-                    // I am the requester: NEVER show accept dialog to myself!
-                    _state.value = _state.value.copy(
-                        videoUpgradePhase = VideoUpgradePhase.OUTGOING_REQUESTED,
-                        connectionStatusText = "Requesting video..."
-                    )
-                } else if (_state.value.videoUpgradePhase != VideoUpgradePhase.INCOMING_REQUESTED) {
-                    // Remote party requested: show accept dialog only to recipient!
-                    _state.value = _state.value.copy(
-                        videoUpgradePhase = VideoUpgradePhase.INCOMING_REQUESTED
-                    )
+                // Guard against an in-flight stale poll with status=REQUESTED arriving 200ms after the user just tapped Accept or Decline!
+                val alreadyHandledLocally = isWithinVideoActionCooldown && (
+                    _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED ||
+                        _state.value.videoUpgradePhase == VideoUpgradePhase.DECLINED
+                )
+                if (!alreadyHandledLocally) {
+                    if (didIRequest) {
+                        // I am the requester: NEVER show accept dialog to myself!
+                        _state.value = _state.value.copy(
+                            videoUpgradePhase = VideoUpgradePhase.OUTGOING_REQUESTED,
+                            connectionStatusText = "Requesting video..."
+                        )
+                    } else if (_state.value.videoUpgradePhase != VideoUpgradePhase.INCOMING_REQUESTED) {
+                        // Remote party requested: show accept dialog only to recipient!
+                        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+                        _state.value = _state.value.copy(
+                            videoUpgradePhase = VideoUpgradePhase.INCOMING_REQUESTED
+                        )
+                    }
                 }
-            } else {
-                if (call.videoUpgradeStatus == null || isDirectVideoCall) {
-                    _state.value = _state.value.copy(videoUpgradePhase = VideoUpgradePhase.NONE)
-                } else if (_state.value.videoUpgradePhase == VideoUpgradePhase.INCOMING_REQUESTED) {
+            } else if (call.videoUpgradeStatus == null || isDirectVideoCall) {
+                // Do not let an out-of-order cached snapshot with videoUpgradeStatus==null flicker the dialog off within 5s of arrival
+                val preserveActivePhase = !isDirectVideoCall && isWithinVideoActionCooldown && (
+                    _state.value.videoUpgradePhase == VideoUpgradePhase.INCOMING_REQUESTED ||
+                        _state.value.videoUpgradePhase == VideoUpgradePhase.OUTGOING_REQUESTED ||
+                        _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED
+                )
+                if (!preserveActivePhase && _state.value.videoUpgradePhase != VideoUpgradePhase.NONE) {
                     _state.value = _state.value.copy(videoUpgradePhase = VideoUpgradePhase.NONE)
                 }
             }
 
-            if (call.videoUpgradeStatus == com.example.data.model.VideoUpgradeStatus.ACCEPTED && _state.value.callType == CallType.AUDIO) {
+            val isStaleAcceptedAfterLocalDowngrade =
+                isWithinVideoActionCooldown && _state.value.videoUpgradePhase == VideoUpgradePhase.NONE
+            if (call.videoUpgradeStatus == com.example.data.model.VideoUpgradeStatus.ACCEPTED &&
+                call.callType == CallType.VIDEO &&
+                _state.value.callType == CallType.AUDIO &&
+                !isStaleAcceptedAfterLocalDowngrade
+            ) {
+                callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
                 _state.value = _state.value.copy(videoUpgradePhase = VideoUpgradePhase.ACCEPTED)
                 executeVideoUpgrade(isCaller)
             }
@@ -4686,13 +5091,19 @@ class WebRtcEngine private constructor(private val context: Context) {
                             "videoUpgradeRequestedBy" to null
                         )
                     )
+                } else if (_state.value.videoUpgradePhase == VideoUpgradePhase.INCOMING_REQUESTED) {
+                    _state.value = _state.value.copy(videoUpgradePhase = VideoUpgradePhase.NONE)
                 }
             }
 
             // Fallback: If remote callType reverted to AUDIO while local is still in VIDEO
+            // Guarded by cooldown after video upgrade action (3s once video is already live, 12s during initial upgrade handshake)
+            val downgradeFallbackCooldownMs = if (_state.value.remoteVideoTrack != null) 3_000L else 12_000L
             if (call.callType == CallType.AUDIO && _state.value.callType == CallType.VIDEO &&
                 call.videoUpgradeStatus != com.example.data.model.VideoUpgradeStatus.REQUESTED &&
-                call.videoUpgradeStatus != com.example.data.model.VideoUpgradeStatus.ACCEPTED
+                call.videoUpgradeStatus != com.example.data.model.VideoUpgradeStatus.ACCEPTED &&
+                _state.value.videoUpgradePhase != VideoUpgradePhase.ACCEPTED &&
+                msSinceLocalVideoAction >= downgradeFallbackCooldownMs
             ) {
                 Log.i("WebRtcEngine", "Remote callType is AUDIO while local is VIDEO -> reverting to AUDIO")
                 revertToAudioCall("Switched to Audio")
@@ -4755,11 +5166,19 @@ class WebRtcEngine private constructor(private val context: Context) {
             }
 
             val answerSdpNow = call.answerSdp
-            val isDuplicateAnswer = hasProcessedAnswer && IceTurnConfigManager.isSameSdpIceSession(
-                prevRawSdp = callSession.lastProcessedAnswerSdp,
-                prevIceUfrag = callSession.lastProcessedAnswerIceUfrag,
-                prevHasVideo = callSession.lastProcessedAnswerHasVideo,
-                newRawSdp = answerSdpNow.orEmpty()
+            val answerHasVideoNow = IceTurnConfigManager.hasVideoMediaSection(answerSdpNow)
+            // Always compare against lastProcessedAnswerSdp even when hasProcessedAnswer was reset for video renegotiation,
+            // AND when in VIDEO mode, ignore stale 1-m-line audio-only answerSdp sitting in Firestore from initial call setup!
+            val isStaleAudioOnlyAnswerDuringVideoUpgrade =
+                (_state.value.callType == CallType.VIDEO || _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED) &&
+                    !answerHasVideoNow && callSession.lastProcessedAnswerSdp != null
+            val isDuplicateAnswer = isStaleAudioOnlyAnswerDuringVideoUpgrade || (
+                hasProcessedAnswer && IceTurnConfigManager.isSameSdpIceSession(
+                    prevRawSdp = callSession.lastProcessedAnswerSdp,
+                    prevIceUfrag = callSession.lastProcessedAnswerIceUfrag,
+                    prevHasVideo = callSession.lastProcessedAnswerHasVideo,
+                    newRawSdp = answerSdpNow.orEmpty()
+                )
             )
             if (isCaller && !answerSdpNow.isNullOrBlank() && !isDuplicateAnswer) {
                 com.example.util.CallSoundEffectsManager.stopRingbackTone()
@@ -4768,7 +5187,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     hasProcessedAnswer = true
                     callSession.lastProcessedAnswerSdp = answerSdpNow
                     callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(answerSdpNow)
-                    callSession.lastProcessedAnswerHasVideo = IceTurnConfigManager.hasVideoMediaSection(answerSdpNow)
+                    callSession.lastProcessedAnswerHasVideo = answerHasVideoNow
                     com.example.util.logging.LksLogger.mutateCallDiagnostic(finalEffectiveCall.callId) {
                         if (it.answeredAtMs == 0L) it.answeredAtMs = System.currentTimeMillis()
                         if (it.answerTransport.isBlank()) it.answerTransport = "FIRESTORE"
@@ -4776,15 +5195,16 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val sessionDescription = SessionDescription(SessionDescription.Type.ANSWER, answerSdpNow)
                     peerConnection?.setRemoteDescription(object : SimpleSdpObserver() {
                         override fun onSetSuccess() {
-                            Log.i("WebRtcEngine", "Remote answer SDP set successfully")
+                            Log.i("WebRtcEngine", "Remote answer SDP set successfully (hasVideo=$answerHasVideoNow)")
                             com.example.util.logging.LksLogger.mutateCallDiagnostic(finalEffectiveCall.callId) {
                                 if (it.remoteAnswerSetAtMs == 0L) it.remoteAnswerSetAtMs = System.currentTimeMillis()
                             }
                             drainQueuedRemoteIceCandidates()
                             unmuteAllAudioTracks()
-                            if (isDirectVideoCall) {
+                            if (isDirectVideoCall || answerHasVideoNow) {
                                 _state.value = _state.value.copy(
                                     callType = CallType.VIDEO,
+                                    videoUpgradePhase = VideoUpgradePhase.NONE,
                                     activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO)
                                 )
                             }
@@ -4801,11 +5221,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                     hasProcessedAnswer = true
                     callSession.lastProcessedAnswerSdp = answerSdpNow
                     callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(answerSdpNow)
-                    callSession.lastProcessedAnswerHasVideo = IceTurnConfigManager.hasVideoMediaSection(answerSdpNow)
+                    callSession.lastProcessedAnswerHasVideo = answerHasVideoNow
                     Log.i("WebRtcEngine", "PeerConnection already STABLE with remote answer applied")
-                    if (isDirectVideoCall) {
+                    if (isDirectVideoCall || answerHasVideoNow) {
                         _state.value = _state.value.copy(
                             callType = CallType.VIDEO,
+                            videoUpgradePhase = VideoUpgradePhase.NONE,
                             activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO)
                         )
                     }
@@ -4816,8 +5237,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                 _state.value = _state.value.copy(
                     callStatus = CallStatus.ANSWERED,
                     connectionStatusText = if (isPcConnectedNow) "Connected" else "Connecting audio...",
-                    callType = if (isDirectVideoCall) CallType.VIDEO else _state.value.callType,
-                    activeCall = if (isDirectVideoCall) (_state.value.activeCall ?: call).copy(callType = CallType.VIDEO) else (_state.value.activeCall ?: call)
+                    callType = if (isDirectVideoCall || answerHasVideoNow) CallType.VIDEO else _state.value.callType,
+                    activeCall = if (isDirectVideoCall || answerHasVideoNow) (_state.value.activeCall ?: call).copy(callType = CallType.VIDEO) else (_state.value.activeCall ?: call)
                 )
                 unmuteAllAudioTracks()
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -4833,11 +5254,17 @@ class WebRtcEngine private constructor(private val context: Context) {
             }
 
             val offerCheck = call.offerSdp ?: cachedIncomingOfferSdp
-            val isDuplicateDocOffer = hasProcessedOffer && IceTurnConfigManager.isSameSdpIceSession(
-                prevRawSdp = callSession.lastProcessedOfferSdp,
-                prevIceUfrag = callSession.lastProcessedOfferIceUfrag,
-                prevHasVideo = callSession.lastProcessedOfferHasVideo,
-                newRawSdp = offerCheck.orEmpty()
+            val offerCheckHasVideo = IceTurnConfigManager.hasVideoMediaSection(offerCheck)
+            val isStaleAudioOnlyOfferDuringVideoUpgrade =
+                (_state.value.callType == CallType.VIDEO || _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED) &&
+                    !offerCheckHasVideo && callSession.lastProcessedOfferSdp != null
+            val isDuplicateDocOffer = isStaleAudioOnlyOfferDuringVideoUpgrade || (
+                hasProcessedOffer && IceTurnConfigManager.isSameSdpIceSession(
+                    prevRawSdp = callSession.lastProcessedOfferSdp,
+                    prevIceUfrag = callSession.lastProcessedOfferIceUfrag,
+                    prevHasVideo = callSession.lastProcessedOfferHasVideo,
+                    newRawSdp = offerCheck.orEmpty()
+                )
             )
             if (!isCaller && !offerCheck.isNullOrBlank() && !isDuplicateDocOffer) {
                 if (_state.value.callStatus == CallStatus.ANSWERED) {
@@ -4894,6 +5321,24 @@ class WebRtcEngine private constructor(private val context: Context) {
                     unmuteAllAudioTracks()
                 }
             }
+
+            // Peer Mute & Camera On/Off synchronization from Firestore document
+            val remoteMutedNow = if (isCaller) {
+                snapshot?.getBoolean("calleeMuted") ?: call.calleeMuted
+            } else {
+                snapshot?.getBoolean("callerMuted") ?: call.callerMuted
+            }
+            val remoteCamOnNow = if (isCaller) {
+                snapshot?.getBoolean("calleeCameraOn") ?: call.calleeCameraOn
+            } else {
+                snapshot?.getBoolean("callerCameraOn") ?: call.callerCameraOn
+            }
+            if (remoteMutedNow != _state.value.isRemoteMuted || remoteCamOnNow != _state.value.isRemoteCameraOn) {
+                _state.value = _state.value.copy(
+                    isRemoteMuted = remoteMutedNow,
+                    isRemoteCameraOn = remoteCamOnNow
+                )
+            }
             
             if (call.status == CallStatus.ENDED || call.status == CallStatus.DECLINED || call.status == CallStatus.MISSED) {
                 activeCallPollingJob?.cancel()
@@ -4919,10 +5364,26 @@ class WebRtcEngine private constructor(private val context: Context) {
             return
         }
         val myNumber = getEffectivePhoneNumber()
+        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
         _state.value = _state.value.copy(
+            activeCall = currentCall?.copy(
+                videoUpgradeStatus = com.example.data.model.VideoUpgradeStatus.REQUESTED,
+                videoUpgradeRequestedBy = myNumber
+            ),
             videoUpgradePhase = VideoUpgradePhase.OUTGOING_REQUESTED,
             connectionStatusText = "Requesting video..."
         )
+        // 1. Instant P2P WebRTC DataChannel signal (<20ms)
+        sendControlSignal("VIDEO_UPGRADE_REQ", myNumber)
+        // 2. Direct HTTPS REST PATCH (~120ms, bypasses stalled mobile data gRPC sockets)
+        patchCallDocViaRest(
+            callId = callId,
+            stringFields = mapOf(
+                "videoUpgradeStatus" to com.example.data.model.VideoUpgradeStatus.REQUESTED.name,
+                "videoUpgradeRequestedBy" to myNumber
+            )
+        )
+        // 3. Firestore gRPC update
         try {
             firestore.collection("calls").document(callId)
                 .update(
@@ -4946,15 +5407,42 @@ class WebRtcEngine private constructor(private val context: Context) {
             Log.w("WebRtcEngine", "Cannot accept video upgrade: callId is blank!")
             return
         }
-        _state.value = _state.value.copy(videoUpgradePhase = VideoUpgradePhase.ACCEPTED)
+        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+        _state.value = _state.value.copy(
+            activeCall = currentCall?.copy(
+                videoUpgradeStatus = com.example.data.model.VideoUpgradeStatus.ACCEPTED,
+                callType = CallType.VIDEO
+            ),
+            videoUpgradePhase = VideoUpgradePhase.ACCEPTED
+        )
+        // 1. Instant P2P WebRTC DataChannel signal (<20ms) so the requester starts video renegotiation immediately
+        sendControlSignal("VIDEO_UPGRADE_ACC", getEffectivePhoneNumber())
+        // 2. Direct HTTPS REST PATCH (~120ms)
+        patchCallDocViaRest(
+            callId = callId,
+            stringFields = mapOf(
+                "videoUpgradeStatus" to com.example.data.model.VideoUpgradeStatus.ACCEPTED.name,
+                "callType" to CallType.VIDEO.name
+            )
+        )
+        // 3. Firestore gRPC update
         try {
             firestore.collection("calls").document(callId)
-                .update("videoUpgradeStatus", com.example.data.model.VideoUpgradeStatus.ACCEPTED.name)
+                .update(
+                    mapOf(
+                        "videoUpgradeStatus" to com.example.data.model.VideoUpgradeStatus.ACCEPTED.name,
+                        "callType" to CallType.VIDEO.name
+                    )
+                )
                 .addOnFailureListener { e ->
                     Log.w("WebRtcEngine", "Failed to update videoUpgradeStatus: ${e.message}")
                 }
         } catch (e: Exception) {
             Log.e("WebRtcEngine", "Exception in acceptVideoUpgrade: ${e.message}", e)
+        }
+        // 4. Immediately start local camera + transition UI to Video on the accepting device (0ms delay!)
+        if (_state.value.callType == CallType.AUDIO) {
+            executeVideoUpgrade(_state.value.isCaller)
         }
     }
 
@@ -4965,7 +5453,16 @@ class WebRtcEngine private constructor(private val context: Context) {
             Log.w("WebRtcEngine", "Cannot decline video upgrade: callId is blank!")
             return
         }
-        _state.value = _state.value.copy(videoUpgradePhase = VideoUpgradePhase.DECLINED)
+        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+        _state.value = _state.value.copy(
+            activeCall = currentCall?.copy(videoUpgradeStatus = com.example.data.model.VideoUpgradeStatus.DECLINED),
+            videoUpgradePhase = VideoUpgradePhase.DECLINED
+        )
+        sendControlSignal("VIDEO_UPGRADE_DEC", getEffectivePhoneNumber())
+        patchCallDocViaRest(
+            callId = callId,
+            stringFields = mapOf("videoUpgradeStatus" to com.example.data.model.VideoUpgradeStatus.DECLINED.name)
+        )
         try {
             firestore.collection("calls").document(callId)
                 .update("videoUpgradeStatus", com.example.data.model.VideoUpgradeStatus.DECLINED.name)
@@ -5068,9 +5565,12 @@ class WebRtcEngine private constructor(private val context: Context) {
     }
 
     fun revertToAudioCall(reason: String = "Switched to Audio") {
-        if (_state.value.callType != CallType.VIDEO) return
+        if (_state.value.callType != CallType.VIDEO && !callSession.isVideoUpgradeInFlight) return
         Log.i("WebRtcEngine", "reverting to audio call: reason=$reason")
         isDirectVideoCall = false
+        callSession.isVideoUpgradeInFlight = false
+        callSession.lastProcessedOfferHasVideo = false
+        callSession.lastProcessedAnswerHasVideo = false
         videoUpgradeWatchdogJob?.cancel()
         videoUpgradeWatchdogJob = null
 
@@ -5114,17 +5614,26 @@ class WebRtcEngine private constructor(private val context: Context) {
             try { oldSurfaceHelper?.dispose() } catch (_: Throwable) {}
         }
 
-        // 4. Update Firestore (gRPC + REST) so peer device immediately knows to revert to AUDIO
+        // 4. Notify peer via P2P DataChannel (<20ms) + update Firestore (REST + gRPC)
+        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
+        sendControlSignal("VIDEO_DOWNGRADE_AUDIO", reason)
         val callId = currentCall?.callId?.takeIf { it.isNotBlank() } ?: activeCallSessionId ?: ""
         if (callId.isNotBlank()) {
             patchCallDocViaRest(
                 callId = callId,
-                stringFields = mapOf("callType" to CallType.AUDIO.name)
+                stringFields = mapOf(
+                    "callType" to CallType.AUDIO.name,
+                    "videoUpgradeStatus" to "",
+                    "videoUpgradeRequestedBy" to ""
+                )
             )
             try {
                 firestore.collection("calls").document(callId).update(
-                    "callType", CallType.AUDIO.name,
-                    "videoUpgradeStatus", null
+                    mapOf(
+                        "callType" to CallType.AUDIO.name,
+                        "videoUpgradeStatus" to null,
+                        "videoUpgradeRequestedBy" to null
+                    )
                 )
             } catch (_: Exception) {}
         }
@@ -5151,22 +5660,30 @@ class WebRtcEngine private constructor(private val context: Context) {
             Log.w("WebRtcEngine", "Cannot execute video upgrade: callId is blank!")
             return
         }
+        if (callSession.isVideoUpgradeInFlight && _state.value.callType == CallType.VIDEO) {
+            Log.d("WebRtcEngine", "🛡️ executeVideoUpgrade skipped: video upgrade already in flight for $callId")
+            return
+        }
+        callSession.isVideoUpgradeInFlight = true
+        callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
         
-        // 1. Create and attach local video track safely (reusing an existing vacant video RtpSender if present)
+        // 1. Create local video track safely.
+        // In Unified Plan, the Caller (offerer) attaches the track immediately before createOffer,
+        // whereas the Callee (answerer) only attaches here if a VIDEO transceiver already exists from a prior session;
+        // otherwise processOfferSdpIfAvailable() attaches it right after pc.setRemoteDescription(offerWithVideo) creates the associated transceiver!
         try {
             createVideoTrack(startCaptureNow = true)
-            _state.value.localVideoTrack?.let { track ->
-                try {
-                    val audioSender = peerConnection?.senders?.find { it.track()?.kind() == "audio" }
-                    val vacantVideoSender = peerConnection?.senders?.find { it != audioSender && it.track() == null }
-                    if (vacantVideoSender != null && vacantVideoSender.setTrack(track, false)) {
-                        Log.i("WebRtcEngine", "Reused existing video RtpSender on video re-upgrade")
-                    } else {
-                        peerConnection?.addTrack(track, listOf("ARDAMS"))
-                    }
+            val pc = peerConnection
+            val track = _state.value.localVideoTrack
+            if (pc != null && track != null) {
+                val hasExistingVideoTransceiver = try {
+                    pc.transceivers.any { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && !it.isStopped }
+                } catch (_: Throwable) {
+                    false
+                }
+                if (isCaller || hasExistingVideoTransceiver) {
+                    attachLocalVideoTrackToPeerConnection(pc, track)
                     adaptVideoQuality(_state.value.networkQualityBars)
-                } catch (e: Exception) {
-                    Log.w("WebRtcEngine", "peerConnection attach video track failed: ${e.message}")
                 }
             }
         } catch (e: Exception) {
@@ -5178,18 +5695,19 @@ class WebRtcEngine private constructor(private val context: Context) {
             callType = CallType.VIDEO,
             activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO),
             isCameraOn = true,
+            isRemoteCameraOn = true,
             connectionStatusText = "Connecting Video..."
         )
         if (_state.value.selectedAudioDevice != AudioDeviceType.BLUETOOTH && _state.value.selectedAudioDevice != AudioDeviceType.WIRED_HEADSET) {
             selectAudioDeviceType(AudioDeviceType.SPEAKERPHONE)
         }
         
-        // 3. Start 10-second watchdog timer: If remote video is not received within 10s, auto-revert to audio!
+        // 3. Start 15-second watchdog timer: If remote video is not received within 15s, auto-revert to audio!
         videoUpgradeWatchdogJob?.cancel()
         videoUpgradeWatchdogJob = scope.launch {
-            delay(10000)
+            delay(15000)
             if (_state.value.callType == CallType.VIDEO && _state.value.remoteVideoTrack == null && _state.value.callStatus == CallStatus.ANSWERED) {
-                Log.w("WebRtcEngine", "Video renegotiation watchdog timed out after 10s — safely reverting to audio")
+                Log.w("WebRtcEngine", "Video renegotiation watchdog timed out after 15s — safely reverting to audio")
                 revertToAudioCall("Video Timeout • Continued on Audio")
                 try {
                     firestore.collection("calls").document(callId)
@@ -5201,7 +5719,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             }
         }
 
-        // 4. Caller creates new offer for renegotiation
+        // 4. Caller creates new offer for renegotiation; Callee resets hasProcessedOffer to accept the new m=video offer
         if (isCaller) {
             hasProcessedAnswer = false
             val constraints = MediaConstraints()
@@ -5214,7 +5732,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                         if (desc != null) {
                             val tunedSdp = preferOpusAndEnableFec(desc.description)
                             val tunedDesc = SessionDescription(desc.type, tunedSdp)
-                            peerConnection?.setLocalDescription(SimpleSdpObserver(), tunedDesc)
+                            peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
+                                override fun onSetSuccess() {
+                                    Log.i("WebRtcEngine", "⚡ Video renegotiation local OFFER set — dispatching via P2P DataChannel + REST + gRPC + Push")
+                                    sendControlSignal("VIDEO_RENEG_OFFER", tunedSdp)
+                                }
+                            }, tunedDesc)
                             patchCallDocViaRest(
                                 callId = callId,
                                 stringFields = mapOf(
@@ -5256,6 +5779,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }, constraints)
             } catch (e: Exception) {
                 Log.e("WebRtcEngine", "Failed to create offer for video upgrade: ${e.message}", e)
+            }
+        } else {
+            // Callee: arm for incoming video renegotiation offer from Caller and process immediately if already in memory
+            hasProcessedOffer = false
+            val existingOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
+            if (IceTurnConfigManager.hasVideoMediaSection(existingOffer)) {
+                processOfferSdpIfAvailable()
             }
         }
     }
@@ -5589,11 +6119,24 @@ class WebRtcEngine private constructor(private val context: Context) {
                 revertToAudioCall("Switched to Audio")
             } else if (_state.value.videoUpgradePhase == VideoUpgradePhase.OUTGOING_REQUESTED) {
                 val callId = _state.value.activeCall?.callId?.takeIf { it.isNotBlank() } ?: activeCallSessionId ?: ""
+                callSession.lastVideoUpgradeActionAtMs = System.currentTimeMillis()
                 _state.value = _state.value.copy(
+                    activeCall = _state.value.activeCall?.copy(
+                        videoUpgradeStatus = null,
+                        videoUpgradeRequestedBy = null
+                    ),
                     videoUpgradePhase = VideoUpgradePhase.NONE,
                     connectionStatusText = if (isPeerOrIceConnected()) "Connected" else "Connecting audio..."
                 )
+                sendControlSignal("VIDEO_UPGRADE_CANCEL", "")
                 if (callId.isNotBlank()) {
+                    patchCallDocViaRest(
+                        callId = callId,
+                        stringFields = mapOf(
+                            "videoUpgradeStatus" to "",
+                            "videoUpgradeRequestedBy" to ""
+                        )
+                    )
                     try {
                         firestore.collection("calls").document(callId).update(
                             mapOf(
@@ -5612,8 +6155,30 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (_state.value.isMuted == muted) return
         if (!_state.value.isOnHold) {
             localAudioTrack?.setEnabled(!muted)
+            try { audioDeviceModule?.setMicrophoneMute(muted) } catch (_: Exception) {}
         }
-        _state.value = _state.value.copy(isMuted = muted)
+        callSession.lastLocalOptionToggleAtMs = System.currentTimeMillis()
+        val currentCall = _state.value.activeCall
+        val isCaller = _state.value.isCaller
+        val updatedCall = currentCall?.let {
+            if (isCaller) it.copy(callerMuted = muted) else it.copy(calleeMuted = muted)
+        }
+        _state.value = _state.value.copy(
+            isMuted = muted,
+            activeCall = updatedCall
+        )
+        sendControlSignal("PEER_MUTE", if (muted) "1" else "0")
+        val callId = currentCall?.callId?.takeIf { it.isNotBlank() } ?: activeCallSessionId ?: ""
+        if (callId.isNotBlank()) {
+            val fieldName = if (isCaller) "callerMuted" else "calleeMuted"
+            patchCallDocViaRest(
+                callId = callId,
+                boolFields = mapOf(fieldName to muted)
+            )
+            try {
+                firestore.collection("calls").document(callId).update(fieldName, muted)
+            } catch (_: Exception) {}
+        }
         Log.i("WebRtcEngine", "Microphone mute state changed to: $muted")
     }
 
@@ -5673,7 +6238,13 @@ class WebRtcEngine private constructor(private val context: Context) {
             } catch (_: Exception) {}
         }
 
-        // 4. Sync hold state to Firestore so remote party sees it immediately
+        // 4. Sync hold state via instant P2P DataChannel (<20ms) + Firestore REST + gRPC
+        sendControlSignal("PEER_HOLD", if (onHold) "1|$myNumber" else "0|")
+        patchCallDocViaRest(
+            callId = currentCall.callId,
+            stringFields = mapOf("heldBy" to if (onHold) myNumber else ""),
+            boolFields = mapOf("isOnHold" to onHold, "onHold" to onHold)
+        )
         signalingManager.updateHoldState(currentCall.callId, onHold, if (onHold) myNumber else null)
     }
 
@@ -5713,7 +6284,28 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (!_state.value.isOnHold) {
             _state.value.localVideoTrack?.setEnabled(newCameraOn)
         }
-        _state.value = _state.value.copy(isCameraOn = newCameraOn)
+        callSession.lastLocalOptionToggleAtMs = System.currentTimeMillis()
+        val currentCall = _state.value.activeCall
+        val isCaller = _state.value.isCaller
+        val updatedCall = currentCall?.let {
+            if (isCaller) it.copy(callerCameraOn = newCameraOn) else it.copy(calleeCameraOn = newCameraOn)
+        }
+        _state.value = _state.value.copy(
+            isCameraOn = newCameraOn,
+            activeCall = updatedCall
+        )
+        sendControlSignal("PEER_CAM", if (newCameraOn) "1" else "0")
+        val callId = currentCall?.callId?.takeIf { it.isNotBlank() } ?: activeCallSessionId ?: ""
+        if (callId.isNotBlank()) {
+            val fieldName = if (isCaller) "callerCameraOn" else "calleeCameraOn"
+            patchCallDocViaRest(
+                callId = callId,
+                boolFields = mapOf(fieldName to newCameraOn)
+            )
+            try {
+                firestore.collection("calls").document(callId).update(fieldName, newCameraOn)
+            } catch (_: Exception) {}
+        }
     }
 
     private val cameraSwitchPhase = java.util.concurrent.atomic.AtomicReference(CameraSwitchPhase.IDLE)
@@ -6198,12 +6790,13 @@ class WebRtcEngine private constructor(private val context: Context) {
 
     private var hwNoiseSuppressor: android.media.audiofx.NoiseSuppressor? = null
     private var hwEchoCanceler: android.media.audiofx.AcousticEchoCanceler? = null
-    private var hwAutoGainControl: android.media.audiofx.AutomaticGainControl? = null
 
     /**
-     * Attaches Android hardware DSP AutomaticGainControl when available, without double-instantiating
-     * NoiseSuppressor or AcousticEchoCanceler already owned by JavaAudioDeviceModule (avoiding
-     * double-DSP voice pumping, clipped consonants, and audio-thread glitches).
+     * Attaches Android hardware DSP NoiseSuppressor and AcousticEchoCanceler only when not already
+     * owned by JavaAudioDeviceModule.
+     * Deliberately NEVER attaches Android's legacy hardware AutomaticGainControl, because hardware AGC
+     * amplifies quiet ambient room/fan noise by +20dB during speech pauses (noise pumping), fighting
+     * StudioVoiceIsolationProcessor and WebRTC's software adaptive digital gain controller (AGC2).
      */
     private fun attachHardwareDspAudioEffects() {
         releaseHardwareDspAudioEffects()
@@ -6233,17 +6826,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                     enabled = true
                 }
             }
-            if (android.media.audiofx.AutomaticGainControl.isAvailable()) {
-                hwAutoGainControl = android.media.audiofx.AutomaticGainControl.create(sessionId)?.apply {
-                    enabled = true
-                }
-            }
             Log.i(
                 "WebRtcEngine",
-                "🎙️ Hardware DSP Voice Focus active on session $sessionId (admNS=$admHasBuiltInNs, admAEC=$admHasBuiltInAec, extraNS=${hwNoiseSuppressor?.enabled == true}, extraAEC=${hwEchoCanceler?.enabled == true}, AGC=${hwAutoGainControl?.enabled == true})"
+                "🎙️ Hardware DSP + StudioVoiceIsolation active on session $sessionId (admNS=$admHasBuiltInNs, admAEC=$admHasBuiltInAec, extraNS=${hwNoiseSuppressor?.enabled == true}, extraAEC=${hwEchoCanceler?.enabled == true}, hwAGC=disabled)"
             )
         } catch (e: Throwable) {
-            Log.d("WebRtcEngine", "Hardware DSP audio effect attachment skipped (software AEC3/NS2 active): ${e.message}")
+            Log.d("WebRtcEngine", "Hardware DSP audio effect attachment skipped (StudioVoiceIsolation + software AEC3/NS2 active): ${e.message}")
         }
     }
 
@@ -6252,8 +6840,6 @@ class WebRtcEngine private constructor(private val context: Context) {
         hwNoiseSuppressor = null
         try { hwEchoCanceler?.release() } catch (_: Throwable) {}
         hwEchoCanceler = null
-        try { hwAutoGainControl?.release() } catch (_: Throwable) {}
-        hwAutoGainControl = null
     }
 
     /**

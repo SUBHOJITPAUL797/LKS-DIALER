@@ -1522,19 +1522,65 @@ fun ActiveAudioCallScreen(
         }
     }
 
+    var pendingVideoActionAfterPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val cameraPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        val action = pendingVideoActionAfterPermission
+        pendingVideoActionAfterPermission = null
+        if (isGranted) {
+            try {
+                action?.invoke()
+            } catch (_: Exception) {}
+        } else {
+            android.widget.Toast.makeText(
+                context,
+                "Camera permission is required for video calling",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            if (state.isVideoUpgradeRequested) {
+                try { webRtcEngine.declineVideoUpgrade() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    val runWithCameraPermission: (() -> Unit) -> Unit = { action ->
+        val hasCam = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.CAMERA
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (hasCam) {
+            try { action() } catch (_: Exception) {}
+        } else {
+            pendingVideoActionAfterPermission = action
+            cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+        }
+    }
+
     if (state.isVideoUpgradeRequested) {
         AlertDialog(
-            onDismissRequest = { webRtcEngine.declineVideoUpgrade() },
+            onDismissRequest = { /* Require explicit Accept or Decline tap so accidental cheek/screen touches never dismiss */ },
+            properties = androidx.compose.ui.window.DialogProperties(
+                dismissOnBackPress = false,
+                dismissOnClickOutside = false
+            ),
             title = { Text("Video Call Request") },
             text = { Text("The other person wants to switch to a video call. Do you accept?") },
             confirmButton = {
-                TextButton(onClick = { try { webRtcEngine.acceptVideoUpgrade() } catch (_: Exception) {} }) {
-                    Text("Accept", color = TealPrimary)
+                Button(
+                    onClick = {
+                        runWithCameraPermission {
+                            webRtcEngine.acceptVideoUpgrade()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TealPrimary)
+                ) {
+                    Text("Accept", color = Color.Black, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { try { webRtcEngine.declineVideoUpgrade() } catch (_: Exception) {} }) {
-                    Text("Decline", color = RedEndCall)
+                    Text("Decline", color = RedEndCall, fontWeight = FontWeight.SemiBold)
                 }
             },
             containerColor = MaterialTheme.colorScheme.surfaceVariant
@@ -1773,7 +1819,13 @@ fun ActiveAudioCallScreen(
                     isVideoMode = false,
                     videoUpgradePhase = state.videoUpgradePhase,
                     onToggleMode = { wantVideo ->
-                        webRtcEngine.setAudioVideoCallMode(wantVideo)
+                        if (wantVideo) {
+                            runWithCameraPermission {
+                                webRtcEngine.setAudioVideoCallMode(true)
+                            }
+                        } else {
+                            webRtcEngine.setAudioVideoCallMode(false)
+                        }
                     }
                 )
                 AnimatedVisibility(
@@ -1822,6 +1874,39 @@ fun ActiveAudioCallScreen(
                                 text = if (state.isHeldLocally) "Call On Hold" else "Other party placed call on hold",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                 color = Color(0xFFFBBF24),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = state.isRemoteMuted,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    Surface(
+                        color = Color(0xFFEF4444).copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
+                        modifier = Modifier.padding(top = 8.dp).testTag("peer_muted_audio_badge")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.MicOff,
+                                contentDescription = "Peer Muted",
+                                tint = Color(0xFFFCA5A5),
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Peer Muted",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = Color(0xFFFCA5A5),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -2011,10 +2096,8 @@ fun ActiveAudioCallScreen(
                             activeColor = TealPrimary,
                             onClick = {
                                 if (!state.didIRequestVideoUpgrade) {
-                                    try {
+                                    runWithCameraPermission {
                                         webRtcEngine.requestVideoUpgrade()
-                                    } catch (e: Exception) {
-                                        android.util.Log.e("CallScreens", "Error requesting video upgrade: ${e.message}")
                                     }
                                 }
                             }
@@ -2164,6 +2247,28 @@ fun ActiveVideoCallScreen(
         label = "pulseAlpha"
     )
 
+    val videoScreenCamPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            webRtcEngine.ensureLocalVideoTrackReady()
+        }
+    }
+
+    LaunchedEffect(state.callType, state.isCameraOn, state.localVideoTrack) {
+        if (state.callType == CallType.VIDEO && state.isCameraOn && state.localVideoTrack == null) {
+            val hasCam = androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.CAMERA
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (hasCam) {
+                webRtcEngine.ensureLocalVideoTrackReady()
+            } else {
+                videoScreenCamPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+            }
+        }
+    }
+
     if (activeOverlay == ActiveVideoOverlay.AUDIO_DIALOG) {
         AudioOutputSelectionDialog(
             state = state,
@@ -2211,8 +2316,16 @@ fun ActiveVideoCallScreen(
         state.selectedAudioDevice == com.example.webrtc.AudioDeviceType.SPEAKERPHONE
 
     // Dynamic Video Tracks for Fullscreen vs Floating PiP (Tap-to-Swap)
-    val fullscreenTrack = if (!isSwapped) state.remoteVideoTrack else (if (state.isCameraOn) state.localVideoTrack else null)
-    val pipTrack = if (!isSwapped) (if (state.isCameraOn) state.localVideoTrack else null) else state.remoteVideoTrack
+    val fullscreenTrack = if (!isSwapped) {
+        if (state.isRemoteCameraOn) state.remoteVideoTrack else null
+    } else {
+        if (state.isCameraOn) state.localVideoTrack else null
+    }
+    val pipTrack = if (!isSwapped) {
+        if (state.isCameraOn) state.localVideoTrack else null
+    } else {
+        if (state.isRemoteCameraOn) state.remoteVideoTrack else null
+    }
     val isFullscreenMirrored = if (!isSwapped) false else state.isFrontCamera
     val isPipMirrored = if (!isSwapped) state.isFrontCamera else false
 
@@ -2320,9 +2433,9 @@ fun ActiveVideoCallScreen(
                     )
                 }
 
-                // Connecting Overlay (fades out smoothly when video starts rendering)
+                // Connecting or Camera-Off Overlay (fades out smoothly when live video renders)
                 AnimatedVisibility(
-                    visible = (!isSwapped && (!isRemoteFirstFrameRendered || state.remoteVideoTrack == null)) ||
+                    visible = (!isSwapped && (!state.isRemoteCameraOn || !isRemoteFirstFrameRendered || state.remoteVideoTrack == null)) ||
                         (isSwapped && (!state.isCameraOn || state.localVideoTrack == null)),
                     enter = fadeIn(tween(200)),
                     exit = fadeOut(tween(400)),
@@ -2393,7 +2506,8 @@ fun ActiveVideoCallScreen(
 
                             Spacer(modifier = Modifier.height(14.dp))
 
-                            // Glassmorphic "Connecting video..." pill badge
+                            // Glassmorphic status pill badge ("Connecting video..." or "Camera Off")
+                            val isShowingCameraOff = (isSwapped && !state.isCameraOn) || (!isSwapped && !state.isRemoteCameraOn)
                             Surface(
                                 shape = RoundedCornerShape(20.dp),
                                 color = Color.White.copy(alpha = 0.12f),
@@ -2403,14 +2517,27 @@ fun ActiveVideoCallScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
                                 ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(13.dp),
-                                        strokeWidth = 2.dp,
-                                        color = SwiggyOrange
-                                    )
+                                    if (isShowingCameraOff) {
+                                        Icon(
+                                            Icons.Default.VideocamOff,
+                                            contentDescription = "Camera Off",
+                                            tint = Color(0xFFFCA5A5),
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    } else {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(13.dp),
+                                            strokeWidth = 2.dp,
+                                            color = SwiggyOrange
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = if (isSwapped) "Your camera is off" else "Connecting video...",
+                                        text = when {
+                                            isSwapped && !state.isCameraOn -> "Your camera is off"
+                                            !isSwapped && !state.isRemoteCameraOn -> "Peer turned camera off"
+                                            else -> "Connecting video..."
+                                        },
                                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                         color = Color.White.copy(alpha = 0.9f)
                                     )
@@ -2891,6 +3018,70 @@ fun ActiveVideoCallScreen(
                         webRtcEngine.setAudioVideoCallMode(wantVideo)
                     }
                 )
+                AnimatedVisibility(
+                    visible = state.isRemoteMuted || !state.isRemoteCameraOn,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(150))
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 6.dp)
+                    ) {
+                        if (state.isRemoteMuted) {
+                            Surface(
+                                color = Color(0xFFEF4444).copy(alpha = 0.28f),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f)),
+                                modifier = Modifier.testTag("peer_muted_video_badge")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.MicOff,
+                                        contentDescription = "Peer Muted",
+                                        tint = Color(0xFFFCA5A5),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Peer Muted",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = Color(0xFFFCA5A5)
+                                    )
+                                }
+                            }
+                        }
+                        if (!state.isRemoteCameraOn) {
+                            Surface(
+                                color = Color(0xFFF59E0B).copy(alpha = 0.28f),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f)),
+                                modifier = Modifier.testTag("peer_cam_off_video_badge")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.VideocamOff,
+                                        contentDescription = "Peer Camera Off",
+                                        tint = Color(0xFFFDE68A),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Peer Camera Off",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = Color(0xFFFDE68A)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

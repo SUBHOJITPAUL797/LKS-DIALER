@@ -45,6 +45,8 @@ data class WebRtcState(
     val connectionStatusText: String = "Idle",
     val localVideoTrack: VideoTrack? = null,
     val remoteVideoTrack: VideoTrack? = null,
+    val isRemoteMuted: Boolean = false,
+    val isRemoteCameraOn: Boolean = true,
     val videoUpgradePhase: VideoUpgradePhase = VideoUpgradePhase.NONE,
     val holdPhase: CallHoldPhase = CallHoldPhase.ACTIVE,
     val isCaller: Boolean = false,
@@ -99,6 +101,7 @@ internal class ActiveCallSessionContext(
     @Volatile var lastProcessedAnswerHasVideo: Boolean = false
     @Volatile var lastLoggedUnmutedTrackKey: String? = null
     @Volatile var isDirectVideoCall: Boolean = false
+    @Volatile var isVideoUpgradeInFlight: Boolean = false
     @Volatile var lastProcessedIceRestartTimestamp: Long = 0L
     @Volatile var prebuiltAnswerSdp: String? = null
     @Volatile var prebuiltCallId: String? = null
@@ -106,6 +109,8 @@ internal class ActiveCallSessionContext(
     @Volatile var preWarmDone: Boolean = false
     @Volatile var cachedIncomingOfferSdp: String? = null
     @Volatile var lastLocalHoldToggleTime: Long = 0L
+    @Volatile var lastLocalOptionToggleAtMs: Long = 0L
+    @Volatile var lastVideoUpgradeActionAtMs: Long = 0L
     @Volatile var lastStatsPacketsReceived: Long = 0L
     @Volatile var lastStatsPacketsLost: Long = 0L
     @Volatile var lastRemotePacketsLost: Long = 0L
@@ -134,6 +139,7 @@ internal class ActiveCallSessionContext(
         lastProcessedAnswerHasVideo = false
         lastLoggedUnmutedTrackKey = null
         isDirectVideoCall = false
+        isVideoUpgradeInFlight = false
         lastProcessedIceRestartTimestamp = 0L
         prebuiltAnswerSdp = null
         prebuiltCallId = null
@@ -141,6 +147,8 @@ internal class ActiveCallSessionContext(
         preWarmDone = false
         cachedIncomingOfferSdp = null
         lastLocalHoldToggleTime = 0L
+        lastLocalOptionToggleAtMs = 0L
+        lastVideoUpgradeActionAtMs = 0L
         lastStatsPacketsReceived = 0L
         lastStatsPacketsLost = 0L
         lastRemotePacketsLost = 0L

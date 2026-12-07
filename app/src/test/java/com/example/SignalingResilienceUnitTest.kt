@@ -695,4 +695,122 @@ class SignalingResilienceUnitTest {
         }
         drawer.release()
     }
+
+    @Test
+    fun studioVoiceIsolationProcessor_cancelsSurroundingNoiseAndPreservesHumanVoice() {
+        val processor = com.example.webrtc.StudioVoiceIsolationProcessor()
+        val sampleRate = 48000
+        val frameSamples = 480 // 10ms frame at 48kHz
+
+        fun computeRms(buf: java.nio.ByteBuffer, samples: Int): Double {
+            var sumSq = 0.0
+            for (i in 0 until samples) {
+                val lo = buf.get(i * 2).toInt() and 0xFF
+                val hi = buf.get(i * 2 + 1).toInt()
+                val s = ((hi shl 8) or lo).toShort().toDouble()
+                sumSq += s * s
+            }
+            return kotlin.math.sqrt(sumSq / samples)
+        }
+
+        // 1. Feed 35 frames (350ms) of steady surrounding background noise:
+        //    60Hz fan/AC hum + low-level broadband room ambient noise
+        var rawNoiseRms = 0.0
+        var processedNoiseRms = 0.0
+        val noiseBuf = java.nio.ByteBuffer.allocateDirect(frameSamples * 2)
+        for (frame in 0 until 35) {
+            noiseBuf.clear()
+            for (i in 0 until frameSamples) {
+                val t = (frame * frameSamples + i).toDouble() / sampleRate
+                val hum60Hz = 950.0 * kotlin.math.sin(2.0 * Math.PI * 60.0 * t)
+                val ambientHiss = 240.0 * kotlin.math.sin(2.0 * Math.PI * 6200.0 * t)
+                val sample = (hum60Hz + ambientHiss).toInt().coerceIn(-32768, 32767).toShort()
+                noiseBuf.put((sample.toInt() and 0xFF).toByte())
+                noiseBuf.put(((sample.toInt() shr 8) and 0xFF).toByte())
+            }
+            noiseBuf.flip()
+            rawNoiseRms = computeRms(noiseBuf, frameSamples)
+            processor.processInPlace(sampleRate, 1, noiseBuf)
+            processedNoiseRms = computeRms(noiseBuf, frameSamples)
+        }
+        // Surrounding fan hum + room noise should be attenuated by >85%
+        assertTrue(
+            "Expected surrounding noise RMS ($processedNoiseRms) to be < 15% of raw noise RMS ($rawNoiseRms)",
+            processedNoiseRms < rawNoiseRms * 0.15
+        )
+
+        // 2. Now feed human voice-band speech (fundamental 220Hz + formants at 660Hz & 1500Hz)
+        var rawVoiceRms = 0.0
+        var processedVoiceRms = 0.0
+        val voiceBuf = java.nio.ByteBuffer.allocateDirect(frameSamples * 2)
+        for (frame in 0 until 10) {
+            voiceBuf.clear()
+            for (i in 0 until frameSamples) {
+                val t = (frame * frameSamples + i).toDouble() / sampleRate
+                val voice = 5500.0 * kotlin.math.sin(2.0 * Math.PI * 220.0 * t) +
+                    4200.0 * kotlin.math.sin(2.0 * Math.PI * 660.0 * t) +
+                    2400.0 * kotlin.math.sin(2.0 * Math.PI * 1500.0 * t)
+                val sample = voice.toInt().coerceIn(-32768, 32767).toShort()
+                voiceBuf.put((sample.toInt() and 0xFF).toByte())
+                voiceBuf.put(((sample.toInt() shr 8) and 0xFF).toByte())
+            }
+            voiceBuf.flip()
+            rawVoiceRms = computeRms(voiceBuf, frameSamples)
+            processor.processInPlace(sampleRate, 1, voiceBuf)
+            processedVoiceRms = computeRms(voiceBuf, frameSamples)
+        }
+        // Human voice speech must pass through cleanly (>80% of raw voice RMS preserved)
+        assertTrue(
+            "Expected human speech RMS ($processedVoiceRms) to preserve >80% of raw voice RMS ($rawVoiceRms)",
+            processedVoiceRms > rawVoiceRms * 0.80
+        )
+    }
+
+    @Test
+    fun parseCallDtoFromDocJson_parsesInCallMuteCameraAndHoldOptionsAndVideoUpgradeRenegotiation() {
+        val rawJson = """
+            {
+              "fields": {
+                "callerNumber": { "stringValue": "+919800000001" },
+                "calleeNumber": { "stringValue": "+919800000002" },
+                "status": { "stringValue": "ANSWERED" },
+                "callType": { "stringValue": "VIDEO" },
+                "videoUpgradeStatus": { "stringValue": "ACCEPTED" },
+                "videoUpgradeRequestedBy": { "stringValue": "+919800000001" },
+                "callerMuted": { "booleanValue": true },
+                "calleeMuted": { "booleanValue": false },
+                "callerCameraOn": { "booleanValue": true },
+                "calleeCameraOn": { "booleanValue": false },
+                "isOnHold": { "booleanValue": true },
+                "heldBy": { "stringValue": "+919800000002" }
+              }
+            }
+        """.trimIndent()
+
+        val dto = CallFirestoreRestClient.parseCallDtoFromDocJson("call-options-sync-1", org.json.JSONObject(rawJson))
+        org.junit.Assert.assertNotNull(dto)
+        assertEquals(CallStatus.ANSWERED, dto?.status)
+        assertEquals(CallType.VIDEO, dto?.callType)
+        assertEquals(com.example.data.model.VideoUpgradeStatus.ACCEPTED, dto?.videoUpgradeStatus)
+        assertTrue(dto?.callerMuted == true)
+        org.junit.Assert.assertFalse(dto?.calleeMuted == true)
+        assertTrue(dto?.callerCameraOn == true)
+        org.junit.Assert.assertFalse(dto?.calleeCameraOn == true)
+        assertTrue(dto?.isOnHold == true)
+        assertEquals("+919800000002", dto?.heldBy)
+
+        // Verify audio-only SDP vs video-upgraded SDP with identical ice-ufrag is NEVER treated as duplicate
+        val audioOfferSdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:ufragSame1\r\na=sendrecv\r\n"
+        val videoUpgradeOfferSdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:ufragSame1\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:ufragSame1\r\na=sendrecv\r\n"
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.isSameSdpIceSession(
+                prevRawSdp = audioOfferSdp,
+                prevIceUfrag = "ufragSame1",
+                prevHasVideo = false,
+                newRawSdp = videoUpgradeOfferSdp
+            )
+        )
+    }
 }
+
+

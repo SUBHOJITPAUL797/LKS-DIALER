@@ -480,11 +480,18 @@ internal object IceTurnConfigManager {
         return Regex("""(?m)^m=video\s""").containsMatchIn(sdp)
     }
 
+    internal fun extractSdpOriginVersion(sdp: String?): String? {
+        if (sdp.isNullOrBlank()) return null
+        val match = Regex("""(?m)^o=\S+\s+\S+\s+(\S+)\s+""").find(sdp)
+        return match?.groupValues?.getOrNull(1)?.trim()?.ifBlank { null }
+    }
+
     /**
      * Returns true if [newRawSdp] represents the SAME signaling offer/answer already processed
-     * (either identical raw SDP, or identical `a=ice-ufrag` and identical media layout `m=video`).
+     * (either identical raw SDP, or identical `o=` session version, `a=ice-ufrag`, and media layout `m=video`).
      * Prevents normalized WebRTC `pc.remoteDescription.description` formatting diffs from
-     * re-triggering `setRemoteDescription` or wiping gathered ICE candidates on push retries.
+     * re-triggering `setRemoteDescription` or wiping gathered ICE candidates on push retries,
+     * while ensuring subsequent mid-call renegotiations (which increment the `o=` session version) are always applied.
      */
     internal fun isSameSdpIceSession(
         prevRawSdp: String?,
@@ -493,6 +500,11 @@ internal object IceTurnConfigManager {
         newRawSdp: String
     ): Boolean {
         if (prevRawSdp != null && prevRawSdp == newRawSdp) return true
+        val prevOriginVer = extractSdpOriginVersion(prevRawSdp)
+        val newOriginVer = extractSdpOriginVersion(newRawSdp)
+        if (prevOriginVer != null && newOriginVer != null && prevOriginVer != newOriginVer) {
+            return false
+        }
         val newUfrag = extractIceUfrag(newRawSdp)
         if (!prevIceUfrag.isNullOrBlank() && !newUfrag.isNullOrBlank()) {
             return prevIceUfrag == newUfrag && prevHasVideo == hasVideoMediaSection(newRawSdp)

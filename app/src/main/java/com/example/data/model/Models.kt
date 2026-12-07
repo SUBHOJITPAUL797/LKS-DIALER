@@ -68,6 +68,14 @@ data class CallDto(
     var isOnHold: Boolean = false,
     @get:PropertyName("heldBy") @set:PropertyName("heldBy")
     var heldBy: String? = null,
+    @get:PropertyName("callerMuted") @set:PropertyName("callerMuted")
+    var callerMuted: Boolean = false,
+    @get:PropertyName("calleeMuted") @set:PropertyName("calleeMuted")
+    var calleeMuted: Boolean = false,
+    @get:PropertyName("callerCameraOn") @set:PropertyName("callerCameraOn")
+    var callerCameraOn: Boolean = true,
+    @get:PropertyName("calleeCameraOn") @set:PropertyName("calleeCameraOn")
+    var calleeCameraOn: Boolean = true,
     val callerTuneTitle: String? = null,
     val callerTuneAudioBase64: String? = null,
     val callerTuneUrl: String? = null,
@@ -323,6 +331,8 @@ object CallIdentitySanitizer {
             offerSdp = incoming.offerSdp?.takeIf { it.isNotBlank() } ?: existing.offerSdp,
             preAnswerSdp = incoming.preAnswerSdp?.takeIf { it.isNotBlank() } ?: existing.preAnswerSdp,
             answerSdp = incoming.answerSdp?.takeIf { it.isNotBlank() } ?: existing.answerSdp,
+            videoUpgradeRequestedBy = incoming.videoUpgradeRequestedBy?.takeIf { it.isNotBlank() }
+                ?: if (incoming.videoUpgradeStatus != null) existing.videoUpgradeRequestedBy else null,
             createdAt = if (incoming.createdAt > 0L) incoming.createdAt else existing.createdAt,
             callerFcmToken = incoming.callerFcmToken.ifBlank { existing.callerFcmToken },
             callerWebToken = incoming.callerWebToken.ifBlank { existing.callerWebToken },
