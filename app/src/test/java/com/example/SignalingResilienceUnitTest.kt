@@ -373,7 +373,8 @@ class SignalingResilienceUnitTest {
         val tuned = com.example.webrtc.IceTurnConfigManager.preferOpusAndEnableFec(sampleSdp)
         assertTrue(tuned.contains("m=audio 9 UDP/TLS/RTP/SAVPF 63 111 0 8 103"))
         assertTrue(tuned.contains("useinbandfec=1"))
-        assertTrue(tuned.contains("maxaveragebitrate=40000"))
+        assertTrue(tuned.contains("maxaveragebitrate=64000"))
+        assertTrue(tuned.contains("maxptime=40"))
         assertTrue(tuned.contains("maxplaybackrate=48000"))
         assertTrue(tuned.contains("usedtx=0"))
     }
@@ -739,7 +740,7 @@ class SignalingResilienceUnitTest {
             processedNoiseRms < rawNoiseRms * 0.15
         )
 
-        // 2. Now feed human voice-band speech (fundamental 220Hz + formants at 660Hz & 1500Hz)
+        // 2. Now feed human voice-band speech + high-frequency vocal harmonics (fundamental 220Hz + formants at 660Hz, 1500Hz & 4200Hz sibilants)
         var rawVoiceRms = 0.0
         var processedVoiceRms = 0.0
         val voiceBuf = java.nio.ByteBuffer.allocateDirect(frameSamples * 2)
@@ -749,7 +750,8 @@ class SignalingResilienceUnitTest {
                 val t = (frame * frameSamples + i).toDouble() / sampleRate
                 val voice = 5500.0 * kotlin.math.sin(2.0 * Math.PI * 220.0 * t) +
                     4200.0 * kotlin.math.sin(2.0 * Math.PI * 660.0 * t) +
-                    2400.0 * kotlin.math.sin(2.0 * Math.PI * 1500.0 * t)
+                    2400.0 * kotlin.math.sin(2.0 * Math.PI * 1500.0 * t) +
+                    1800.0 * kotlin.math.sin(2.0 * Math.PI * 4200.0 * t)
                 val sample = voice.toInt().coerceIn(-32768, 32767).toShort()
                 voiceBuf.put((sample.toInt() and 0xFF).toByte())
                 voiceBuf.put(((sample.toInt() shr 8) and 0xFF).toByte())
@@ -759,10 +761,10 @@ class SignalingResilienceUnitTest {
             processor.processInPlace(sampleRate, 1, voiceBuf)
             processedVoiceRms = computeRms(voiceBuf, frameSamples)
         }
-        // Human voice speech must pass through cleanly (>80% of raw voice RMS preserved)
+        // Human voice speech + high-frequency consonants must pass through at ~100% unity gain (>95% of raw voice RMS preserved, zero muffling)
         assertTrue(
-            "Expected human speech RMS ($processedVoiceRms) to preserve >80% of raw voice RMS ($rawVoiceRms)",
-            processedVoiceRms > rawVoiceRms * 0.80
+            "Expected human speech RMS ($processedVoiceRms) to preserve >95% of raw voice RMS ($rawVoiceRms)",
+            processedVoiceRms > rawVoiceRms * 0.95
         )
     }
 

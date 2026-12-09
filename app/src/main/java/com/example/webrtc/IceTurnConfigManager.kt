@@ -19,15 +19,9 @@ internal object IceTurnConfigManager {
         PeerConnection.IceServer.builder(
             listOf(
                 "turn:a.relay.metered.ca:80",
-                "turn:a.relay.metered.ca:80?transport=tcp",
                 "turn:a.relay.metered.ca:443",
                 "turn:a.relay.metered.ca:443?transport=tcp",
-                "turns:a.relay.metered.ca:443?transport=tcp",
-                "turn:openrelay.metered.ca:80",
-                "turn:openrelay.metered.ca:80?transport=tcp",
-                "turn:openrelay.metered.ca:443",
-                "turn:openrelay.metered.ca:443?transport=tcp",
-                "turns:openrelay.metered.ca:443?transport=tcp"
+                "turns:a.relay.metered.ca:443?transport=tcp"
             )
         ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer()
 
@@ -66,19 +60,18 @@ internal object IceTurnConfigManager {
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
             iceCandidatePoolSize = 5
             pruneTurnPorts = true
-            // QoS & Voice Continuity Optimization:
+            // QoS & Real-Time Low-Latency HD Voice Optimization:
             // - enableDscp: Marks voice RTP packets with DiffServ Expedited Forwarding (EF) so Wi-Fi WMM & LTE/5G prioritize speech
-            // - audioJitterBufferMaxPackets = 150 & FastAccelerate = false: Gives NetEq headroom to absorb 4G/5G jitter spikes without cracking/robotic voice
+            // - audioJitterBufferMaxPackets = 60 & FastAccelerate = true: Prevents multi-second lag buildup and catches up immediately after jitter spikes
             // - suspendBelowMinBitrate = false: Never mute/suspend audio on weak cellular signal
-            // - Backup ICE pings & fast weak-link checks switch seamlessly to healthier paths before audio breaks
             enableDscp = true
-            audioJitterBufferMaxPackets = 150
-            audioJitterBufferFastAccelerate = false
+            audioJitterBufferMaxPackets = 60
+            audioJitterBufferFastAccelerate = true
             suspendBelowMinBitrate = false
             presumeWritableWhenFullyRelayed = true
-            iceBackupCandidatePairPingInterval = 15_000
-            iceUnwritableTimeMs = 5_000
-            iceUnwritableMinChecks = 5
+            iceBackupCandidatePairPingInterval = 10_000
+            iceUnwritableTimeMs = 4_000
+            iceUnwritableMinChecks = 4
         }
     }
 
@@ -234,8 +227,8 @@ internal object IceTurnConfigManager {
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
                 setRequestProperty("Origin", "https://speed.cloudflare.com")
                 setRequestProperty("Referer", "https://speed.cloudflare.com/")
-                connectTimeout = 4500
-                readTimeout = 4500
+                connectTimeout = 2800
+                readTimeout = 2800
             }
             if (conn.responseCode == 200) {
                 val body = conn.inputStream.bufferedReader().readText()
@@ -275,8 +268,8 @@ internal object IceTurnConfigManager {
             val prefs = context.getSharedPreferences("lks_webrtc_cache", Context.MODE_PRIVATE)
             val jsonStr = prefs.getString("cached_ice_servers", null) ?: return null
             val time = prefs.getLong("cached_ice_servers_time", 0L)
-            // Cache valid for 2 hours so rotating TURN credentials are always fresh across networks
-            if (System.currentTimeMillis() - time > 2 * 60 * 60 * 1000L) return null
+            // Cache valid for 12 hours (Cloudflare TURN credentials have 24h TTL) so cold starts have 0ms TURN ready
+            if (System.currentTimeMillis() - time > 12 * 60 * 60 * 1000L) return null
             val parsed = parseIceServersFromJson(jsonStr)
             // Never return a stale cached list that lacks live Cloudflare Anycast TURN (e.g. old openrelayproject cache)
             if (hasActiveCloudflareTurnServer(parsed)) parsed else null
@@ -300,8 +293,8 @@ internal object IceTurnConfigManager {
                 requestMethod = "GET"
                 setRequestProperty("X-Worker-Secret", workerSecretProvider())
                 setRequestProperty("User-Agent", "LKS-Dialer-Android")
-                connectTimeout = 4000
-                readTimeout = 4000
+                connectTimeout = 2800
+                readTimeout = 2800
             }
             if (conn.responseCode == 200) {
                 val body = conn.inputStream.bufferedReader().readText()
@@ -372,11 +365,11 @@ internal object IceTurnConfigManager {
             }
         }
 
-        // 2. Configure Opus fmtp for crystal-clear HD voice & weak-network resilience:
+        // 2. Configure Opus fmtp for crystal-clear HD 48kHz voice & ultra-low 20ms latency:
         // - useinbandfec=1: Enables Opus LBRR Forward Error Correction so isolated packet drops are repaired cleanly
         // - usedtx=0: Keeps comfort/quiet consonant syllables intact so speech never clips or sounds choppy
-        // - minptime=10;ptime=20;maxptime=60: Allows WebRTC AdaptivePtime to coalesce frames (40-60ms) under congestion
-        // - maxaveragebitrate=40000;maxplaybackrate=48000;sprop-maxcapturerate=48000: Transparent fullband 48kHz HD speech without bloating cellular uplinks
+        // - minptime=10;ptime=20;maxptime=40: Prevents laggy 60ms frame coalescing so P2P voice stays real-time & crisp
+        // - maxaveragebitrate=64000;maxplaybackrate=48000;sprop-maxcapturerate=48000: Studio-grade fullband 48kHz HD voice
         var fmtpFound = false
         for (i in lines.indices) {
             val line = lines[i]
@@ -384,16 +377,16 @@ internal object IceTurnConfigManager {
                 fmtpFound = true
                 var newLine = line
                     .replace("usedtx=1", "usedtx=0")
-                    .replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=40000")
-                    .replace("maxptime=20", "maxptime=60")
-                    .replace("maxptime=40", "maxptime=60")
+                    .replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=64000")
+                    .replace("maxptime=20", "maxptime=40")
+                    .replace("maxptime=60", "maxptime=40")
                 if (!newLine.contains("useinbandfec=")) newLine += ";useinbandfec=1"
-                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=40000"
+                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=64000"
                 if (!newLine.contains("maxplaybackrate=")) newLine += ";maxplaybackrate=48000"
                 if (!newLine.contains("sprop-maxcapturerate=")) newLine += ";sprop-maxcapturerate=48000"
                 if (!newLine.contains("ptime=")) newLine += ";ptime=20"
                 if (!newLine.contains("minptime=")) newLine += ";minptime=10"
-                if (!newLine.contains("maxptime=")) newLine += ";maxptime=60"
+                if (!newLine.contains("maxptime=")) newLine += ";maxptime=40"
                 if (!newLine.contains("usedtx=")) newLine += ";usedtx=0"
                 if (!newLine.contains("stereo=")) newLine += ";stereo=0;sprop-stereo=0"
                 if (!newLine.contains("cbr=")) newLine += ";cbr=0"
@@ -407,7 +400,7 @@ internal object IceTurnConfigManager {
                 if (lines[i].startsWith("a=rtpmap:$opusPayloadType")) {
                     lines.add(
                         i + 1,
-                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=60;useinbandfec=1;maxaveragebitrate=40000;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
+                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=40;useinbandfec=1;maxaveragebitrate=64000;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
                     )
                     break
                 }

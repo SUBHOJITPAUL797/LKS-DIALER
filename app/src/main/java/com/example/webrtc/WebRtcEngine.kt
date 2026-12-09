@@ -614,11 +614,11 @@ class WebRtcEngine private constructor(private val context: Context) {
     init {
         scope.launch(Dispatchers.IO) {
             ensureCachedIceServersLoaded()
+            fetchIceServersAsync {}
         }
         scope.launch(Dispatchers.Default) {
             ensureWebRtcInitialized()
         }
-        fetchIceServersAsync {}
     }
 
     private fun ensureWebRtcInitialized() {
@@ -639,7 +639,6 @@ class WebRtcEngine private constructor(private val context: Context) {
             PeerConnectionFactory.InitializationOptions.builder(context)
                 .setFieldTrials(
                     "WebRTC-Audio-Red-For-Opus/Enabled-2/" +
-                        "WebRTC-Audio-AdaptivePtime/enabled:true,min_payload_bitrate_bps:16000,use_slow_adaptation:true/" +
                         "WebRTC-Audio-ABWENoTWCC/Enabled/" +
                         "WebRTC-Bwe-LossBasedBweV2/Enabled:true/" +
                         "WebRTC-SendSideBwe-WithOverhead/Enabled/"
@@ -817,13 +816,14 @@ class WebRtcEngine private constructor(private val context: Context) {
                 val encoding = params.encodings[0]
                 encoding.bitratePriority = 4.0
                 encoding.networkPriority = org.webrtc.Priority.HIGH
-                encoding.adaptiveAudioPacketTime = true
+                // Keep crisp 20ms real-time packets on normal/good links (bars >= 2) to eliminate 60ms packetization lag & NetEq time-stretching
+                encoding.adaptiveAudioPacketTime = (qualityBars <= 1)
                 encoding.maxBitrateBps = when (qualityBars) {
-                    5 -> 44_000    // Full-band 48kHz crystal-clear HD voice + FEC/RED headroom
-                    4 -> 36_000    // Full-band HD voice without bloating cellular uplinks
-                    3 -> 28_000    // Clean wideband voice + active FEC/RED
-                    2 -> 22_000    // Resilient mobile voice + adaptive ptime + RED
-                    else -> 16_000 // Ultra-resilient low-bandwidth voice + FEC + 40-60ms ptime so voice never breaks
+                    5 -> 56_000    // Studio-grade 48kHz fullband crystal-clear HD voice + FEC/RED headroom
+                    4 -> 48_000    // Fullband 48kHz HD voice
+                    3 -> 36_000    // Crisp fullband/super-wideband voice + active FEC/RED
+                    2 -> 24_000    // Resilient mobile voice + RED
+                    else -> 18_000 // Ultra-resilient low-bandwidth voice + FEC so voice never breaks
                 }
                 audioSender.parameters = params
             }
@@ -1603,13 +1603,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                 startVideoCaptureIfNeeded()
             }
             _state.value.localVideoTrack?.let { vTrack ->
-                if (pc.senders.none { it.track()?.kind() == "video" }) {
-                    try {
-                        pc.addTrack(vTrack, listOf("ARDAMS"))
-                    } catch (e: Exception) {
-                        Log.w("WebRtcEngine", "Failed to attach video track to pre-warmed PC: ${e.message}")
-                    }
-                }
+                attachLocalVideoTrackToPeerConnection(pc, vTrack)
             }
         }
         if (localAudioTrack == null) {
@@ -2375,11 +2369,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                         createVideoTrack(startCaptureNow = _state.value.callStatus == CallStatus.ANSWERED)
                     }
                     _state.value.localVideoTrack?.let { vTrack ->
-                        if (pc.senders.none { it.track()?.kind() == "video" }) {
-                            try {
-                                pc.addTrack(vTrack, listOf("ARDAMS"))
-                            } catch (_: Exception) {}
-                        }
+                        attachLocalVideoTrackToPeerConnection(pc, vTrack)
                     }
                 }
 
@@ -2405,13 +2395,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 }
                                 scope.launch(Dispatchers.IO) {
                                     var waitedMs = 0L
-                                    while (waitedMs < 180L &&
-                                        localGatheredCandidates.none { it.contains("typ relay") } &&
-                                        !(waitedMs >= 120L && localGatheredCandidates.any { it.contains("typ srflx") }) &&
+                                    while (waitedMs < 35L &&
+                                        localGatheredCandidates.isEmpty() &&
                                         !isCallTerminated(callId)
                                     ) {
-                                        delay(15L)
-                                        waitedMs += 15L
+                                        delay(10L)
+                                        waitedMs += 10L
                                     }
                                     if (isCallTerminated(callId) || _state.value.callStatus == CallStatus.ANSWERED) return@launch
                                     val candidatesList = localGatheredCandidates
@@ -2424,6 +2413,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                         }
                                         .take(12)
                                         .toList()
+                                    var hadRelayDuringRinging = candidatesList.any { it.contains("typ relay") }
                                     patchCallDocViaRest(
                                         callId = callId,
                                         stringFields = mapOf("preAnswerSdp" to tunedSdp),
@@ -2457,6 +2447,43 @@ class WebRtcEngine private constructor(private val context: Context) {
                                             candidates = candsStr
                                         )
                                         Log.i("WebRtcEngine", "⚡ Early ICE Tunnel: Dispatched call_ringing push with preAnswerSdp + ${candidatesList.size} candidates to $callerNum")
+
+                                        if (!hadRelayDuringRinging) {
+                                            for (step in 1..30) {
+                                                delay(80L)
+                                                if (isCallTerminated(callId) || _state.value.callStatus != CallStatus.RINGING || isPeerOrIceConnected()) break
+                                                val snapCands = localGatheredCandidates.toList()
+                                                if (snapCands.any { it.contains("typ relay") }) {
+                                                    hadRelayDuringRinging = true
+                                                    val prioritizedRelay = snapCands.sortedBy { c ->
+                                                        when {
+                                                            c.contains("typ relay") -> 0
+                                                            c.contains("typ srflx") -> 1
+                                                            else -> 2
+                                                        }
+                                                    }.take(12)
+                                                    patchCallDocViaRest(
+                                                        callId = callId,
+                                                        stringFields = mapOf("preAnswerSdp" to tunedSdp),
+                                                        listFields = mapOf("calleeCandidates" to prioritizedRelay)
+                                                    )
+                                                    triggerPushNotification(
+                                                        calleeNumber = callerNum,
+                                                        callerName = myPhoneNum,
+                                                        callerNumber = myPhoneNum,
+                                                        callType = (curCallNow?.callType ?: _state.value.callType).name,
+                                                        callId = callId,
+                                                        type = "call_ringing",
+                                                        explicitFcmToken = tFcm,
+                                                        explicitWebToken = tWeb,
+                                                        answerSdp = tunedSdp,
+                                                        candidates = prioritizedRelay.joinToString(";;;")
+                                                    )
+                                                    Log.i("WebRtcEngine", "⚡ Early ICE Tunnel: Dispatched follow-up call_ringing push with newly gathered TURN relay candidates")
+                                                    break
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3032,15 +3059,14 @@ class WebRtcEngine private constructor(private val context: Context) {
                         peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
                             override fun onSetSuccess() {
                                 scope.launch(Dispatchers.IO) {
-                                    // Give pre-pooled ICE/TURN ports up to 120ms after setLocalDescription to emit
-                                    // so the very first incoming_call push already carries TURN relay/srflx candidates!
+                                    // Brief 35ms window for pre-pooled ICE ports, then fire incoming_call push immediately!
                                     var waitedMs = 0L
-                                    while (waitedMs < 120L &&
-                                        localGatheredCandidates.none { it.contains("typ relay") } &&
+                                    while (waitedMs < 35L &&
+                                        localGatheredCandidates.isEmpty() &&
                                         !isCallTerminated(newCall.callId)
                                     ) {
-                                        delay(20L)
-                                        waitedMs += 20L
+                                        delay(10L)
+                                        waitedMs += 10L
                                     }
                                     val candsNow = localGatheredCandidates.toList()
                                     if (candsNow.isNotEmpty()) {
@@ -3053,9 +3079,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     var hadRelayOnInitialPush = candsNow.any { it.contains("typ relay") }
                                     sendPushToCallee(tunedSdp)
 
-                                    // If TURN relay candidate arrived after the initial push (e.g. 250-600ms on mobile data),
-                                    // immediately patch REST and dispatch a follow-up `call_offer` push carrying BOTH
-                                    // `offerSdp` and the prioritized TURN relay candidates so the Callee has them before answering!
+                                    // If TURN relay candidate arrived after the initial push, immediately patch REST
+                                    // and dispatch a follow-up `call_offer` push carrying BOTH `offerSdp` and TURN relay candidates!
                                     if (!hadRelayOnInitialPush) {
                                         val watchEnd = System.currentTimeMillis() + 6000L
                                         while (System.currentTimeMillis() < watchEnd &&
@@ -3063,7 +3088,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                             _state.value.activeCall?.callId == newCall.callId &&
                                             !isPeerOrIceConnected()
                                         ) {
-                                            delay(150L)
+                                            delay(80L)
                                             val snapCands = localGatheredCandidates.toList()
                                             if (snapCands.any { it.contains("typ relay") }) {
                                                 hadRelayOnInitialPush = true
@@ -4571,17 +4596,14 @@ class WebRtcEngine private constructor(private val context: Context) {
                                         if (it.localAnswerSetAtMs == 0L) it.localAnswerSetAtMs = System.currentTimeMillis()
                                     }
                                     scope.launch(Dispatchers.IO) {
-                                        // Wait up to 220ms (in 15ms steps) for the pre-warmed TURN pool to emit its `typ relay`
-                                        // (or at least `typ srflx` after 150ms) so the very first atomic `call_answered` push
-                                        // carries both `answerSdp` and the public/relay candidates!
+                                        // Brief 35ms window for pre-pooled candidates, then dispatch status=ANSWERED + answerSdp immediately!
                                         var waitedMs = 0L
-                                        while (waitedMs < 220L &&
-                                            localGatheredCandidates.none { it.contains("typ relay") } &&
-                                            !(waitedMs >= 150L && localGatheredCandidates.any { it.contains("typ srflx") }) &&
+                                        while (waitedMs < 35L &&
+                                            localGatheredCandidates.isEmpty() &&
                                             !isCallTerminated(call.callId)
                                         ) {
-                                            delay(15L)
-                                            waitedMs += 15L
+                                            delay(10L)
+                                            waitedMs += 10L
                                         }
                                         val effectiveCallerNum = resolveCallerNumberForCall(call.callId, call.callerNumber)
                                         val effectiveCallerNm = resolveCallerNameForCall(call.callId, call.callerName, effectiveCallerNum)
