@@ -965,6 +965,11 @@ class WebRtcEngine private constructor(private val context: Context) {
         }.asCoroutineDispatcher() + SupervisorJob()
     )
 
+    @Volatile
+    private var preNegotiatingCallId: String? = null
+    @Volatile
+    private var lastAppliedPrAnswerSdp: String? = null
+
     /**
      * Dedicated non-blocking teardown for any active PeerConnection and media tracks.
      * Immediately clears UI state & references (<1ms on Main thread) so Compose SurfaceViewRenderers
@@ -990,6 +995,13 @@ class WebRtcEngine private constructor(private val context: Context) {
         surfaceTextureHelper = null
         controlDataChannel = null
         peerConnection = null
+        preWarmedCallId = null
+        prebuiltAnswerSdp = null
+        prebuiltCallId = null
+        preWarmDone = false
+        preNegotiatingCallId = null
+        lastAppliedPrAnswerSdp = null
+        localGatheredCandidates.clear()
 
         // Immediately clear video tracks from UI state so Compose detaches SurfaceViewRenderer sinks right away
         if (_state.value.localVideoTrack != null || _state.value.remoteVideoTrack != null) {
@@ -1183,41 +1195,33 @@ class WebRtcEngine private constructor(private val context: Context) {
     }
 
     /**
-     * ⚡ Caller-side Early ICE/DTLS Handshake During Ringing:
-     * Applies the Callee's `preAnswerSdp` while the call is still in `CALLING`/`RINGING`
-     * WITHOUT switching the UI to `ANSWERED` and WITHOUT stopping the ringback tone / caller tune.
-     * Keeps all audio tracks muted until `status == ANSWERED` or `call_answered` push arrives,
-     * allowing STUN/TURN candidate pairing and DTLS handshake to finish 100% during ringing.
+     * ⚡ Caller-side Early ICE/DTLS Handshake During Ringing (RFC 8829 PRANSWER):
+     * Applies the Callee's `preAnswerSdp` as a Provisional Answer (`SessionDescription.Type.PRANSWER`)
+     * while the call is still in `CALLING`/`RINGING`, transitioning the Caller's PeerConnection to
+     * `HAVE_REMOTE_PRANSWER` (NOT `STABLE`).
+     * This starts STUN/TURN candidate pairing and DTLS handshake during ringing while still allowing
+     * the final `SessionDescription.Type.ANSWER` to transition cleanly to `STABLE` when the Callee answers!
      */
     private fun applyPreAnswerSdpDuringRinging(callId: String, preAnswerSdp: String) {
         if (preAnswerSdp.isBlank() || isCallTerminated(callId)) return
-        if (!_state.value.isCaller || _state.value.callStatus == CallStatus.ANSWERED) return
+        if (!_state.value.isCaller || _state.value.callStatus == CallStatus.ANSWERED || hasProcessedAnswer) return
         val pc = peerConnection ?: return
-        val isSameSession = hasProcessedAnswer && IceTurnConfigManager.isSameSdpIceSession(
-            prevRawSdp = callSession.lastProcessedAnswerSdp,
-            prevIceUfrag = callSession.lastProcessedAnswerIceUfrag,
-            prevHasVideo = callSession.lastProcessedAnswerHasVideo,
-            newRawSdp = preAnswerSdp
-        )
-        if (isSameSession || pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+        val sigState = pc.signalingState()
+        if (lastAppliedPrAnswerSdp == preAnswerSdp ||
+            (sigState != PeerConnection.SignalingState.HAVE_LOCAL_OFFER &&
+                sigState != PeerConnection.SignalingState.HAVE_REMOTE_PRANSWER)
+        ) {
             return
         }
-        Log.i("WebRtcEngine", "⚡ Early ICE Tunnel: Applying callee preAnswerSdp during RINGING for $callId (0ms answer ready)")
-        hasProcessedAnswer = true
-        callSession.lastProcessedAnswerSdp = preAnswerSdp
-        callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(preAnswerSdp)
-        callSession.lastProcessedAnswerHasVideo = IceTurnConfigManager.hasVideoMediaSection(preAnswerSdp)
+        Log.i("WebRtcEngine", "⚡ Early ICE Tunnel: Applying callee preAnswerSdp as PRANSWER during RINGING for $callId (0ms answer ready)")
+        lastAppliedPrAnswerSdp = preAnswerSdp
         // Keep local & remote audio strictly muted while still ringing
         try { localAudioTrack?.setEnabled(false) } catch (_: Exception) {}
-        val sessionDescription = SessionDescription(SessionDescription.Type.ANSWER, preAnswerSdp)
+        val sessionDescription = SessionDescription(SessionDescription.Type.PRANSWER, preAnswerSdp)
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
-                Log.i("WebRtcEngine", "⚡ Early ICE Tunnel: Remote preAnswerSdp set during RINGING — STUN/TURN + DTLS handshaking in background!")
-                com.example.util.logging.LksLogger.mutateCallDiagnostic(callId) {
-                    if (it.remoteAnswerSetAtMs == 0L) it.remoteAnswerSetAtMs = System.currentTimeMillis()
-                }
+                Log.i("WebRtcEngine", "⚡ Early ICE Tunnel: Remote PRANSWER set during RINGING — STUN/TURN + DTLS handshaking in background!")
                 drainQueuedRemoteIceCandidates()
-                // If user already answered while setRemoteDescription was completing on signaling thread, unmute now
                 if (_state.value.callStatus == CallStatus.ANSWERED) {
                     unmuteAllAudioTracks()
                 } else {
@@ -1232,11 +1236,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
             }
             override fun onSetFailure(error: String?) {
-                Log.w("WebRtcEngine", "Early preAnswerSdp setRemoteDescription failed ($error) — will retry on final answerSdp")
-                hasProcessedAnswer = false
-                callSession.lastProcessedAnswerSdp = null
-                callSession.lastProcessedAnswerIceUfrag = null
-                callSession.lastProcessedAnswerHasVideo = false
+                Log.w("WebRtcEngine", "Early PRANSWER setRemoteDescription failed ($error) — will apply final ANSWER on pickup")
+                lastAppliedPrAnswerSdp = null
             }
         }, sessionDescription)
     }
@@ -1312,12 +1313,15 @@ class WebRtcEngine private constructor(private val context: Context) {
                 newRawSdp = answerSdp.orEmpty()
             )
         )
+        val sigStateNow = pcForAnswer?.signalingState()
         val canApplyAnswerNow = (!isDuplicateAnswer) && (
             !hasProcessedAnswer ||
-            pcForAnswer?.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER
+            sigStateNow == PeerConnection.SignalingState.HAVE_LOCAL_OFFER ||
+            sigStateNow == PeerConnection.SignalingState.HAVE_REMOTE_PRANSWER ||
+            sigStateNow == PeerConnection.SignalingState.STABLE
         )
         if (!answerSdp.isNullOrBlank() && canApplyAnswerNow && pcForAnswer != null) {
-            Log.i("WebRtcEngine", "⚡ Fast-path answer: processing in-band push answerSdp immediately (<0ms, hasVideo=$answerHasVideoNow)")
+            Log.i("WebRtcEngine", "⚡ Fast-path answer: processing in-band push answerSdp immediately (<0ms, hasVideo=$answerHasVideoNow, sigState=$sigStateNow)")
             hasProcessedAnswer = true
             callSession.lastProcessedAnswerSdp = answerSdp
             callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(answerSdp)
@@ -1329,7 +1333,8 @@ class WebRtcEngine private constructor(private val context: Context) {
             val updatedCall = currentCall.copy(status = CallStatus.ANSWERED, answerSdp = answerSdp)
             _state.value = _state.value.copy(activeCall = updatedCall)
             val sessionDescription = SessionDescription(SessionDescription.Type.ANSWER, answerSdp)
-            pcForAnswer.setRemoteDescription(object : SimpleSdpObserver() {
+            val applyRemoteAnswerFn = {
+                pcForAnswer.setRemoteDescription(object : SimpleSdpObserver() {
                 override fun onSetSuccess() {
                     Log.i("WebRtcEngine", "⚡ Remote answer SDP set directly from push payload successfully!")
                     com.example.util.logging.LksLogger.mutateCallDiagnostic(callId) {
@@ -1435,7 +1440,29 @@ class WebRtcEngine private constructor(private val context: Context) {
                     callSession.lastProcessedAnswerHasVideo = false
                     Log.w("WebRtcEngine", "Failed to set remote answer from push ($error) - will fallback to Firestore")
                 }
-            }, sessionDescription)
+                }, sessionDescription)
+            }
+            if (sigStateNow == PeerConnection.SignalingState.STABLE) {
+                val localOfferDesc = pcForAnswer.localDescription
+                    ?: _state.value.activeCall?.offerSdp?.takeIf { it.isNotBlank() }?.let {
+                        SessionDescription(SessionDescription.Type.OFFER, it)
+                    }
+                if (localOfferDesc != null) {
+                    Log.i("WebRtcEngine", "⚡ Re-applying local offer before setting updated remote answerSdp (was STABLE)")
+                    pcForAnswer.setLocalDescription(object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            applyRemoteAnswerFn()
+                        }
+                        override fun onSetFailure(error: String?) {
+                            applyRemoteAnswerFn()
+                        }
+                    }, localOfferDesc)
+                } else {
+                    applyRemoteAnswerFn()
+                }
+            } else {
+                applyRemoteAnswerFn()
+            }
             // Note: Do NOT return early. Launch background candidate sync to ingest any TURN relay candidates uploaded after initial push
         }
 
@@ -1633,13 +1660,11 @@ class WebRtcEngine private constructor(private val context: Context) {
             state != PeerConnection.PeerConnectionState.CLOSED &&
             state != PeerConnection.PeerConnectionState.FAILED
         if (canReuse && existingPc != null) {
-            Log.i("WebRtcEngine", "⚡ Reusing pre-warmed PeerConnection + ICE/TURN pool for $callId")
-            preWarmedCallId = null
+            Log.i("WebRtcEngine", "⚡ Reusing existing PeerConnection + ICE/TURN pool for $callId")
+            preWarmedCallId = callId
             preWarmDone = false
             ensureMediaTracksAttachedForAnswer(existingPc, callType)
         } else {
-            preWarmedCallId = null
-            preWarmDone = false
             createPeerConnection(isCaller = false, callId = callId, isPreWarm = false)
         }
     }
@@ -1650,7 +1675,18 @@ class WebRtcEngine private constructor(private val context: Context) {
         // Industry Standard: Guarantee complete cleanup of any previous native connection/tracks
         unregisterNetworkHandoffCallback()
         cleanupMediaAndPeerConnection()
-        preWarmedCallId = if (isPreWarm) callId else null
+        preWarmedCallId = callId
+        preWarmDone = isPreWarm
+        localGatheredCandidates.clear()
+        coalescedSyncHasRelay.remove(callId)
+        hasProcessedOffer = false
+        callSession.lastProcessedOfferSdp = null
+        callSession.lastProcessedOfferIceUfrag = null
+        callSession.lastProcessedOfferHasVideo = false
+        hasProcessedAnswer = false
+        callSession.lastProcessedAnswerSdp = null
+        callSession.lastProcessedAnswerIceUfrag = null
+        callSession.lastProcessedAnswerHasVideo = false
 
         val rtcConfig = buildRtcConfiguration(iceServers)
         
@@ -2266,43 +2302,35 @@ class WebRtcEngine private constructor(private val context: Context) {
     /**
      * ⚡ Safe Ringing-Time Pre-Warm + Pre-Answer ICE/DTLS Handshake:
      * Called during RINGING (via snapshot or FCM attachToCall).
-     * Initializes WebRTC, creates the PeerConnection with `iceCandidatePoolSize = 3`,
-     * and pre-negotiates `preAnswerSdp` while keeping speaker, mic, and camera strictly
-     * muted so STUN/Cloudflare TURN pairing and DTLS handshake finish during ringing
-     * without hijacking the incoming ringtone loudspeaker.
+     * Initializes WebRTC, creates the PeerConnection with `iceCandidatePoolSize = 5` synchronously
+     * (preventing duplicate PC creation races), and pre-negotiates `preAnswerSdp` while keeping
+     * speaker, mic, and camera strictly muted so STUN/Cloudflare TURN pairing and DTLS handshake
+     * finish during ringing without hijacking the incoming ringtone loudspeaker.
      */
     private fun preWarmForIncomingCall(call: com.example.data.model.CallDto) {
         val callId = call.callId
         if (callId.isBlank() || isCallTerminated(callId)) return
         if (_state.value.callStatus == CallStatus.ANSWERED) return
-        if (preWarmedCallId == callId && peerConnection != null &&
-            peerConnection?.connectionState() != PeerConnection.PeerConnectionState.CLOSED
+        val existingPc = peerConnection
+        val existingState = try { existingPc?.connectionState() } catch (_: Exception) { null }
+        if (preWarmedCallId == callId && existingPc != null &&
+            existingState != PeerConnection.PeerConnectionState.CLOSED &&
+            existingState != PeerConnection.PeerConnectionState.FAILED
         ) {
             preNegotiateAnswerDuringRinging(callId)
             return
         }
-        scope.launch {
-            withContext(Dispatchers.Default) {
-                ensureCachedIceServersLoaded()
-                ensureWebRtcInitialized()
-            }
-            if (isCallTerminated(callId) || _state.value.callStatus == CallStatus.ANSWERED) return@launch
-            val curCall = _state.value.activeCall
-            if (curCall != null && curCall.callId != callId) return@launch
-            if (preWarmedCallId == callId && peerConnection != null &&
-                peerConnection?.connectionState() != PeerConnection.PeerConnectionState.CLOSED
-            ) {
-                preNegotiateAnswerDuringRinging(callId)
-                return@launch
-            }
-            try { audioDeviceModule?.setSpeakerMute(true) } catch (_: Exception) {}
-            try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
-            prebuiltAnswerSdp = null
-            prebuiltCallId = null
-            preWarmDone = true
-            createPeerConnection(isCaller = false, callId = callId, isPreWarm = true)
-            preNegotiateAnswerDuringRinging(callId)
-        }
+        val curCall = _state.value.activeCall
+        if (curCall != null && curCall.callId != callId) return
+        ensureCachedIceServersLoaded()
+        ensureWebRtcInitialized()
+        try { audioDeviceModule?.setSpeakerMute(true) } catch (_: Exception) {}
+        try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
+        prebuiltAnswerSdp = null
+        prebuiltCallId = null
+        preWarmDone = true
+        createPeerConnection(isCaller = false, callId = callId, isPreWarm = true)
+        preNegotiateAnswerDuringRinging(callId)
     }
 
     /**
@@ -2319,8 +2347,8 @@ class WebRtcEngine private constructor(private val context: Context) {
         val offerSdp = activeCall?.offerSdp ?: cachedIncomingOfferSdp
         if (offerSdp.isNullOrBlank()) return
 
-        val isAlreadyNegotiated = prebuiltCallId == callId &&
-            !prebuiltAnswerSdp.isNullOrBlank() &&
+        val isAlreadyNegotiated = (prebuiltCallId == callId && !prebuiltAnswerSdp.isNullOrBlank() ||
+            preNegotiatingCallId == callId) &&
             IceTurnConfigManager.isSameSdpIceSession(
                 prevRawSdp = callSession.lastProcessedOfferSdp,
                 prevIceUfrag = callSession.lastProcessedOfferIceUfrag,
@@ -2334,6 +2362,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         try { audioDeviceModule?.setSpeakerMute(true) } catch (_: Exception) {}
         try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
 
+        preNegotiatingCallId = callId
         hasProcessedOffer = true
         callSession.lastProcessedOfferSdp = offerSdp
         callSession.lastProcessedOfferIceUfrag = IceTurnConfigManager.extractIceUfrag(offerSdp)
@@ -2343,7 +2372,10 @@ class WebRtcEngine private constructor(private val context: Context) {
         val sessionDescription = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
-                if (isCallTerminated(callId)) return
+                if (isCallTerminated(callId)) {
+                    preNegotiatingCallId = null
+                    return
+                }
                 drainQueuedRemoteIceCandidates()
                 try { audioDeviceModule?.setSpeakerMute(true) } catch (_: Exception) {}
                 try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
@@ -2379,13 +2411,17 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
                 pc.createAnswer(object : SimpleSdpObserver() {
                     override fun onCreateSuccess(desc: SessionDescription?) {
-                        if (desc == null || isCallTerminated(callId)) return
+                        if (desc == null || isCallTerminated(callId)) {
+                            preNegotiatingCallId = null
+                            return
+                        }
                         val tunedSdp = preferOpusAndEnableFec(desc.description)
                         val tunedDesc = SessionDescription(desc.type, tunedSdp)
                         pc.setLocalDescription(object : SimpleSdpObserver() {
                             override fun onSetSuccess() {
                                 prebuiltAnswerSdp = tunedSdp
                                 prebuiltCallId = callId
+                                preNegotiatingCallId = null
                                 Log.i("WebRtcEngine", "⚡ Early ICE Tunnel: Local preAnswerSdp set during RINGING for $callId — publishing preAnswerSdp + TURN candidates!")
                                 drainQueuedRemoteIceCandidates()
                                 if (_state.value.callStatus == CallStatus.ANSWERED) {
@@ -2395,8 +2431,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 }
                                 scope.launch(Dispatchers.IO) {
                                     var waitedMs = 0L
-                                    while (waitedMs < 35L &&
-                                        localGatheredCandidates.isEmpty() &&
+                                    while (waitedMs < 75L &&
+                                        localGatheredCandidates.none { it.contains("typ relay") || it.contains("typ srflx") } &&
                                         !isCallTerminated(callId)
                                     ) {
                                         delay(10L)
@@ -2489,18 +2525,21 @@ class WebRtcEngine private constructor(private val context: Context) {
                             }
                             override fun onSetFailure(error: String?) {
                                 Log.w("WebRtcEngine", "Early preAnswerSdp setLocalDescription failed ($error)")
+                                preNegotiatingCallId = null
                                 hasProcessedOffer = false
                             }
                         }, tunedDesc)
                     }
                     override fun onCreateFailure(error: String?) {
                         Log.w("WebRtcEngine", "Early preAnswerSdp createAnswer failed ($error)")
+                        preNegotiatingCallId = null
                         hasProcessedOffer = false
                     }
                 }, constraints)
             }
             override fun onSetFailure(error: String?) {
                 Log.w("WebRtcEngine", "Early preAnswerSdp setRemoteDescription failed ($error)")
+                preNegotiatingCallId = null
                 hasProcessedOffer = false
                 callSession.lastProcessedOfferSdp = null
                 callSession.lastProcessedOfferIceUfrag = null
@@ -2667,7 +2706,7 @@ class WebRtcEngine private constructor(private val context: Context) {
 
             // Industry Standard: Guarantee complete cleanup of any previous native connection/tracks
             unregisterNetworkHandoffCallback()
-        cleanupMediaAndPeerConnection()
+            cleanupMediaAndPeerConnection()
 
             val myUser = FirebaseManager.getInstance(context).currentUser.value
             val myFcm = myUser?.fcmToken?.ifBlank { getCachedFcmToken(context) } ?: getCachedFcmToken(context)
@@ -2838,28 +2877,158 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
             }
 
-            // Safety fallback: Give createOffer up to 550ms to finish local SDP synthesis.
-            // If device is under extreme CPU pressure and exceeds 550ms, wake the callee anyway.
+            // Safety fallback: Give createOffer up to 450ms to finish local SDP synthesis.
             scope.launch {
-                delay(550)
+                delay(450)
                 sendPushToCallee(null)
             }
 
-            
             prewarmPushSocket()
+
+            // ⚡ CRITICAL FOR 0ms ONLINE RINGING:
+            // Create PeerConnection, attach listeners, and synthesize Offer SDP IMMEDIATELY at t=0ms
+            // BEFORE running heavy Android AudioManager.setMode(MODE_IN_COMMUNICATION) / Telecom / Tone
+            // Binder IPC calls (which block for 250-500ms on Samsung/Xiaomi/Realme)!
+            fetchIceServersAsync {}
+            try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
+            createPeerConnection(isCaller = true, callId = newCall.callId)
+
+            val constraints = MediaConstraints()
+            constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (callType == CallType.VIDEO) "true" else "false"))
+
+            peerConnection?.createOffer(object : SdpObserver {
+                override fun onCreateSuccess(desc: SessionDescription?) {
+                    if (desc != null) {
+                        val tunedSdp = preferOpusAndEnableFec(desc.description)
+                        val tunedDesc = SessionDescription(desc.type, tunedSdp)
+                        val curActive = _state.value.activeCall
+                        if (curActive?.callId == newCall.callId) {
+                            _state.value = _state.value.copy(activeCall = curActive.copy(offerSdp = tunedSdp))
+                        }
+                        // ⚡ Fast HTTPS REST PATCH for offerSdp bypasses stalled cellular gRPC stream immediately
+                        patchCallDocViaRest(
+                            callId = newCall.callId,
+                            stringFields = mapOf("offerSdp" to tunedSdp)
+                        )
+                        val offerMap = mapOf("offerSdp" to tunedSdp)
+                        firestore.collection("calls").document(newCall.callId)
+                            .set(offerMap, com.google.firebase.firestore.SetOptions.merge())
+                            .addOnSuccessListener {
+                                Log.i("WebRtcEngine", "⚡ Caller offerSdp successfully stored in Firestore for ${newCall.callId}")
+                            }
+                            .addOnFailureListener { e ->
+                                Log.w("WebRtcEngine", "Failed to update offerSdp, retrying in 250ms: ${e.message}")
+                                scope.launch {
+                                    delay(250)
+                                    try {
+                                        firestore.collection("calls").document(newCall.callId)
+                                            .set(offerMap, com.google.firebase.firestore.SetOptions.merge())
+                                    } catch (_: Exception) {}
+                                }
+                            }
+                        peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
+                            override fun onSetSuccess() {
+                                scope.launch(Dispatchers.IO) {
+                                    // Wait up to 75ms specifically for pre-pooled STUN srflx / TURN relay candidates
+                                    // (do NOT exit at 5ms on a private LAN `typ host` candidate!)
+                                    var waitedMs = 0L
+                                    while (waitedMs < 75L &&
+                                        localGatheredCandidates.none { it.contains("typ relay") || it.contains("typ srflx") } &&
+                                        !isCallTerminated(newCall.callId)
+                                    ) {
+                                        delay(10L)
+                                        waitedMs += 10L
+                                    }
+                                    val candsNow = localGatheredCandidates.toList()
+                                    if (candsNow.isNotEmpty()) {
+                                        patchCallDocViaRest(
+                                            callId = newCall.callId,
+                                            stringFields = mapOf("offerSdp" to tunedSdp),
+                                            listFields = mapOf("callerCandidates" to candsNow)
+                                        )
+                                    }
+                                    var hadRelayOnInitialPush = candsNow.any { it.contains("typ relay") }
+                                    sendPushToCallee(tunedSdp)
+
+                                    // If TURN relay candidate arrived after the initial push, immediately patch REST
+                                    // and dispatch a follow-up `call_offer` push carrying BOTH `offerSdp` and TURN relay candidates!
+                                    if (!hadRelayOnInitialPush) {
+                                        val watchEnd = System.currentTimeMillis() + 6000L
+                                        while (System.currentTimeMillis() < watchEnd &&
+                                            !isCallTerminated(newCall.callId) &&
+                                            _state.value.activeCall?.callId == newCall.callId &&
+                                            !isPeerOrIceConnected()
+                                        ) {
+                                            delay(80L)
+                                            val snapCands = localGatheredCandidates.toList()
+                                            if (snapCands.any { it.contains("typ relay") }) {
+                                                hadRelayOnInitialPush = true
+                                                val prioritized = snapCands
+                                                    .sortedBy { c ->
+                                                        when {
+                                                            c.contains("typ relay") -> 0
+                                                            c.contains("typ srflx") -> 1
+                                                            else -> 2
+                                                        }
+                                                    }
+                                                    .take(12)
+                                                val sentSet = getSentPushCandidatesSet(newCall.callId)
+                                                prioritized.filter { it.contains("typ relay") || it.contains("typ srflx") }.forEach { sentSet.add(it) }
+                                                patchCallDocViaRest(
+                                                    callId = newCall.callId,
+                                                    stringFields = mapOf("offerSdp" to tunedSdp),
+                                                    listFields = mapOf("callerCandidates" to prioritized)
+                                                )
+                                                triggerPushNotification(
+                                                    calleeNumber = calleeNumber,
+                                                    callerName = callerName,
+                                                    callerNumber = callerNumber,
+                                                    callType = callType.name,
+                                                    callId = newCall.callId,
+                                                    type = "call_offer",
+                                                    explicitFcmToken = calleeFcm,
+                                                    explicitWebToken = calleeWeb,
+                                                    offerSdp = tunedSdp,
+                                                    candidates = prioritized.joinToString(";;;")
+                                                )
+                                                Log.i("WebRtcEngine", "⚡ Dispatched follow-up call_offer push + REST patch with Caller TURN relay candidates for ${newCall.callId}")
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }, tunedDesc)
+                    }
+                }
+                override fun onSetSuccess() {}
+                override fun onCreateFailure(p0: String?) {}
+                override fun onSetFailure(p0: String?) {}
+            }, constraints)
+
+            listenToActiveCall(newCall.callId, isCaller = true)
+            listenForIceCandidates(newCall.callId, isCaller = true)
+
+            // Start Foreground Service, Telecom registration, AudioManager routing, and connecting tone
+            // AFTER createOffer and listeners are already running!
             com.example.services.ActiveCallService.start(context, newCall.callId, callType.name)
             headsetButtonManager.startListening()
-            try {
-                com.example.services.LksTelecomManager.reportOutgoingCall(context, newCall.callId, calleeName, calleeNumber, callType)
-            } catch (_: Exception) {}
-            configureAudio(callType)
-            com.example.util.CallSoundEffectsManager.startConnectingTone(context)
-            if (!calleeTuneTitle.isNullOrBlank() && (calleeTuneAudio.isNotBlank() || calleeTuneUrl.isNotBlank())) {
-                com.example.util.CallSoundEffectsManager.prepareCallerTune(
-                    context, calleeTuneAudio, calleeTuneUrl, calleeTuneTitle, calleeTuneStartMs
-                )
-            } else {
-                resolveAndPrepareCalleeTune(calleeNumber)
+            scope.launch {
+                try {
+                    com.example.services.LksTelecomManager.reportOutgoingCall(context, newCall.callId, calleeName, calleeNumber, callType)
+                } catch (_: Exception) {}
+                configureAudio(callType)
+                if (_state.value.activeCall?.callId == newCall.callId && _state.value.callStatus == CallStatus.CALLING) {
+                    com.example.util.CallSoundEffectsManager.startConnectingTone(context)
+                }
+                if (!calleeTuneTitle.isNullOrBlank() && (calleeTuneAudio.isNotBlank() || calleeTuneUrl.isNotBlank())) {
+                    com.example.util.CallSoundEffectsManager.prepareCallerTune(
+                        context, calleeTuneAudio, calleeTuneUrl, calleeTuneTitle, calleeTuneStartMs
+                    )
+                } else {
+                    resolveAndPrepareCalleeTune(calleeNumber)
+                }
             }
 
             // Honest Signaling Progression & Push-Retry Watchdog:
@@ -3014,129 +3183,6 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
                 }
             }
-            
-            // Refresh TURN credentials in background for future calls / reconnects (non-blocking)
-            fetchIceServersAsync {}
-
-            // Create PeerConnection and generate Offer IMMEDIATELY using cached ICE servers (no network stall)
-            try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
-            createPeerConnection(isCaller = true, callId = newCall.callId)
-
-            val constraints = MediaConstraints()
-            constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (callType == CallType.VIDEO) "true" else "false"))
-
-            peerConnection?.createOffer(object : SdpObserver {
-                override fun onCreateSuccess(desc: SessionDescription?) {
-                    if (desc != null) {
-                        val tunedSdp = preferOpusAndEnableFec(desc.description)
-                        val tunedDesc = SessionDescription(desc.type, tunedSdp)
-                        val curActive = _state.value.activeCall
-                        if (curActive?.callId == newCall.callId) {
-                            _state.value = _state.value.copy(activeCall = curActive.copy(offerSdp = tunedSdp))
-                        }
-                        // ⚡ Fast HTTPS REST PATCH for offerSdp bypasses stalled cellular gRPC stream immediately
-                        patchCallDocViaRest(
-                            callId = newCall.callId,
-                            stringFields = mapOf("offerSdp" to tunedSdp)
-                        )
-                        val offerMap = mapOf("offerSdp" to tunedSdp)
-                        firestore.collection("calls").document(newCall.callId)
-                            .set(offerMap, com.google.firebase.firestore.SetOptions.merge())
-                            .addOnSuccessListener {
-                                Log.i("WebRtcEngine", "⚡ Caller offerSdp successfully stored in Firestore for ${newCall.callId}")
-                            }
-                            .addOnFailureListener { e ->
-                                Log.w("WebRtcEngine", "Failed to update offerSdp, retrying in 250ms: ${e.message}")
-                                scope.launch {
-                                    delay(250)
-                                    try {
-                                        firestore.collection("calls").document(newCall.callId)
-                                            .set(offerMap, com.google.firebase.firestore.SetOptions.merge())
-                                    } catch (_: Exception) {}
-                                }
-                            }
-                        peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
-                            override fun onSetSuccess() {
-                                scope.launch(Dispatchers.IO) {
-                                    // Brief 35ms window for pre-pooled ICE ports, then fire incoming_call push immediately!
-                                    var waitedMs = 0L
-                                    while (waitedMs < 35L &&
-                                        localGatheredCandidates.isEmpty() &&
-                                        !isCallTerminated(newCall.callId)
-                                    ) {
-                                        delay(10L)
-                                        waitedMs += 10L
-                                    }
-                                    val candsNow = localGatheredCandidates.toList()
-                                    if (candsNow.isNotEmpty()) {
-                                        patchCallDocViaRest(
-                                            callId = newCall.callId,
-                                            stringFields = mapOf("offerSdp" to tunedSdp),
-                                            listFields = mapOf("callerCandidates" to candsNow)
-                                        )
-                                    }
-                                    var hadRelayOnInitialPush = candsNow.any { it.contains("typ relay") }
-                                    sendPushToCallee(tunedSdp)
-
-                                    // If TURN relay candidate arrived after the initial push, immediately patch REST
-                                    // and dispatch a follow-up `call_offer` push carrying BOTH `offerSdp` and TURN relay candidates!
-                                    if (!hadRelayOnInitialPush) {
-                                        val watchEnd = System.currentTimeMillis() + 6000L
-                                        while (System.currentTimeMillis() < watchEnd &&
-                                            !isCallTerminated(newCall.callId) &&
-                                            _state.value.activeCall?.callId == newCall.callId &&
-                                            !isPeerOrIceConnected()
-                                        ) {
-                                            delay(80L)
-                                            val snapCands = localGatheredCandidates.toList()
-                                            if (snapCands.any { it.contains("typ relay") }) {
-                                                hadRelayOnInitialPush = true
-                                                val prioritized = snapCands
-                                                    .sortedBy { c ->
-                                                        when {
-                                                            c.contains("typ relay") -> 0
-                                                            c.contains("typ srflx") -> 1
-                                                            else -> 2
-                                                        }
-                                                    }
-                                                    .take(12)
-                                                val sentSet = getSentPushCandidatesSet(newCall.callId)
-                                                prioritized.filter { it.contains("typ relay") || it.contains("typ srflx") }.forEach { sentSet.add(it) }
-                                                patchCallDocViaRest(
-                                                    callId = newCall.callId,
-                                                    stringFields = mapOf("offerSdp" to tunedSdp),
-                                                    listFields = mapOf("callerCandidates" to prioritized)
-                                                )
-                                                triggerPushNotification(
-                                                    calleeNumber = calleeNumber,
-                                                    callerName = callerName,
-                                                    callerNumber = callerNumber,
-                                                    callType = callType.name,
-                                                    callId = newCall.callId,
-                                                    type = "call_offer",
-                                                    explicitFcmToken = calleeFcm,
-                                                    explicitWebToken = calleeWeb,
-                                                    offerSdp = tunedSdp,
-                                                    candidates = prioritized.joinToString(";;;")
-                                                )
-                                                Log.i("WebRtcEngine", "⚡ Dispatched follow-up call_offer push + REST patch with Caller TURN relay candidates for ${newCall.callId}")
-                                                break
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }, tunedDesc)
-                    }
-                }
-                override fun onSetSuccess() {}
-                override fun onCreateFailure(p0: String?) {}
-                override fun onSetFailure(p0: String?) {}
-            }, constraints)
-
-            listenToActiveCall(newCall.callId, isCaller = true)
-            listenForIceCandidates(newCall.callId, isCaller = true)
         } finally {
             isInitiatingCall.set(false)
         }
@@ -3152,7 +3198,8 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (idleIncomingCallRestWatchdogJob?.isActive == true) return
         idleIncomingCallRestWatchdogJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(3500L)
+                val intervalMs = if (com.example.MainActivity.isForeground) 1500L else 3000L
+                delay(intervalMs)
                 val targetPhone = myPhoneNumber.ifBlank { phoneNumber }
                 val st = _state.value.callStatus
                 val withinPostCallGrace = (System.currentTimeMillis() - lastCallEndedAtMs) < 60_000L
@@ -3475,7 +3522,7 @@ class WebRtcEngine private constructor(private val context: Context) {
 
                         val callerFcm = incomingCall.callerFcmToken.ifBlank { pushTokenCache[incomingCall.callerNumber]?.first ?: "" }
                         val callerWeb = incomingCall.callerWebToken.ifBlank { pushTokenCache[incomingCall.callerNumber]?.second ?: "" }
-                        if (incomingCall.callerNumber.isNotBlank() && (callerFcm.isNotBlank() || callerWeb.isNotBlank())) {
+                        if (incomingCall.callerNumber.isNotBlank()) {
                             sendRingingAckPush(
                                 callerNumber = incomingCall.callerNumber,
                                 callId = incomingCall.callId,
@@ -3573,19 +3620,17 @@ class WebRtcEngine private constructor(private val context: Context) {
                         }
                     } catch (_: Exception) {}
 
+                    // Pre-warm: build PeerConnection + pool local TURN relay candidates FIRST during ringing
+                    // BEFORE calling cacheIncomingOffer so preNegotiateAnswerDuringRinging has a ready PeerConnection
+                    // and its prebuiltAnswerSdp is never wiped out!
+                    incomingCall.callerCandidates.forEach { addCandidateDirect(it) }
+                    preWarmForIncomingCall(incomingCall)
                     if (!incomingCall.offerSdp.isNullOrBlank()) {
                         cacheIncomingOffer(incomingCall.callId, incomingCall.offerSdp)
                     }
-                    incomingCall.callerCandidates.forEach { addCandidateDirect(it) }
 
                     listenToActiveCall(incomingCall.callId, isCaller = false)
                     listenForIceCandidates(incomingCall.callId, isCaller = false)
-
-                    // Pre-warm: build PeerConnection + pool local TURN relay candidates NOW during ringing
-                    // AND prefetch Caller's offerSdp + TURN relay candidates so Accept tap connects in 0ms
-                    prebuiltAnswerSdp = null
-                    preWarmDone = false
-                    preWarmForIncomingCall(incomingCall)
                     startRingingOfferAndRelayPrefetch(incomingCall.callId)
                 }
     }
@@ -3994,6 +4039,68 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
     }
 
+    /**
+     * Immediately patches `status = RINGING` via direct HTTPS REST + Firestore gRPC and dispatches
+     * a high-priority `call_ringing` FCM push ack to the Caller so the Caller transitions to
+     * "Ringing..." in <300ms regardless of whether the call was received via FCM or Firestore listener.
+     */
+    fun acknowledgeIncomingCallRingingImmediately(
+        callId: String,
+        callerNumber: String,
+        callerName: String? = null,
+        callerFcmToken: String? = null,
+        callerWebToken: String? = null
+    ) {
+        if (callId.isBlank() || isCallTerminated(callId) || isCallAnsweredOrFinished(callId)) return
+        val myTune = com.example.services.CallMessagingService.resolveMyTune(context)
+        val restRingStrings = mutableMapOf("status" to CallStatus.RINGING.name)
+        val restRingLongs = mutableMapOf<String, Long>()
+        val ringUpdates = mutableMapOf<String, Any>("status" to CallStatus.RINGING.name)
+        if (callerNumber.isNotBlank()) {
+            ringUpdates["callerNumber"] = callerNumber
+            restRingStrings["callerNumber"] = callerNumber
+        }
+        if (!callerName.isNullOrBlank() && !com.example.data.model.CallIdentitySanitizer.isPlaceholderName(callerName)) {
+            ringUpdates["callerName"] = callerName
+            restRingStrings["callerName"] = callerName
+        }
+        if (myTune.isConfigured) {
+            ringUpdates["callerTuneTitle"] = myTune.title
+            restRingStrings["callerTuneTitle"] = myTune.title
+            if (myTune.audioBase64.isNotBlank()) {
+                ringUpdates["callerTuneAudioBase64"] = myTune.audioBase64
+                restRingStrings["callerTuneAudioBase64"] = myTune.audioBase64
+            }
+            if (myTune.audioUrl.isNotBlank()) {
+                ringUpdates["callerTuneUrl"] = myTune.audioUrl
+                restRingStrings["callerTuneUrl"] = myTune.audioUrl
+            }
+            ringUpdates["callerTuneStartMs"] = myTune.startMs
+            ringUpdates["callerTuneEndMs"] = myTune.endMs
+            restRingLongs["callerTuneStartMs"] = myTune.startMs
+            restRingLongs["callerTuneEndMs"] = myTune.endMs
+        }
+        patchCallDocViaRest(callId, stringFields = restRingStrings, longFields = restRingLongs)
+        try {
+            firestore.collection("calls").document(callId).update(ringUpdates)
+        } catch (_: Exception) {}
+
+        if (callerNumber.isNotBlank()) {
+            val (resolvedFcm, resolvedWeb) = resolveCallerTokensForCall(callId, callerNumber, _state.value.activeCall)
+            val effFcm = callerFcmToken?.takeIf { it.isNotBlank() } ?: resolvedFcm
+            val effWeb = callerWebToken?.takeIf { it.isNotBlank() } ?: resolvedWeb
+            sendRingingAckPush(
+                callerNumber = callerNumber,
+                callId = callId,
+                callerFcmToken = effFcm,
+                callerWebToken = effWeb,
+                callerTuneTitle = if (myTune.isConfigured) myTune.title else null,
+                callerTuneUrl = if (myTune.isConfigured && myTune.audioUrl.isNotBlank()) myTune.audioUrl else null,
+                callerTuneStartMs = if (myTune.isConfigured) myTune.startMs else 0L
+            )
+        }
+    }
+
     fun attachToCall(
         callId: String, 
         autoAnswer: Boolean = false,
@@ -4016,7 +4123,9 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (_state.value.activeCall?.callId != callId) {
             hasProcessedOffer = false
             hasProcessedAnswer = false
-            prebuiltAnswerSdp = null
+            if (prebuiltCallId != callId) {
+                prebuiltAnswerSdp = null
+            }
             preWarmDone = false
         }
         val resolvedCallerNum = resolveCallerNumberForCall(callId, callerNumber)
@@ -4095,6 +4204,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                 isCaller = false,
                 connectionStatusText = "Incoming Call"
             )
+            acknowledgeIncomingCallRingingImmediately(
+                callId = callId,
+                callerNumber = resolvedCallerNum,
+                callerName = resolvedCallerNm,
+                callerFcmToken = fcm,
+                callerWebToken = web
+            )
             headsetButtonManager.startListening()
             listenToActiveCall(callId, isCaller = false)
             listenForIceCandidates(callId, isCaller = false)
@@ -4165,11 +4281,18 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val resolvedStatus = if (call.status == CallStatus.CALLING) CallStatus.RINGING else call.status
                                          
                     if (resolvedStatus == CallStatus.RINGING && call.status != CallStatus.RINGING && !isCallTerminated(callId)) {
-                        firestore.collection("calls").document(callId).update("status", CallStatus.RINGING.name)
+                        acknowledgeIncomingCallRingingImmediately(
+                            callId = callId,
+                            callerNumber = call.callerNumber,
+                            callerName = call.callerName,
+                            callerFcmToken = call.callerFcmToken,
+                            callerWebToken = call.callerWebToken
+                        )
                     }
 
+                    val updatedRingingCall = call.copy(status = resolvedStatus, offerSdp = mergedOffer)
                     _state.value = _state.value.copy(
-                        activeCall = call.copy(status = resolvedStatus, offerSdp = mergedOffer),
+                        activeCall = updatedRingingCall,
                         callType = call.callType,
                         callStatus = resolvedStatus,
                         isCaller = false,
@@ -4179,7 +4302,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     listenToActiveCall(callId, isCaller = false)
                     listenForIceCandidates(callId, isCaller = false)
                     if (resolvedStatus == CallStatus.RINGING) {
-                        preWarmForIncomingCall(call)
+                        preWarmForIncomingCall(updatedRingingCall)
                     }
                 }
             }
@@ -4244,11 +4367,11 @@ class WebRtcEngine private constructor(private val context: Context) {
             ?: peerConnection?.localDescription?.takeIf { it.type == SessionDescription.Type.ANSWER }?.description
         if (cachedAnswer != null && peerConnection != null) {
             Log.i("WebRtcEngine", "⚡ INSTANT ANSWER: using pre-warmed SDP for ${call.callId}")
-            // Snapshot & clear pre-warm state for the next call
+            // Snapshot & keep preWarmedCallId bound to call.callId so this active PeerConnection is never replaced!
             prebuiltAnswerSdp = null
             prebuiltCallId = null
             preWarmDone = false
-            preWarmedCallId = null
+            preWarmedCallId = call.callId
             ensureMediaTracksAttachedForAnswer(peerConnection!!, call.callType)
             if (call.callType == CallType.VIDEO) {
                 adaptVideoQuality(_state.value.networkQualityBars)
@@ -4318,8 +4441,8 @@ class WebRtcEngine private constructor(private val context: Context) {
 
                 if (!hasSentAnsweredPushWithRelay) {
                     scope.launch(Dispatchers.IO) {
-                        for (waitStep in 1..20) {
-                            delay(150)
+                        for (waitStep in 1..25) {
+                            delay(120)
                             if (isCallTerminated(call.callId) || _state.value.activeCall?.callId != call.callId || isPeerOrIceConnected()) break
                             val currentSnap = localGatheredCandidates.toList()
                             if (currentSnap.any { it.contains("typ relay") } && !hasSentAnsweredPushWithRelay) {
@@ -4355,6 +4478,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
                 }
             }
+        } else if (preNegotiatingCallId == call.callId && peerConnection != null) {
+            // Pre-negotiation started during ringing is currently in flight (~10-20ms away from finishing setLocalDescription).
+            // Do NOT reset hasProcessedOffer or call setRemoteDescription a second time; preNegotiateAnswerDuringRinging's
+            // onSetSuccess sees callStatus == ANSWERED and will immediately re-enter answerCall() with cachedAnswer!
+            Log.i("WebRtcEngine", "⚡ Answer tapped while preNegotiateAnswerDuringRinging is in flight for ${call.callId} — awaiting completion (<15ms)")
+            ensureMediaTracksAttachedForAnswer(peerConnection!!, call.callType)
         } else {
             // 🔁 Fast In-Memory SDP Negotiation Path (reuses pre-warmed PeerConnection + pre-pooled TURN ports)
             prebuiltAnswerSdp = null
@@ -4407,61 +4536,62 @@ class WebRtcEngine private constructor(private val context: Context) {
                         .set(mapOf("status" to CallStatus.ANSWERED.name, "answeredAt" to nowAnsweredAt), com.google.firebase.firestore.SetOptions.merge())
                 } catch (_: Exception) {}
             }
-            // CRITICAL FOR CROSS-NETWORK CALLS: Always run background server/REST race until ICE connects
-            // so that even when offerSdp came from the initial t=0ms push, the Callee pulls the Caller's TURN relay candidates!
-            postAnswerSyncJob?.cancel()
-            postAnswerSyncJob = scope.launch(Dispatchers.IO) {
-                for (attempt in 1..80) {
-                    if (isCallTerminated(call.callId) || _state.value.callStatus == CallStatus.ENDED || _state.value.callStatus == CallStatus.DECLINED) break
-                    if (hasProcessedOffer && isPeerOrIceConnected()) break
-                    val currentMemOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
-                    if (!currentMemOffer.isNullOrBlank() && !hasProcessedOffer) {
-                        cachedIncomingOfferSdp = currentMemOffer
-                        withContext(Dispatchers.Main) {
-                            if (!isCallTerminated(call.callId) && !hasProcessedOffer) {
-                                processOfferSdpIfAvailable()
-                            }
+        }
+
+        // CRITICAL FOR CROSS-NETWORK CALLS: Always run background server/REST race until ICE connects
+        // (even on the pre-warmed cachedAnswer path!) so the Callee pulls any Caller TURN relay candidates!
+        postAnswerSyncJob?.cancel()
+        postAnswerSyncJob = scope.launch(Dispatchers.IO) {
+            for (attempt in 1..80) {
+                if (isCallTerminated(call.callId) || _state.value.callStatus == CallStatus.ENDED || _state.value.callStatus == CallStatus.DECLINED) break
+                if (hasProcessedOffer && isPeerOrIceConnected()) break
+                val currentMemOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
+                if (!currentMemOffer.isNullOrBlank() && !hasProcessedOffer && preNegotiatingCallId != call.callId) {
+                    cachedIncomingOfferSdp = currentMemOffer
+                    withContext(Dispatchers.Main) {
+                        if (!isCallTerminated(call.callId) && !hasProcessedOffer && preNegotiatingCallId != call.callId) {
+                            processOfferSdpIfAvailable()
                         }
                     }
-                    try {
-                        val (snapCall, snap) = fetchCallDocRaceServerAndRest(
-                            callId = call.callId,
-                            timeoutMs = 3200L
-                        ) { dto ->
-                            val hasRelayInDoc = dto.callerCandidates.any { it.contains("typ relay") }
-                            val hasUnseenInDoc = dto.callerCandidates.any { it !in processedCandidateStrings }
-                            (!dto.offerSdp.isNullOrBlank() && (!hasProcessedOffer || hasRelayInDoc || hasUnseenInDoc)) ||
-                                dto.status == CallStatus.ENDED ||
-                                dto.status == CallStatus.DECLINED ||
-                                dto.status == CallStatus.MISSED
-                        }
-                        val offer = snap?.getString("offerSdp") ?: snapCall?.offerSdp
-                        snapCall?.callerCandidates?.forEach { addCandidateDirect(it) }
-                        if (!offer.isNullOrBlank()) {
-                            cachedIncomingOfferSdp = offer
-                            withContext(Dispatchers.Main) {
-                                val current = _state.value.activeCall
-                                if (current?.callId == call.callId) {
-                                    _state.value = _state.value.copy(
-                                        activeCall = current.copy(offerSdp = offer)
-                                    )
-                                    if (!hasProcessedOffer) {
-                                        processOfferSdpIfAvailable()
-                                    }
+                }
+                try {
+                    val (snapCall, snap) = fetchCallDocRaceServerAndRest(
+                        callId = call.callId,
+                        timeoutMs = 3200L
+                    ) { dto ->
+                        val hasRelayInDoc = dto.callerCandidates.any { it.contains("typ relay") }
+                        val hasUnseenInDoc = dto.callerCandidates.any { it !in processedCandidateStrings }
+                        (!dto.offerSdp.isNullOrBlank() && (!hasProcessedOffer || hasRelayInDoc || hasUnseenInDoc)) ||
+                            dto.status == CallStatus.ENDED ||
+                            dto.status == CallStatus.DECLINED ||
+                            dto.status == CallStatus.MISSED
+                    }
+                    val offer = snap?.getString("offerSdp") ?: snapCall?.offerSdp
+                    snapCall?.callerCandidates?.forEach { addCandidateDirect(it) }
+                    if (!offer.isNullOrBlank()) {
+                        cachedIncomingOfferSdp = offer
+                        withContext(Dispatchers.Main) {
+                            val current = _state.value.activeCall
+                            if (current?.callId == call.callId) {
+                                _state.value = _state.value.copy(
+                                    activeCall = current.copy(offerSdp = offer)
+                                )
+                                if (!hasProcessedOffer && preNegotiatingCallId != call.callId) {
+                                    processOfferSdpIfAvailable()
                                 }
                             }
-                            if (hasProcessedOffer && isPeerOrIceConnected()) {
-                                break
-                            }
                         }
-                        if (snapCall?.status == CallStatus.ENDED || snapCall?.status == CallStatus.DECLINED || snapCall?.status == CallStatus.MISSED) {
+                        if (hasProcessedOffer && isPeerOrIceConnected()) {
                             break
                         }
-                    } catch (ce: kotlinx.coroutines.CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {}
-                    delay(if (attempt <= 10) 100L else 200L)
-                }
+                    }
+                    if (snapCall?.status == CallStatus.ENDED || snapCall?.status == CallStatus.DECLINED || snapCall?.status == CallStatus.MISSED) {
+                        break
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Exception) {}
+                delay(if (attempt <= 10) 100L else 200L)
             }
         }
 
@@ -4596,10 +4726,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                                         if (it.localAnswerSetAtMs == 0L) it.localAnswerSetAtMs = System.currentTimeMillis()
                                     }
                                     scope.launch(Dispatchers.IO) {
-                                        // Brief 35ms window for pre-pooled candidates, then dispatch status=ANSWERED + answerSdp immediately!
+                                        // Wait up to 75ms specifically for pre-pooled STUN srflx / TURN relay candidates
+                                        // (do NOT exit at 5ms on a private LAN `typ host` candidate!), then dispatch status=ANSWERED + answerSdp immediately!
                                         var waitedMs = 0L
-                                        while (waitedMs < 35L &&
-                                            localGatheredCandidates.isEmpty() &&
+                                        while (waitedMs < 75L &&
+                                            localGatheredCandidates.none { it.contains("typ relay") || it.contains("typ srflx") } &&
                                             !isCallTerminated(call.callId)
                                         ) {
                                             delay(10L)
@@ -4849,26 +4980,18 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
             }
 
-        // Active server-side polling watchdog (350ms rapid polling):
-        // Only run on caller (who waits for callee to answer and update answerSdp)
-        // When on mobile data outside the house, cellular towers switch and gRPC stream can stall
-        // without dropping TCP. Polling Source.SERVER at 350ms ensures that answer status
-        // and answerSdp are detected immediately even if the snapshot listener hung!
-        // Active server-side polling watchdog (250-350ms rapid polling):
-        // Runs on BOTH Caller (waiting for answerSdp/status) and Callee (waiting for offerSdp/status)
-        // When on mobile data, cellular towers switch and gRPC stream can stall
-        // without dropping TCP. Polling Source.SERVER at 250-350ms ensures that answer status
-        // and SDP are detected immediately even if the realtime snapshot listener hung!
+        // Active server-side polling watchdog (rapid 150-200ms polling):
+        // Runs on BOTH Caller (waiting for RINGING/answerSdp/status) and Callee (waiting for offerSdp/status)
         activeCallPollingJob?.cancel()
         activeCallPollingJob = scope.launch(Dispatchers.IO) {
-            delay(150)
+            delay(60)
             while (isActive && (_state.value.callStatus == CallStatus.CALLING || _state.value.callStatus == CallStatus.RINGING || _state.value.callStatus == CallStatus.ANSWERED)) {
                 try {
                     val curStatus = _state.value.callStatus
                     val connectedNow = isPeerOrIceConnected()
                     val (serverCall, serverDoc) = fetchCallDocRaceServerAndRest(
                         callId = callId,
-                        timeoutMs = if (connectedNow) 2000L else 3800L
+                        timeoutMs = if (connectedNow) 2000L else 3200L
                     ) { dto ->
                         val isTerminal = dto.status == CallStatus.ENDED ||
                             dto.status == CallStatus.DECLINED ||
@@ -4881,7 +5004,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     (curStatus == CallStatus.CALLING && dto.status == CallStatus.RINGING)
                             isCaller && !hasProcessedAnswer ->
                                 (!dto.answerSdp.isNullOrBlank() && dto.answerSdp != callSession.lastProcessedAnswerSdp) ||
-                                    (!dto.preAnswerSdp.isNullOrBlank() && dto.preAnswerSdp != callSession.lastProcessedAnswerSdp) ||
+                                    (!dto.preAnswerSdp.isNullOrBlank() && dto.preAnswerSdp != lastAppliedPrAnswerSdp) ||
                                     dto.status == CallStatus.ANSWERED
                             !isCaller && !hasProcessedOffer ->
                                 !dto.offerSdp.isNullOrBlank() && dto.offerSdp != callSession.lastProcessedOfferSdp
@@ -4922,8 +5045,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
                 val pollDelay = when {
                     _state.value.callStatus == CallStatus.ANSWERED && isPeerOrIceConnected() -> 650L
-                    _state.value.callStatus == CallStatus.ANSWERED -> 180L
-                    else -> 320L
+                    _state.value.callStatus == CallStatus.ANSWERED -> 150L
+                    else -> 200L
                 }
                 delay(pollDelay)
             }
@@ -5204,8 +5327,14 @@ class WebRtcEngine private constructor(private val context: Context) {
             )
             if (isCaller && !answerSdpNow.isNullOrBlank() && !isDuplicateAnswer) {
                 com.example.util.CallSoundEffectsManager.stopRingbackTone()
-                val sigState = peerConnection?.signalingState()
-                if (sigState == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                val pcNow = peerConnection
+                val sigState = pcNow?.signalingState()
+                if (pcNow != null && (
+                        sigState == PeerConnection.SignalingState.HAVE_LOCAL_OFFER ||
+                            sigState == PeerConnection.SignalingState.HAVE_REMOTE_PRANSWER ||
+                            sigState == PeerConnection.SignalingState.STABLE
+                        )
+                ) {
                     hasProcessedAnswer = true
                     callSession.lastProcessedAnswerSdp = answerSdpNow
                     callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(answerSdpNow)
@@ -5215,42 +5344,52 @@ class WebRtcEngine private constructor(private val context: Context) {
                         if (it.answerTransport.isBlank()) it.answerTransport = "FIRESTORE"
                     }
                     val sessionDescription = SessionDescription(SessionDescription.Type.ANSWER, answerSdpNow)
-                    peerConnection?.setRemoteDescription(object : SimpleSdpObserver() {
-                        override fun onSetSuccess() {
-                            Log.i("WebRtcEngine", "Remote answer SDP set successfully (hasVideo=$answerHasVideoNow)")
-                            com.example.util.logging.LksLogger.mutateCallDiagnostic(finalEffectiveCall.callId) {
-                                if (it.remoteAnswerSetAtMs == 0L) it.remoteAnswerSetAtMs = System.currentTimeMillis()
+                    val applyDocAnswerFn = {
+                        pcNow.setRemoteDescription(object : SimpleSdpObserver() {
+                            override fun onSetSuccess() {
+                                Log.i("WebRtcEngine", "Remote answer SDP set successfully (hasVideo=$answerHasVideoNow)")
+                                com.example.util.logging.LksLogger.mutateCallDiagnostic(finalEffectiveCall.callId) {
+                                    if (it.remoteAnswerSetAtMs == 0L) it.remoteAnswerSetAtMs = System.currentTimeMillis()
+                                }
+                                drainQueuedRemoteIceCandidates()
+                                unmuteAllAudioTracks()
+                                if (isDirectVideoCall || answerHasVideoNow) {
+                                    _state.value = _state.value.copy(
+                                        callType = CallType.VIDEO,
+                                        videoUpgradePhase = VideoUpgradePhase.NONE,
+                                        activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO)
+                                    )
+                                }
                             }
-                            drainQueuedRemoteIceCandidates()
-                            unmuteAllAudioTracks()
-                            if (isDirectVideoCall || answerHasVideoNow) {
-                                _state.value = _state.value.copy(
-                                    callType = CallType.VIDEO,
-                                    videoUpgradePhase = VideoUpgradePhase.NONE,
-                                    activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO)
-                                )
+                            override fun onSetFailure(error: String?) {
+                                Log.e("WebRtcEngine", "Failed to set remote answer: $error")
+                                hasProcessedAnswer = false
+                                callSession.lastProcessedAnswerSdp = null
+                                callSession.lastProcessedAnswerIceUfrag = null
+                                callSession.lastProcessedAnswerHasVideo = false
                             }
+                        }, sessionDescription)
+                    }
+                    if (sigState == PeerConnection.SignalingState.STABLE) {
+                        val localOfferDesc = pcNow.localDescription
+                            ?: _state.value.activeCall?.offerSdp?.takeIf { it.isNotBlank() }?.let {
+                                SessionDescription(SessionDescription.Type.OFFER, it)
+                            }
+                        if (localOfferDesc != null) {
+                            Log.i("WebRtcEngine", "⚡ Re-applying local offer before setting updated Firestore answerSdp (was STABLE)")
+                            pcNow.setLocalDescription(object : SimpleSdpObserver() {
+                                override fun onSetSuccess() {
+                                    applyDocAnswerFn()
+                                }
+                                override fun onSetFailure(error: String?) {
+                                    applyDocAnswerFn()
+                                }
+                            }, localOfferDesc)
+                        } else {
+                            applyDocAnswerFn()
                         }
-                        override fun onSetFailure(error: String?) {
-                            Log.e("WebRtcEngine", "Failed to set remote answer: $error")
-                            hasProcessedAnswer = false
-                            callSession.lastProcessedAnswerSdp = null
-                            callSession.lastProcessedAnswerIceUfrag = null
-                            callSession.lastProcessedAnswerHasVideo = false
-                        }
-                    }, sessionDescription)
-                } else if (sigState == PeerConnection.SignalingState.STABLE) {
-                    hasProcessedAnswer = true
-                    callSession.lastProcessedAnswerSdp = answerSdpNow
-                    callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(answerSdpNow)
-                    callSession.lastProcessedAnswerHasVideo = answerHasVideoNow
-                    Log.i("WebRtcEngine", "PeerConnection already STABLE with remote answer applied")
-                    if (isDirectVideoCall || answerHasVideoNow) {
-                        _state.value = _state.value.copy(
-                            callType = CallType.VIDEO,
-                            videoUpgradePhase = VideoUpgradePhase.NONE,
-                            activeCall = _state.value.activeCall?.copy(callType = CallType.VIDEO)
-                        )
+                    } else {
+                        applyDocAnswerFn()
                     }
                 } else {
                     Log.w("WebRtcEngine", "Deferring setRemoteDescription until HAVE_LOCAL_OFFER (current state=$sigState)")
@@ -5835,9 +5974,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                 if (!isTransportDisconnected) {
                     val elapsed = ((System.currentTimeMillis() - startMillis) / 1000).toInt().coerceAtLeast(0)
                     _state.value = _state.value.copy(callDurationSeconds = elapsed)
-                    if (elapsed % 2 == 0) {
-                        monitorCallQuality()
-                    }
+                    monitorCallQuality()
                 }
                 delay(1000)
             }
@@ -5908,8 +6045,23 @@ class WebRtcEngine private constructor(private val context: Context) {
                     var remoteAudioLossFraction = 0.0
                     var remoteAudioPacketsLost = 0L
                     var outboundAudioPacketsSent = 0L
+                    var inboundAudioBytesReceived = 0L
+                    var outboundAudioBytesSent = 0L
+                    var detectedAudioCodec = _state.value.audioCodecName.ifBlank { "Opus" }
 
                     for (stat in report.statsMap.values) {
+                        if (stat.type == "codec") {
+                            val mimeType = stat.members["mimeType"]?.toString()?.trim() ?: ""
+                            if (mimeType.startsWith("audio/", ignoreCase = true)) {
+                                val rawCodec = mimeType.substringAfter("/").trim()
+                                if (rawCodec.isNotBlank()) {
+                                    detectedAudioCodec = when {
+                                        rawCodec.equals("opus", ignoreCase = true) -> "Opus"
+                                        else -> rawCodec.uppercase()
+                                    }
+                                }
+                            }
+                        }
                         if (stat.type == "candidate-pair" && (stat.members["nominated"] == true || stat.members["state"] == "succeeded")) {
                             val currentRtt = (stat.members["currentRoundTripTime"] as? Number)?.toDouble()
                             if (currentRtt != null && currentRtt > 0.0) {
@@ -5924,6 +6076,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                             if (kind == null || kind == "audio") {
                                 audioPacketsLost += lost
                                 audioPacketsReceived += received
+                                inboundAudioBytesReceived += ((stat.members["bytesReceived"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
                                 val jitterSec = (stat.members["jitter"] as? Number)?.toDouble()
                                 if (jitterSec != null && jitterSec >= 0.0) {
                                     audioJitterMs = maxOf(audioJitterMs, jitterSec * 1000.0)
@@ -5943,19 +6096,24 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 if (rttMs < 0.0 && rRtt != null && rRtt > 0.0) {
                                     rttMs = rRtt * 1000.0
                                 }
+                                val rJitterSec = (stat.members["jitter"] as? Number)?.toDouble()
+                                if (audioJitterMs <= 0.0 && rJitterSec != null && rJitterSec >= 0.0) {
+                                    audioJitterMs = rJitterSec * 1000.0
+                                }
                             }
                         }
                         if (stat.type == "outbound-rtp") {
                             val kind = (stat.members["kind"] ?: stat.members["mediaType"])?.toString()
                             if (kind == null || kind == "audio") {
                                 outboundAudioPacketsSent += ((stat.members["packetsSent"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
+                                outboundAudioBytesSent += ((stat.members["bytesSent"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
                             }
                         }
                     }
 
                     val measuredRttMs = if (rttMs > 0.0) rttMs else if (callSession.smoothedRttMs > 0.0) callSession.smoothedRttMs else 80.0
 
-                    // Compute real-time 2-second window delta packet loss specifically for AUDIO (both downlink & uplink)
+                    // Compute real-time window delta packet loss specifically for AUDIO (both downlink & uplink)
                     val prevReceived = callSession.lastStatsPacketsReceived
                     val prevLost = callSession.lastStatsPacketsLost
                     callSession.lastStatsPacketsReceived = audioPacketsReceived
@@ -6008,7 +6166,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     if (_state.value.callStatus == CallStatus.ANSWERED && !_state.value.isOnHold && _state.value.callDurationSeconds >= 4) {
                         if (deltaReceived == 0L) {
                             callSession.consecutiveZeroInboundWindows += 1
-                            if (callSession.consecutiveZeroInboundWindows >= 2) {
+                            if (callSession.consecutiveZeroInboundWindows >= 4) {
                                 callSession.consecutiveZeroInboundWindows = 0
                                 val activeId = _state.value.activeCall?.callId
                                 if (!activeId.isNullOrBlank()) {
@@ -6029,7 +6187,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                         if (smoothedLoss >= 20.0 || smoothedRtt >= 850.0) {
                             callSession.consecutiveSevereLossWindows += 1
                             val now = System.currentTimeMillis()
-                            if (callSession.consecutiveSevereLossWindows >= 4 && (now - callSession.lastLossRecoveryRestartMs) >= 35_000L) {
+                            if (callSession.consecutiveSevereLossWindows >= 8 && (now - callSession.lastLossRecoveryRestartMs) >= 35_000L) {
                                 callSession.consecutiveSevereLossWindows = 0
                                 callSession.lastLossRecoveryRestartMs = now
                                 val activeId = _state.value.activeCall?.callId
@@ -6068,14 +6226,52 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val bars = assessment.bars
                     val badge = assessment.badge
 
+                    // Compute real-time audio codec bitrate (kbps) from RTP byte deltas
+                    val nowStatsMs = System.currentTimeMillis()
+                    val prevStatsMs = callSession.lastStatsTimestampMs
+                    val elapsedStatsMs = if (prevStatsMs > 0L) (nowStatsMs - prevStatsMs).coerceAtLeast(1L) else 0L
+                    callSession.lastStatsTimestampMs = nowStatsMs
+
+                    val prevBytesSent = callSession.lastAudioBytesSent
+                    val prevBytesRecv = callSession.lastAudioBytesReceived
+                    callSession.lastAudioBytesSent = outboundAudioBytesSent
+                    callSession.lastAudioBytesReceived = inboundAudioBytesReceived
+
+                    val deltaBytesSent = if (prevBytesSent > 0L && outboundAudioBytesSent >= prevBytesSent) outboundAudioBytesSent - prevBytesSent else 0L
+                    val deltaBytesRecv = if (prevBytesRecv > 0L && inboundAudioBytesReceived >= prevBytesRecv) inboundAudioBytesReceived - prevBytesRecv else 0L
+                    val activeBytesDelta = maxOf(deltaBytesSent, deltaBytesRecv)
+
+                    val targetOpusKbps = when {
+                        bars >= 4 -> 64.0
+                        bars == 3 -> 48.0
+                        bars == 2 -> 32.0
+                        else -> 24.0
+                    }
+                    val measuredBitrateKbps = if (elapsedStatsMs in 200L..10_000L && activeBytesDelta > 0L) {
+                        ((activeBytesDelta * 8.0) / elapsedStatsMs.toDouble()).coerceIn(8.0, 256.0)
+                    } else if (callSession.smoothedAudioBitrateKbps > 0.0) {
+                        callSession.smoothedAudioBitrateKbps
+                    } else {
+                        targetOpusKbps
+                    }
+                    val smoothedBitrateKbps = if (callSession.smoothedAudioBitrateKbps < 0.0) {
+                        measuredBitrateKbps
+                    } else {
+                        callSession.smoothedAudioBitrateKbps * 0.55 + measuredBitrateKbps * 0.45
+                    }
+                    callSession.smoothedAudioBitrateKbps = smoothedBitrateKbps
+
                     scope.launch(Dispatchers.Main) {
                         if (_state.value.callStatus == CallStatus.ANSWERED) {
                             val oldBars = _state.value.networkQualityBars
                             _state.value = _state.value.copy(
                                 networkQualityBars = bars,
                                 callQualityBadge = badge,
-                                roundTripTimeMs = smoothedRtt.toInt(),
-                                packetLossPercent = smoothedLoss.toInt()
+                                roundTripTimeMs = smoothedRtt.toInt().coerceAtLeast(1),
+                                jitterMs = smoothedJitter.toInt().coerceAtLeast(0),
+                                packetLossPercent = smoothedLoss.toInt().coerceIn(0, 100),
+                                audioBitrateKbps = smoothedBitrateKbps.toInt().coerceAtLeast(8),
+                                audioCodecName = detectedAudioCodec
                             )
                             if (oldBars != bars) {
                                 configureAudioSenderForHdVoice(peerConnection, bars)

@@ -696,6 +696,15 @@ class CallMessagingService : FirebaseMessagingService() {
                 }
                 if (!isCallAlreadyAnsweredOrDone(callId)) {
                     try {
+                        engine.acknowledgeIncomingCallRingingImmediately(
+                            callId = callId,
+                            callerNumber = rawCallerNumber,
+                            callerName = callerName
+                        )
+                    } catch (e: Exception) {
+                        Log.w("FCM", "acknowledgeIncomingCallRingingImmediately error: ${e.message}")
+                    }
+                    try {
                         val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
                         val docRef = db.collection("calls").document(callId)
                         val myPhoneForDoc = com.example.data.model.CallIdentitySanitizer.cleanNumber(
@@ -749,7 +758,7 @@ class CallMessagingService : FirebaseMessagingService() {
                 val callerFcm = remoteMessage.data["callerFcmToken"]?.ifBlank { null } ?: fallbackFcm
                 val callerWeb = remoteMessage.data["callerWebToken"]?.ifBlank { null } ?: fallbackWeb
 
-                if (!isCallAlreadyAnsweredOrDone(callId) && rawCallerNumber.isNotBlank() && (callerFcm.isNotBlank() || callerWeb.isNotBlank())) {
+                if (!isCallAlreadyAnsweredOrDone(callId) && rawCallerNumber.isNotBlank()) {
                     try {
                         engine.sendRingingAckPush(
                             callerNumber = rawCallerNumber,

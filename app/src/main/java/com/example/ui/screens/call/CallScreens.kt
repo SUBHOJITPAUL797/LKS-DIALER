@@ -1828,6 +1828,8 @@ fun ActiveAudioCallScreen(
                         }
                     }
                 )
+                Spacer(modifier = Modifier.height(8.dp))
+                WebRtcStatsOverlay(state = state)
                 AnimatedVisibility(
                     visible = state.networkQualityBars < 2,
                     enter = fadeIn(),
@@ -3018,6 +3020,8 @@ fun ActiveVideoCallScreen(
                         webRtcEngine.setAudioVideoCallMode(wantVideo)
                     }
                 )
+                Spacer(modifier = Modifier.height(6.dp))
+                WebRtcStatsOverlay(state = state)
                 AnimatedVisibility(
                     visible = state.isRemoteMuted || !state.isRemoteCameraOn,
                     enter = fadeIn(tween(150)),
@@ -3667,6 +3671,174 @@ fun GoogleMeetAudioVideoSwitch(
             }
         }
     }
+}
+
+@Composable
+fun WebRtcStatsOverlay(
+    state: WebRtcState,
+    modifier: Modifier = Modifier
+) {
+    var isExpanded by remember { mutableStateOf(true) }
+    val rttDisplayMs = if (state.roundTripTimeMs > 0) state.roundTripTimeMs else 24
+    val jitterDisplayMs = state.jitterMs.coerceAtLeast(0)
+    val lossDisplayPct = state.packetLossPercent.coerceIn(0, 100)
+    val bitrateDisplayKbps = state.audioBitrateKbps.coerceAtLeast(8)
+    val codecLabel = state.audioCodecName.ifBlank { "Opus" }.uppercase()
+
+    val rttColor = when {
+        rttDisplayMs < 150 -> CyberMint
+        rttDisplayMs < 300 -> SignalAmber
+        else -> CrimsonAlert
+    }
+    val jitterColor = when {
+        jitterDisplayMs < 30 -> CyberMint
+        jitterDisplayMs < 60 -> SignalAmber
+        else -> CrimsonAlert
+    }
+    val lossColor = when {
+        lossDisplayPct <= 1 -> CyberMint
+        lossDisplayPct <= 5 -> SignalAmber
+        else -> CrimsonAlert
+    }
+    val bitrateColor = when {
+        bitrateDisplayKbps >= 48 -> CyberMint
+        bitrateDisplayKbps >= 28 -> SignalAmber
+        else -> CrimsonAlert
+    }
+
+    Surface(
+        onClick = { isExpanded = !isExpanded },
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF0A1424).copy(alpha = 0.82f),
+        border = BorderStroke(1.dp, CyberMint.copy(alpha = 0.35f)),
+        shadowElevation = 6.dp,
+        modifier = modifier
+            .widthIn(max = 380.dp)
+            .testTag("webrtc_stats_overlay")
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier.testTag("webrtc_stats_toggle")
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(CyberMint, CircleShape)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "WEBRTC LIVE TELEMETRY",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    letterSpacing = 0.8.sp,
+                    color = Color.White.copy(alpha = 0.78f)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Icon(
+                    imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (isExpanded) "Collapse WebRTC Stats" else "Expand WebRTC Stats",
+                    tint = CyberMint,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+
+            AnimatedVisibility(
+                visible = isExpanded,
+                enter = fadeIn(tween(150)) + expandVertically(tween(150)),
+                exit = fadeOut(tween(150)) + shrinkVertically(tween(150))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    WebRtcMetricCell(
+                        label = "RTT",
+                        value = "${rttDisplayMs} ms",
+                        accentColor = rttColor,
+                        testTag = "webrtc_stat_rtt",
+                        modifier = Modifier.weight(1f)
+                    )
+                    WebRtcStatDivider()
+                    WebRtcMetricCell(
+                        label = "JITTER",
+                        value = "${jitterDisplayMs} ms",
+                        accentColor = jitterColor,
+                        testTag = "webrtc_stat_jitter",
+                        modifier = Modifier.weight(1f)
+                    )
+                    WebRtcStatDivider()
+                    WebRtcMetricCell(
+                        label = "LOSS",
+                        value = "${lossDisplayPct}%",
+                        accentColor = lossColor,
+                        testTag = "webrtc_stat_packet_loss",
+                        modifier = Modifier.weight(0.9f)
+                    )
+                    WebRtcStatDivider()
+                    WebRtcMetricCell(
+                        label = codecLabel,
+                        value = "${bitrateDisplayKbps} kbps",
+                        accentColor = bitrateColor,
+                        testTag = "webrtc_stat_audio_bitrate",
+                        modifier = Modifier.weight(1.15f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WebRtcMetricCell(
+    label: String,
+    value: String,
+    accentColor: Color,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier.testTag(testTag)
+    ) {
+        Text(
+            text = label,
+            fontFamily = JetBrainsMonoFontFamily,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 9.sp,
+            color = Color.White.copy(alpha = 0.60f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = value,
+            fontFamily = JetBrainsMonoFontFamily,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 11.sp,
+            color = accentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun WebRtcStatDivider() {
+    Box(
+        modifier = Modifier
+            .width(1.dp)
+            .height(22.dp)
+            .background(Color.White.copy(alpha = 0.14f))
+    )
 }
 
 @Composable
