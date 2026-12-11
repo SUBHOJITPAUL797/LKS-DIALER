@@ -470,7 +470,7 @@ class ChatRepository private constructor(private val context: Context) {
                     for (change in snapshot.documentChanges) {
                         if (change.type == com.google.firebase.firestore.DocumentChange.Type.ADDED) {
                             val doc = change.document
-                            val messageDto = doc.toObject(ChatMessageDto::class.java)
+                            val messageDto = runCatching { doc.toObject(ChatMessageDto::class.java) }.getOrNull()
                             if (messageDto == null) {
                                 try { doc.reference.delete() } catch (_: Exception) {}
                                 continue
@@ -493,7 +493,7 @@ class ChatRepository private constructor(private val context: Context) {
                     for (change in snapshot.documentChanges) {
                         if (change.type == com.google.firebase.firestore.DocumentChange.Type.ADDED) {
                             val doc = change.document
-                            val receiptDto = doc.toObject(ChatReceiptDto::class.java)
+                            val receiptDto = runCatching { doc.toObject(ChatReceiptDto::class.java) }.getOrNull()
                             if (receiptDto == null) {
                                 try { doc.reference.delete() } catch (_: Exception) {}
                                 continue
@@ -537,7 +537,7 @@ class ChatRepository private constructor(private val context: Context) {
                     if (error != null || snapshot == null) return@addSnapshotListener
                     repositoryScope.launch(Dispatchers.IO) {
                         for (doc in snapshot.documents) {
-                            val groupDto = doc.toObject(GroupDto::class.java) ?: continue
+                            val groupDto = runCatching { doc.toObject(GroupDto::class.java) }.getOrNull() ?: continue
                             syncGroupLocally(groupDto)
                         }
                     }
@@ -590,7 +590,7 @@ class ChatRepository private constructor(private val context: Context) {
                     if (!msgSnapshot.isEmpty) {
                         Log.d(TAG, "📥 Proactive fetch found ${msgSnapshot.size()} pending messages for $variant")
                         for (doc in msgSnapshot.documents) {
-                            val dto = doc.toObject(ChatMessageDto::class.java)
+                            val dto = runCatching { doc.toObject(ChatMessageDto::class.java) }.getOrNull()
                             if (dto != null) {
                                 processIncomingMessage(dto, doc.reference)
                             }
@@ -610,7 +610,7 @@ class ChatRepository private constructor(private val context: Context) {
                     if (!recSnapshot.isEmpty) {
                         Log.d(TAG, "📥 Proactive fetch found ${recSnapshot.size()} pending receipts for $variant")
                         for (doc in recSnapshot.documents) {
-                            val rDto = doc.toObject(ChatReceiptDto::class.java)
+                            val rDto = runCatching { doc.toObject(ChatReceiptDto::class.java) }.getOrNull()
                             if (rDto != null) {
                                 processIncomingReceipt(rDto, doc.reference)
                             }

@@ -59,7 +59,7 @@ internal object IceTurnConfigManager {
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
             iceCandidatePoolSize = 5
-            pruneTurnPorts = true
+            pruneTurnPorts = false
             // QoS & Real-Time Low-Latency HD Voice Optimization:
             // - enableDscp: Marks voice RTP packets with DiffServ Expedited Forwarding (EF) so Wi-Fi WMM & LTE/5G prioritize speech
             // - audioJitterBufferMaxPackets = 60 & FastAccelerate = true: Prevents multi-second lag buildup and catches up immediately after jitter spikes
@@ -96,13 +96,15 @@ internal object IceTurnConfigManager {
                 for (j in 0 until urls.length()) {
                     urlList.add(urls.getString(j))
                 }
-                // Keep 3 crisp Cloudflare Anycast TURN transports (UDP 3478 fast-path, TCP 3478, TLS 443 CGNAT bypass)
-                // instead of allocating 6+ redundant ports (:80, :5349) that multiply ICE connectivity check latency.
+                // Keep all 4 verified Cloudflare Anycast TURN transports (UDP 3478 fast-path,
+                // TCP 3478, TLS 443 CGNAT/firewall bypass, TLS 5349 standard TURNS) so symmetric
+                // Indian cellular CGNAT (Jio/BSNL/Airtel/Vi) always allocates a live relay candidate.
                 if (username != null && credential != null && urlList.any { it.contains("turn.cloudflare.com", ignoreCase = true) }) {
                     val cfCore = listOf(
                         "turn:turn.cloudflare.com:3478?transport=udp",
                         "turn:turn.cloudflare.com:3478?transport=tcp",
-                        "turns:turn.cloudflare.com:443?transport=tcp"
+                        "turns:turn.cloudflare.com:443?transport=tcp",
+                        "turns:turn.cloudflare.com:5349?transport=tcp"
                     )
                     val nonCf = urlList.filterNot { it.contains("turn.cloudflare.com", ignoreCase = true) }
                     urlList.clear()
@@ -163,7 +165,8 @@ internal object IceTurnConfigManager {
             val cfTurnUrls = listOf(
                 "turn:turn.cloudflare.com:3478?transport=udp",
                 "turn:turn.cloudflare.com:3478?transport=tcp",
-                "turns:turn.cloudflare.com:443?transport=tcp"
+                "turns:turn.cloudflare.com:443?transport=tcp",
+                "turns:turn.cloudflare.com:5349?transport=tcp"
             )
             listOf(
                 PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
@@ -218,6 +221,47 @@ internal object IceTurnConfigManager {
         }
     }
 
+    internal fun getCloudflareTurnUsername(servers: List<PeerConnection.IceServer>?): String? {
+        if (servers.isNullOrEmpty()) return null
+        return servers.firstOrNull { server ->
+            server.urls.any { it.contains("turn.cloudflare.com", ignoreCase = true) } &&
+                !server.username.isNullOrBlank()
+        }?.username?.trim()
+    }
+
+    /**
+     * Extracts the Unix epoch expiry (seconds) embedded in Cloudflare Realtime TURN usernames.
+     * Cloudflare TURN usernames start with `g1<8-hex-epoch-seconds>...` (e.g., `g16b1bb92c...`).
+     * `speed.cloudflare.com/turn-creds` tokens expire in 300s (5 minutes), whereas paid Calls API
+     * tokens expire in up to 86400s (24 hours). Decoding this exact timestamp prevents ever
+     * constructing a PeerConnection with expired TURN credentials (which causes `relay=0` on CGNAT).
+     */
+    internal fun extractCloudflareTurnExpiryEpochSec(servers: List<PeerConnection.IceServer>?): Long? {
+        val username = getCloudflareTurnUsername(servers) ?: return null
+        if (username.length >= 10 && username.startsWith("g1")) {
+            val hexEpoch = username.substring(2, 10)
+            val parsed = hexEpoch.toLongOrNull(16)
+            if (parsed != null && parsed > 1_600_000_000L) {
+                return parsed
+            }
+        }
+        return null
+    }
+
+    /**
+     * Returns true iff [servers] contains an active Cloudflare Anycast TURN server whose
+     * credential is NOT expired and has at least [minRemainingSec] seconds remaining.
+     */
+    internal fun areIceServersFresh(
+        servers: List<PeerConnection.IceServer>?,
+        minRemainingSec: Long = 60L,
+        nowSec: Long = System.currentTimeMillis() / 1000L
+    ): Boolean {
+        if (!hasActiveCloudflareTurnServer(servers)) return false
+        val expirySec = extractCloudflareTurnExpiryEpochSec(servers) ?: return true
+        return (expirySec - nowSec) >= minRemainingSec
+    }
+
     private fun fetchDirectCloudflareTurnServers(context: Context): List<PeerConnection.IceServer>? {
         var conn: HttpURLConnection? = null
         return try {
@@ -268,11 +312,11 @@ internal object IceTurnConfigManager {
             val prefs = context.getSharedPreferences("lks_webrtc_cache", Context.MODE_PRIVATE)
             val jsonStr = prefs.getString("cached_ice_servers", null) ?: return null
             val time = prefs.getLong("cached_ice_servers_time", 0L)
-            // Cache valid for 12 hours (Cloudflare TURN credentials have 24h TTL) so cold starts have 0ms TURN ready
+            // Hard ceiling 12h, PLUS exact per-token expiry validation so 5-min speed.cloudflare tokens
+            // are NEVER returned after expiring.
             if (System.currentTimeMillis() - time > 12 * 60 * 60 * 1000L) return null
             val parsed = parseIceServersFromJson(jsonStr)
-            // Never return a stale cached list that lacks live Cloudflare Anycast TURN (e.g. old openrelayproject cache)
-            if (hasActiveCloudflareTurnServer(parsed)) parsed else null
+            if (areIceServersFresh(parsed, minRemainingSec = 60L)) parsed else null
         } catch (_: Exception) {
             null
         }
@@ -299,9 +343,16 @@ internal object IceTurnConfigManager {
             if (conn.responseCode == 200) {
                 val body = conn.inputStream.bufferedReader().readText()
                 val parsed = parseIceServersFromJson(body)
-                if (hasActiveCloudflareTurnServer(parsed)) {
+                if (areIceServersFresh(parsed, minRemainingSec = 75L)) {
                     saveCachedIceServers(context, body)
                     return parsed
+                } else if (hasActiveCloudflareTurnServer(parsed)) {
+                    val exp = extractCloudflareTurnExpiryEpochSec(parsed)
+                    val rem = if (exp != null) exp - (System.currentTimeMillis() / 1000L) else -999L
+                    com.example.util.logging.LksLogger.w(
+                        "WebRtcEngine",
+                        "Worker returned stale/expired Cloudflare TURN credential (remaining=${rem}s) — minting fresh credential directly"
+                    )
                 }
                 workerParsed = parsed
             }
@@ -311,10 +362,10 @@ internal object IceTurnConfigManager {
             try { conn?.disconnect() } catch (_: Exception) {}
         }
 
-        // If the Worker returned STUN-only or deprecated openrelayproject (because CLOUDFLARE_TURN_KEY_TOKEN
-        // wasn't set in Worker secrets), automatically mint live Cloudflare Anycast TURN credentials directly!
+        // If the Worker returned STUN-only, deprecated openrelayproject, or a stale cached 5-minute token,
+        // automatically mint fresh live Cloudflare Anycast TURN credentials directly!
         val directCf = fetchDirectCloudflareTurnServers(context)
-        if (!directCf.isNullOrEmpty()) {
+        if (!directCf.isNullOrEmpty() && areIceServersFresh(directCf, minRemainingSec = 45L)) {
             return directCf
         }
         return workerParsed

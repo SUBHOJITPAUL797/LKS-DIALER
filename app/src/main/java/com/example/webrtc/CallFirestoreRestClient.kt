@@ -627,8 +627,12 @@ internal class CallFirestoreRestClient(
             for ((k, list) in snapshotLists) {
                 if (k == "callerCandidates" || k == "calleeCandidates") {
                     val mapKey = "$callId:$k"
-                    latestCandidatePatchMap.compute(mapKey) { _, prev ->
-                        mergeAndPrioritizeCandidateLists(prev, list)
+                    if (list.isEmpty()) {
+                        latestCandidatePatchMap[mapKey] = emptyList()
+                    } else {
+                        latestCandidatePatchMap.compute(mapKey) { _, prev ->
+                            mergeAndPrioritizeCandidateLists(prev, list)
+                        }
                     }
                 }
             }
@@ -720,6 +724,22 @@ internal class CallFirestoreRestClient(
         }
     }
 
+    fun deleteCallDocViaRest(callId: String) {
+        if (callId.isBlank() || callId == "group_conference_hub") return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val encodedId = URLEncoder.encode(callId, "UTF-8")
+                val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$encodedId"
+                val req = Request.Builder().url(url).delete().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful || resp.code == 404) {
+                        Log.d("WebRtcEngine", "🧹 REST DELETE cleaned call doc $callId (HTTP ${resp.code})")
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
     suspend fun fetchCallDocRaceServerAndRest(
         callId: String,
         timeoutMs: Long = 3200L,
@@ -734,7 +754,7 @@ internal class CallFirestoreRestClient(
                             .addOnSuccessListener { snap ->
                                 if (cont.isActive) {
                                     val dto = if (snap != null && snap.exists()) {
-                                        snap.toObject(CallDto::class.java)?.let {
+                                        runCatching { snap.toObject(CallDto::class.java) }.getOrNull()?.let {
                                             if (it.callId.isBlank()) it.copy(callId = snap.id.ifBlank { callId }) else it
                                         }
                                     } else null

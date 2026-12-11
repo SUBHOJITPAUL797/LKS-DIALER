@@ -187,8 +187,8 @@ class ChatWallpaperManager private constructor(private val context: Context) {
         val file = File(context.filesDir, CUSTOM_WALLPAPER_FILENAME)
         if (!file.exists() || file.length() == 0L) return null
         return try {
-            BitmapFactory.decodeFile(file.absolutePath)
-        } catch (_: Exception) {
+            ImageUtils.decodeSampledBitmapFromFile(file.absolutePath, reqWidth = 1440, reqHeight = 2560)
+        } catch (_: Throwable) {
             null
         }
     }

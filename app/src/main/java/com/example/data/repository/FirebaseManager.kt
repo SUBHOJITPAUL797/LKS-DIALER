@@ -180,7 +180,9 @@ class FirebaseManager private constructor(private val context: Context) {
                     Log.e(TAG, "Listen to users failed", e)
                     return@addSnapshotListener
                 }
-                val users = snapshot.toObjects(UserDto::class.java).filter { it.phoneNumber.isNotBlank() }
+                val users = snapshot.documents.mapNotNull { doc ->
+                    runCatching { doc.toObject(UserDto::class.java) }.getOrNull()
+                }.filter { it.phoneNumber.isNotBlank() }
                 _registeredUsers.value = users
                 
                 // Update current user if it was updated remotely, while strictly preserving local E2EE publicKey
@@ -226,11 +228,19 @@ class FirebaseManager private constructor(private val context: Context) {
             }
     }
 
+    @Volatile
+    private var cachedDeviceContacts: List<com.example.util.LocalContact>? = null
+    @Volatile
+    private var cachedDeviceContactsAtMs: Long = 0L
+
     fun syncNativeContacts() {
-        syncDeviceContactsWithUsers(_registeredUsers.value)
+        syncDeviceContactsWithUsers(_registeredUsers.value, forceRefreshDeviceContacts = true)
     }
     
-    private fun syncDeviceContactsWithUsers(firebaseUsers: List<UserDto>) {
+    private fun syncDeviceContactsWithUsers(
+        firebaseUsers: List<UserDto>,
+        forceRefreshDeviceContacts: Boolean = false
+    ) {
         val hasPermission = androidx.core.content.ContextCompat.checkSelfPermission(
             context,
             android.Manifest.permission.READ_CONTACTS
@@ -242,8 +252,17 @@ class FirebaseManager private constructor(private val context: Context) {
                 // Debounce rapid snapshot emissions so only the latest contact sync runs
                 delay(100L)
                 val currentPhone = _currentUser.value?.phoneNumber ?: ""
+                val now = System.currentTimeMillis()
                 val localContacts = if (hasPermission) {
-                    com.example.util.ContactsHelper.getLocalContacts(context).toMutableList()
+                    val cached = cachedDeviceContacts
+                    if (!forceRefreshDeviceContacts && cached != null && (now - cachedDeviceContactsAtMs) < 60_000L) {
+                        cached.toMutableList()
+                    } else {
+                        val fresh = com.example.util.ContactsHelper.getLocalContacts(context)
+                        cachedDeviceContacts = fresh
+                        cachedDeviceContactsAtMs = now
+                        fresh.toMutableList()
+                    }
                 } else {
                     mutableListOf()
                 }

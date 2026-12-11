@@ -372,7 +372,12 @@ class LksKeepAliveService : Service() {
             }
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to start foreground: ${e.message}")
-            try { startForeground(NOTIFICATION_ID, notification) } catch (_: Throwable) {}
+            try {
+                startForeground(NOTIFICATION_ID, notification)
+            } catch (e2: Throwable) {
+                Log.e(TAG, "Fallback startForeground also rejected (${e2.message}); stopping service cleanly")
+                try { stopSelf() } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -427,24 +432,17 @@ class LksKeepAliveService : Service() {
 
     private fun scheduleServiceRestart(delayMillis: Long) {
         try {
-            val restartServiceIntent = Intent(applicationContext, LksKeepAliveService::class.java).apply {
+            // Route via BootReceiver broadcast instead of PendingIntent.getForegroundService so
+            // Android 12+ background FGS restrictions are caught cleanly instead of throwing RemoteServiceException.
+            val restartBroadcastIntent = Intent(applicationContext, BootReceiver::class.java).apply {
                 action = ACTION_RESURRECT_KEEP_ALIVE
             }
-            val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                PendingIntent.getForegroundService(
-                    applicationContext,
-                    101,
-                    restartServiceIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-            } else {
-                PendingIntent.getService(
-                    applicationContext,
-                    101,
-                    restartServiceIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                applicationContext,
+                101,
+                restartBroadcastIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
 
             val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
             val triggerAt = System.currentTimeMillis() + delayMillis
@@ -508,24 +506,15 @@ class LksKeepAliveService : Service() {
 
     private fun schedulePeriodicWatchdog() {
         try {
-            val heartbeatIntent = Intent(applicationContext, LksKeepAliveService::class.java).apply {
+            val heartbeatBroadcastIntent = Intent(applicationContext, BootReceiver::class.java).apply {
                 action = ACTION_WATCHDOG_HEARTBEAT
             }
-            val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                PendingIntent.getForegroundService(
-                    applicationContext,
-                    102,
-                    heartbeatIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-            } else {
-                PendingIntent.getService(
-                    applicationContext,
-                    102,
-                    heartbeatIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                applicationContext,
+                102,
+                heartbeatBroadcastIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
             val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
             val triggerAt = System.currentTimeMillis() + WATCHDOG_INTERVAL
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

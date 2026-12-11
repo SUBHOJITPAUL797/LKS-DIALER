@@ -694,12 +694,21 @@ class CallMessagingService : FirebaseMessagingService() {
                         s.callStatus == com.example.data.model.CallStatus.MISSED
                     )
                 }
+                val fallbackFcm = com.example.webrtc.WebRtcEngine.pushTokenCache[rawCallerNumber]?.first
+                    ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.fcmToken ?: ""
+                val fallbackWeb = com.example.webrtc.WebRtcEngine.pushTokenCache[rawCallerNumber]?.second
+                    ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.webToken ?: ""
+                val callerFcm = remoteMessage.data["callerFcmToken"]?.ifBlank { null } ?: fallbackFcm
+                val callerWeb = remoteMessage.data["callerWebToken"]?.ifBlank { null } ?: fallbackWeb
+
                 if (!isCallAlreadyAnsweredOrDone(callId)) {
                     try {
                         engine.acknowledgeIncomingCallRingingImmediately(
                             callId = callId,
                             callerNumber = rawCallerNumber,
-                            callerName = callerName
+                            callerName = callerName,
+                            callerFcmToken = callerFcm,
+                            callerWebToken = callerWeb
                         )
                     } catch (e: Exception) {
                         Log.w("FCM", "acknowledgeIncomingCallRingingImmediately error: ${e.message}")
@@ -720,31 +729,6 @@ class CallMessagingService : FirebaseMessagingService() {
                         rawCallerName = callerName,
                         rawCallType = callType
                     )
-                }
-                
-                // ⚡ Direct Fast-Ack: Send high-priority 'call_ringing' push back to Caller so Caller screen updates to RINGING instantly
-                val fallbackFcm = com.example.webrtc.WebRtcEngine.pushTokenCache[rawCallerNumber]?.first
-                    ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.fcmToken ?: ""
-                val fallbackWeb = com.example.webrtc.WebRtcEngine.pushTokenCache[rawCallerNumber]?.second
-                    ?: fbMgrIncoming.lookupUserByNumber(rawCallerNumber)?.webToken ?: ""
-                val callerFcm = remoteMessage.data["callerFcmToken"]?.ifBlank { null } ?: fallbackFcm
-                val callerWeb = remoteMessage.data["callerWebToken"]?.ifBlank { null } ?: fallbackWeb
-
-                if (!isCallAlreadyAnsweredOrDone(callId) && rawCallerNumber.isNotBlank()) {
-                    try {
-                        engine.sendRingingAckPush(
-                            callerNumber = rawCallerNumber,
-                            callId = callId,
-                            callerFcmToken = callerFcm,
-                            callerWebToken = callerWeb,
-                            callerTuneTitle = if (myTune.isConfigured) myTune.title else null,
-                            callerTuneUrl = if (myTune.isConfigured && myTune.audioUrl.isNotBlank()) myTune.audioUrl else null,
-                            callerTuneStartMs = if (myTune.isConfigured) myTune.startMs else 0L
-                        )
-                        Log.i("FCM", "⚡ Dispatched call_ringing push ack to caller $rawCallerNumber (tune=${myTune.title})")
-                    } catch (e: Exception) {
-                        Log.w("FCM", "Failed to dispatch call_ringing push ack: ${e.message}")
-                    }
                 }
 
                 if (!isCallAlreadyAnsweredOrDone(callId)) {
@@ -875,10 +859,11 @@ class CallMessagingService : FirebaseMessagingService() {
                     val originalBitmap = android.graphics.BitmapFactory.decodeByteArray(decodedBytes, 0, decodedBytes.size)
                     if (originalBitmap != null) {
                         val scaledBitmap = android.graphics.Bitmap.createScaledBitmap(originalBitmap, 128, 128, true)
+                        if (scaledBitmap != originalBitmap) originalBitmap.recycle()
                         callerBuilder.setIcon(androidx.core.graphics.drawable.IconCompat.createWithBitmap(scaledBitmap))
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e("FCM", "Failed to decode profile picture for notification", e)
             }
         }
@@ -1042,10 +1027,10 @@ class CallMessagingService : FirebaseMessagingService() {
             } catch (e: Exception) {
                 Log.w("FCM", "Direct activity start failed: ${e.message}")
             }
-        } else {
-            // Device is UNLOCKED:
+        } else if (!com.example.MainActivity.isForeground) {
+            // Device is UNLOCKED and user is outside the app:
             if (canDrawOverlays) {
-                Log.i("FCM", "Device is unlocked & overlay permission granted -> showing single draggable floating pill")
+                Log.i("FCM", "Device is unlocked & outside app -> showing single draggable floating pill")
                 FloatingCallBubbleService.showIncoming(
                     this,
                     callId,

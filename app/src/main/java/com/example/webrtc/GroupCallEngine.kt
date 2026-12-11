@@ -135,6 +135,7 @@ class GroupCallEngine(
     }
 
     private fun refreshIceServersAsync() {
+        if (IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 90L)) return
         engineScope.launch(Dispatchers.IO) {
             val fresh = WebRtcEngine.fetchFreshIceServersFromWorker(context)
             if (!fresh.isNullOrEmpty()) {
@@ -142,7 +143,7 @@ class GroupCallEngine(
                 withContext(Dispatchers.Main) {
                     val config = buildRtcConfiguration(fresh)
                     peerSessions.values.forEach { session ->
-                        // Only apply setConfiguration to sessions that haven't published/exchanged TURN relay candidates yet
+                        // Apply fresh TURN creds to initializing sessions so cellular group calls get live relays
                         if (session.stage == PeerLinkStage.INITIALIZING) {
                             try {
                                 val pc = session.peerConnection
@@ -197,7 +198,6 @@ class GroupCallEngine(
                 PeerConnectionFactory.InitializationOptions.builder(context)
                     .setFieldTrials(
                         "WebRTC-Audio-Red-For-Opus/Enabled-2/" +
-                            "WebRTC-Audio-AdaptivePtime/enabled:true,min_payload_bitrate_bps:16000,use_slow_adaptation:true/" +
                             "WebRTC-Audio-ABWENoTWCC/Enabled/" +
                             "WebRTC-Bwe-LossBasedBweV2/Enabled:true/" +
                             "WebRTC-SendSideBwe-WithOverhead/Enabled/"
@@ -246,7 +246,7 @@ class GroupCallEngine(
                 val now = System.currentTimeMillis()
                 val normMyPhone = ContactsHelper.normalizePhoneNumber(myPhone)
                 val matchingRoom = snapshot.documents.mapNotNull { doc ->
-                    doc.toObject(GroupCallRoomDto::class.java)
+                    runCatching { doc.toObject(GroupCallRoomDto::class.java) }.getOrNull()
                 }.firstOrNull { room ->
                     val normHost = ContactsHelper.normalizePhoneNumber(room.hostPhone)
                     val normInvited = room.invitedPhones.map { ContactsHelper.normalizePhoneNumber(it) }
@@ -501,7 +501,7 @@ class GroupCallEngine(
     fun joinGroupRoomById(roomId: String) {
         groupCallsCollection().document(roomId).get()
             .addOnSuccessListener { doc ->
-                val room = doc.toObject(GroupCallRoomDto::class.java) ?: return@addOnSuccessListener
+                val room = runCatching { doc.toObject(GroupCallRoomDto::class.java) }.getOrNull() ?: return@addOnSuccessListener
                 if (room.roomStatus != GroupRoomStatus.ACTIVE) return@addOnSuccessListener
                 _state.value = _state.value.copy(incomingInviteRoom = room)
                 answerIncomingGroupInvite()
@@ -567,7 +567,7 @@ class GroupCallEngine(
 
         roomListener = roomRef.addSnapshotListener { snapshot, error ->
             if (error != null || snapshot == null || !snapshot.exists()) return@addSnapshotListener
-            val room = snapshot.toObject(GroupCallRoomDto::class.java) ?: return@addSnapshotListener
+            val room = runCatching { snapshot.toObject(GroupCallRoomDto::class.java) }.getOrNull() ?: return@addSnapshotListener
 
             if (room.roomStatus == GroupRoomStatus.ENDED) {
                 endLocalSessionImmediate("Host ended the meeting for all")
@@ -602,7 +602,7 @@ class GroupCallEngine(
             .addSnapshotListener { snapshot, error ->
                 if (error != null || snapshot == null) return@addSnapshotListener
                 val allParticipants = snapshot.documents.mapNotNull {
-                    it.toObject(GroupParticipantDto::class.java)
+                    runCatching { it.toObject(GroupParticipantDto::class.java) }.getOrNull()
                 }.sortedWith(
                     compareBy<GroupParticipantDto> { it.roleEnum.sortPriority }
                         .thenBy { it.joinedAt }
@@ -685,6 +685,7 @@ class GroupCallEngine(
     private fun establishPeerLink(roomId: String, myPhone: String, remotePhone: String) {
         val factory = peerConnectionFactory ?: return
         ensureCachedIceServersLoaded()
+        refreshIceServersAsync()
         val sorted = listOf(myPhone, remotePhone).sorted()
         val linkId = "${sorted[0]}_${sorted[1]}"
         val isInitiator = myPhone == sorted[0]
@@ -770,7 +771,7 @@ class GroupCallEngine(
             if (error != null || snapshot == null || !snapshot.exists() || session.stage == PeerLinkStage.DISPOSED) {
                 return@addSnapshotListener
             }
-            val link = snapshot.toObject(GroupPeerLinkDto::class.java) ?: return@addSnapshotListener
+            val link = runCatching { snapshot.toObject(GroupPeerLinkDto::class.java) }.getOrNull() ?: return@addSnapshotListener
 
             if (!isInitiator && !link.offerSdp.isNullOrBlank() && session.stage < PeerLinkStage.REMOTE_SDP_SET) {
                 session.stage = PeerLinkStage.REMOTE_SDP_SET

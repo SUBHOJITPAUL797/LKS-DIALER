@@ -35,34 +35,40 @@ class BootReceiver : BroadcastReceiver() {
                 }
             } catch (_: Exception) { null }
 
-            // Initialize FirebaseManager to ensure FCM token is registered & synced
             try {
-                val fbMgr = FirebaseManager.getInstance(context)
-                fbMgr.fetchAndUpdateFcmToken()
-            } catch (e: Exception) {
-                Log.w("BootReceiver", "Failed to initialize FirebaseManager: ${e.message}")
-            }
-
-            // Start or resurrect the keep-alive foreground service for 24/7 call readiness
-            try {
-                val keepAliveIntent = Intent(context, LksKeepAliveService::class.java).apply {
-                    if (isWatchdog) setAction(LksKeepAliveService.ACTION_WATCHDOG_HEARTBEAT)
+                // Initialize FirebaseManager to ensure FCM token is registered & synced
+                try {
+                    val fbMgr = FirebaseManager.getInstance(context)
+                    fbMgr.fetchAndUpdateFcmToken()
+                } catch (e: Exception) {
+                    Log.w("BootReceiver", "Failed to initialize FirebaseManager: ${e.message}")
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(keepAliveIntent)
-                } else {
-                    context.startService(keepAliveIntent)
-                }
-                Log.i("BootReceiver", "KeepAliveService successfully started/resurrected via $action")
-            } catch (e: Exception) {
-                Log.e("BootReceiver", "Failed to start keep-alive service on $action: ${e.message}")
-            }
 
-            // Ensure Scheduled Message watcher is active after boot/update
-            try {
-                com.example.ui.screens.chat.ScheduledMessageManager.ensureStarted(context)
-            } catch (e: Exception) {
-                Log.w("BootReceiver", "Failed to start ScheduledMessageManager on $action: ${e.message}")
+                // Start or resurrect the keep-alive foreground service for 24/7 call readiness
+                try {
+                    val keepAliveIntent = Intent(context, LksKeepAliveService::class.java).apply {
+                        if (isWatchdog) setAction(LksKeepAliveService.ACTION_WATCHDOG_HEARTBEAT)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(keepAliveIntent)
+                    } else {
+                        context.startService(keepAliveIntent)
+                    }
+                    Log.i("BootReceiver", "KeepAliveService successfully started/resurrected via $action")
+                } catch (e: Throwable) {
+                    Log.w("BootReceiver", "KeepAliveService background start skipped on $action: ${e.message}")
+                }
+
+                // Ensure Scheduled Message watcher is active after boot/update
+                try {
+                    com.example.ui.screens.chat.ScheduledMessageManager.ensureStarted(context)
+                } catch (e: Exception) {
+                    Log.w("BootReceiver", "Failed to start ScheduledMessageManager on $action: ${e.message}")
+                }
+            } finally {
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {}
             }
         }
     }

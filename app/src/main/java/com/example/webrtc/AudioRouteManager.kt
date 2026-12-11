@@ -597,17 +597,28 @@ class AudioRouteManager(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val speaker = rawDevice
-                ?: audioManager.availableCommunicationDevices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                }
+                ?: try {
+                    audioManager.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                } catch (_: Throwable) { null }
             var setSuccess = false
             if (speaker != null) {
                 // Set communication device BEFORE isSpeakerphoneOn so legacy flag cannot short-circuit API 31+ routing
-                setSuccess = audioManager.setCommunicationDevice(speaker)
+                setSuccess = try {
+                    audioManager.setCommunicationDevice(speaker)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Non-fatal setCommunicationDevice(SPEAKER) error: ${t.message}")
+                    false
+                }
                 Log.d(TAG, "setCommunicationDevice(SPEAKER): $setSuccess")
             }
             @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = true
+            try {
+                audioManager.isSpeakerphoneOn = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Non-fatal isSpeakerphoneOn=true error: ${t.message}")
+            }
 
             if (scheduleRetries && speaker != null) {
                 val retryDelays = if (!setSuccess) listOf(120L, 350L, 750L) else listOf(180L, 500L)
@@ -616,15 +627,19 @@ class AudioRouteManager(
                         override fun run() {
                             pendingSpeakerRetries.remove(this)
                             if (!isAudioConfigured || currentSelectedDevice != AudioDeviceType.SPEAKERPHONE) return
-                            val retrySpeaker = audioManager.availableCommunicationDevices.firstOrNull {
-                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            try {
+                                val retrySpeaker = audioManager.availableCommunicationDevices.firstOrNull {
+                                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                                }
+                                if (retrySpeaker != null && audioManager.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                                    val r = audioManager.setCommunicationDevice(retrySpeaker)
+                                    Log.d(TAG, "Speaker retry (${delayMs}ms) setCommunicationDevice(SPEAKER): $r")
+                                }
+                                @Suppress("DEPRECATION")
+                                audioManager.isSpeakerphoneOn = true
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Non-fatal speaker retry (${delayMs}ms) error: ${t.message}")
                             }
-                            if (retrySpeaker != null && audioManager.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                                val r = audioManager.setCommunicationDevice(retrySpeaker)
-                                Log.d(TAG, "Speaker retry (${delayMs}ms) setCommunicationDevice(SPEAKER): $r")
-                            }
-                            @Suppress("DEPRECATION")
-                            audioManager.isSpeakerphoneOn = true
                         }
                     }
                     pendingSpeakerRetries.add(retryRunnable)
@@ -633,7 +648,11 @@ class AudioRouteManager(
             }
         } else {
             @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = true
+            try {
+                audioManager.isSpeakerphoneOn = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Non-fatal isSpeakerphoneOn=true error: ${t.message}")
+            }
         }
         com.example.util.SamsungVoiceFocusManager.updateRoute(isSpeaker = true, context = context)
     }
@@ -807,14 +826,18 @@ class AudioRouteManager(
                                 override fun run() {
                                     pendingBtRetries.remove(this)
                                     if (currentSelectedDevice == AudioDeviceType.BLUETOOTH) {
-                                        val retryBt = audioManager.availableCommunicationDevices.firstOrNull {
-                                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                                            it.type == AudioDeviceInfo.TYPE_HEARING_AID
-                                        }
-                                        if (retryBt != null && audioManager.communicationDevice?.id != retryBt.id) {
-                                            val r = audioManager.setCommunicationDevice(retryBt)
-                                            Log.d(TAG, "Delayed retry 250ms setCommunicationDevice: $r (${retryBt.productName})")
+                                        try {
+                                            val retryBt = audioManager.availableCommunicationDevices.firstOrNull {
+                                                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                                it.type == AudioDeviceInfo.TYPE_HEARING_AID
+                                            }
+                                            if (retryBt != null && audioManager.communicationDevice?.id != retryBt.id) {
+                                                val r = audioManager.setCommunicationDevice(retryBt)
+                                                Log.d(TAG, "Delayed retry 250ms setCommunicationDevice: $r (${retryBt.productName})")
+                                            }
+                                        } catch (t: Throwable) {
+                                            Log.w(TAG, "Non-fatal BT 250ms retry error: ${t.message}")
                                         }
                                     }
                                 }
@@ -823,14 +846,18 @@ class AudioRouteManager(
                                 override fun run() {
                                     pendingBtRetries.remove(this)
                                     if (currentSelectedDevice == AudioDeviceType.BLUETOOTH) {
-                                        val retryBt = audioManager.availableCommunicationDevices.firstOrNull {
-                                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                                            it.type == AudioDeviceInfo.TYPE_HEARING_AID
-                                        }
-                                        if (retryBt != null && audioManager.communicationDevice?.id != retryBt.id) {
-                                            val r = audioManager.setCommunicationDevice(retryBt)
-                                            Log.d(TAG, "Delayed retry 700ms setCommunicationDevice: $r (${retryBt.productName})")
+                                        try {
+                                            val retryBt = audioManager.availableCommunicationDevices.firstOrNull {
+                                                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                                it.type == AudioDeviceInfo.TYPE_HEARING_AID
+                                            }
+                                            if (retryBt != null && audioManager.communicationDevice?.id != retryBt.id) {
+                                                val r = audioManager.setCommunicationDevice(retryBt)
+                                                Log.d(TAG, "Delayed retry 700ms setCommunicationDevice: $r (${retryBt.productName})")
+                                            }
+                                        } catch (t: Throwable) {
+                                            Log.w(TAG, "Non-fatal BT 700ms retry error: ${t.message}")
                                         }
                                     }
                                 }
@@ -876,7 +903,7 @@ class AudioRouteManager(
                     }
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "Error setting audio device: ${device.name}", e)
         }
 

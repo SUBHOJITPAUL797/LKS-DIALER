@@ -1751,34 +1751,27 @@ object ArCharacter3dRenderer {
     ) {
         if (!state.enabled || !photoFile.exists()) return
         try {
-            val exif = ExifInterface(photoFile.absolutePath)
-            val orientation = exif.getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-            val rawBitmap = BitmapFactory.decodeFile(photoFile.absolutePath) ?: return
+            // decodeSampledBitmapFromFile safely downsamples 50MP/108MP captures AND applies EXIF rotation
+            val rawBitmap = com.example.util.ImageUtils.decodeSampledBitmapFromFile(
+                filePath = photoFile.absolutePath,
+                reqWidth = 1600,
+                reqHeight = 1600
+            ) ?: return
 
-            val matrix = Matrix()
-            when (orientation) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            val orientedBitmap = if (isFrontCamera) {
+                val matrix = Matrix().apply { postScale(-1f, 1f) }
+                Bitmap.createBitmap(
+                    rawBitmap,
+                    0,
+                    0,
+                    rawBitmap.width,
+                    rawBitmap.height,
+                    matrix,
+                    true
+                )
+            } else {
+                rawBitmap
             }
-            if (isFrontCamera) {
-                matrix.postScale(-1f, 1f)
-            }
-
-            val orientedBitmap = Bitmap.createBitmap(
-                rawBitmap,
-                0,
-                0,
-                rawBitmap.width,
-                rawBitmap.height,
-                matrix,
-                true
-            )
             val mutableBitmap = orientedBitmap.copy(Bitmap.Config.ARGB_8888, true)
             val androidCanvas = android.graphics.Canvas(mutableBitmap)
 

@@ -154,11 +154,15 @@ fun WhatsAppMediaPreviewScreen(
     var displayWidthPx by remember { mutableFloatStateOf(1f) }
     var displayHeightPx by remember { mutableFloatStateOf(1f) }
 
-    // Load original bitmap for current active photo
+    // Load downsampled bitmap for current active photo (prevents Canvas >100MB / OOM crash on 50MP/108MP cameras)
     val originalBitmap = remember(currentItem.originalFile, currentItem.id) {
         try {
-            BitmapFactory.decodeFile(currentItem.originalFile.absolutePath)
-        } catch (_: Exception) {
+            com.example.util.ImageUtils.decodeSampledBitmapFromFile(
+                filePath = currentItem.originalFile.absolutePath,
+                reqWidth = 1600,
+                reqHeight = 1600
+            )
+        } catch (_: Throwable) {
             null
         }
     }
@@ -168,8 +172,12 @@ fun WhatsAppMediaPreviewScreen(
         if (originalBitmap == null) null
         else if (currentItem.rotationAngle == 0f) originalBitmap
         else {
-            val matrix = Matrix().apply { postRotate(currentItem.rotationAngle) }
-            Bitmap.createBitmap(originalBitmap, 0, 0, originalBitmap.width, originalBitmap.height, matrix, true)
+            try {
+                val matrix = Matrix().apply { postRotate(currentItem.rotationAngle) }
+                Bitmap.createBitmap(originalBitmap, 0, 0, originalBitmap.width, originalBitmap.height, matrix, true)
+            } catch (_: Throwable) {
+                originalBitmap
+            }
         }
     }
 

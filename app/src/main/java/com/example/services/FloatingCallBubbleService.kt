@@ -312,7 +312,12 @@ class FloatingCallBubbleService : Service() {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
-            registerReceiver(receiver, filter)
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                receiver,
+                filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
             screenOnReceiver = receiver
             screenOnReceiverRegistered = true
             Log.d(TAG, "Screen-on receiver registered (BUG-24)")
@@ -1446,9 +1451,15 @@ class FloatingCallBubbleService : Service() {
                 try {
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                     currentFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                } catch (_: Throwable) {}
+                } catch (_: Throwable) {
+                    try { stopSelf() } catch (_: Throwable) {}
+                }
             } else {
-                try { startForeground(NOTIFICATION_ID, notification) } catch (_: Throwable) {}
+                try {
+                    startForeground(NOTIFICATION_ID, notification)
+                } catch (_: Throwable) {
+                    try { stopSelf() } catch (_: Throwable) {}
+                }
             }
         }
     }

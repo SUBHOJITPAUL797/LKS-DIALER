@@ -164,7 +164,8 @@ class ActiveCallService : Service() {
                 if (status == null || status == com.example.data.model.CallStatus.IDLE ||
                     status == com.example.data.model.CallStatus.ENDED ||
                     status == com.example.data.model.CallStatus.DECLINED ||
-                    status == com.example.data.model.CallStatus.MISSED) {
+                    status == com.example.data.model.CallStatus.MISSED ||
+                    status == com.example.data.model.CallStatus.FAILED) {
                     android.util.Log.i("ActiveCallService", "Watchdog: call no longer active (status=$status) -> stopping service")
                     stopSelf()
                     break
@@ -180,14 +181,29 @@ class ActiveCallService : Service() {
         val notification = buildOngoingNotification(callStartedAtMillis = callStartedAtMillis)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                    this,
+                    android.Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val hasCam = androidx.core.content.ContextCompat.checkSelfPermission(
+                    this,
+                    android.Manifest.permission.CAMERA
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                var type = 0
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
                 }
-                if (callType.equals("VIDEO", ignoreCase = true)) {
+                if (hasMic) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                if (callType.equals("VIDEO", ignoreCase = true) && hasCam) {
                     type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 }
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+                if (type != 0) {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
@@ -204,7 +220,10 @@ class ActiveCallService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
-            } catch (_: Throwable) {}
+            } catch (t2: Throwable) {
+                android.util.Log.e("ActiveCallService", "Fallback startForeground failed (${t2.message}); stopping cleanly")
+                try { stopSelf() } catch (_: Throwable) {}
+            }
         }
     }
 

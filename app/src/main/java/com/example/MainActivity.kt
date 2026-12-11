@@ -474,10 +474,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        
-        applyLockscreenFlags()
-        if (!isIncomingCallLaunchIntent(intent)) {
-            requestBatteryOptimizationExemption()
+
+        if (isIncomingCallLaunchIntent(intent)) {
+            applyLockscreenFlags()
         }
 
         // Start 24/7 keep-alive service for reliable FCM delivery
@@ -540,7 +539,8 @@ class MainActivity : ComponentActivity() {
                     } else if (rtcState.callStatus == com.example.data.model.CallStatus.ANSWERED ||
                                rtcState.callStatus == com.example.data.model.CallStatus.ENDED ||
                                rtcState.callStatus == com.example.data.model.CallStatus.DECLINED ||
-                               rtcState.callStatus == com.example.data.model.CallStatus.MISSED) {
+                               rtcState.callStatus == com.example.data.model.CallStatus.MISSED ||
+                               rtcState.callStatus == com.example.data.model.CallStatus.FAILED) {
                         // Explicitly terminal/answered states stop the ringtone.
                         // Do NOT stop on initial IDLE state so FCM-started ringtone continues uninterrupted!
                         LksIncomingRingtonePlayer.stop()
@@ -627,51 +627,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     permissionLauncher.launch(permissions.toTypedArray())
-                    
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        val prefs = context.getSharedPreferences("lks_dialer_prefs", android.content.Context.MODE_PRIVATE)
-                        val hasPromptedFullScreen = prefs.getBoolean("full_screen_intent_prompted", false)
-                        val notificationManager = context.getSystemService(android.app.NotificationManager::class.java)
-                        if (!hasPromptedFullScreen && notificationManager != null && !notificationManager.canUseFullScreenIntent()) {
-                            prefs.edit().putBoolean("full_screen_intent_prompted", true).apply()
-                            try {
-                                val intent = android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
-                                    data = android.net.Uri.parse("package:${context.packageName}")
-                                }
-                                context.startActivity(intent)
-                            } catch (_: Exception) {}
-                        }
-                    }
-                    
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        val prefs = context.getSharedPreferences("lks_dialer_prefs", android.content.Context.MODE_PRIVATE)
-                        val hasPromptedOverlay = prefs.getBoolean("overlay_permission_prompted", false)
-                        if (!hasPromptedOverlay && !android.provider.Settings.canDrawOverlays(context)) {
-                            prefs.edit().putBoolean("overlay_permission_prompted", true).apply()
-                            try {
-                                val intent = android.content.Intent(
-                                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    android.net.Uri.parse("package:${context.packageName}")
-                                )
-                                context.startActivity(intent)
-                            } catch (_: Exception) {}
-                        }
 
-                        // Battery optimization exemption for 24/7 background call reception & battery saver mode
-                        val hasPromptedBattery = prefs.getBoolean("battery_optimization_prompted", false)
-                        val powerManager = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
-                        val isIgnoring = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
-                        if (!hasPromptedBattery && !isIgnoring) {
-                            prefs.edit().putBoolean("battery_optimization_prompted", true).apply()
-                            try {
-                                val intent = android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                    data = android.net.Uri.parse("package:${context.packageName}")
-                                }
-                                context.startActivity(intent)
-                            } catch (_: Exception) {}
-                        }
-                    }
-                    
                     // Resilient update check for mobile data users:
                     // Checks silently in background and queues into pendingAutoUpdateInfo (only shown when user is idle & not in a call)
                     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
@@ -732,11 +688,56 @@ class MainActivity : ComponentActivity() {
                 }
                 var isCallMinimized by remember { mutableStateOf(false) }
 
+                // Prompt at most ONE special system setting after user signs in (never stack 3 Settings screens at once!)
+                LaunchedEffect(currentUser != null) {
+                    if (currentUser == null || isIncomingCallLaunchIntent(intent)) return@LaunchedEffect
+                    kotlinx.coroutines.delay(1500L)
+                    val prefs = context.getSharedPreferences("lks_dialer_prefs", android.content.Context.MODE_PRIVATE)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val hasPromptedBattery = prefs.getBoolean("battery_optimization_prompted", false)
+                        val powerManager = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+                        val isIgnoring = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
+                        if (!hasPromptedBattery && !isIgnoring) {
+                            prefs.edit().putBoolean("battery_optimization_prompted", true).apply()
+                            requestBatteryOptimizationExemption()
+                            return@LaunchedEffect
+                        }
+                        val hasPromptedOverlay = prefs.getBoolean("overlay_permission_prompted", false)
+                        if (!hasPromptedOverlay && !android.provider.Settings.canDrawOverlays(context)) {
+                            prefs.edit().putBoolean("overlay_permission_prompted", true).apply()
+                            try {
+                                context.startActivity(
+                                    android.content.Intent(
+                                        android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        android.net.Uri.parse("package:${context.packageName}")
+                                    )
+                                )
+                            } catch (_: Exception) {}
+                            return@LaunchedEffect
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        val hasPromptedFullScreen = prefs.getBoolean("full_screen_intent_prompted", false)
+                        val notificationManager = context.getSystemService(android.app.NotificationManager::class.java)
+                        if (!hasPromptedFullScreen && notificationManager != null && !notificationManager.canUseFullScreenIntent()) {
+                            prefs.edit().putBoolean("full_screen_intent_prompted", true).apply()
+                            try {
+                                context.startActivity(
+                                    android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                                        data = android.net.Uri.parse("package:${context.packageName}")
+                                    }
+                                )
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+
                 LaunchedEffect(rtcState.callStatus) {
                     if (rtcState.callStatus == CallStatus.IDLE ||
                         rtcState.callStatus == CallStatus.ENDED ||
                         rtcState.callStatus == CallStatus.DECLINED ||
-                        rtcState.callStatus == CallStatus.MISSED) {
+                        rtcState.callStatus == CallStatus.MISSED ||
+                        rtcState.callStatus == CallStatus.FAILED) {
                         isCallMinimized = false
                     }
                 }

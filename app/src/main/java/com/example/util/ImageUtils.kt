@@ -158,52 +158,77 @@ object ImageUtils {
      */
     fun compressUriToBase64(context: Context, uri: Uri): String? {
         return try {
-            val inputStream: InputStream? = context.contentResolver.openInputStream(uri)
-            val originalBitmap = BitmapFactory.decodeStream(inputStream)
-            inputStream?.close()
+            // 1. Inspect bounds first so 50MP/108MP photos never allocate full uncompressed RAM
+            val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOptions)
+            }
+            val rawW = boundsOptions.outWidth
+            val rawH = boundsOptions.outHeight
+            if (rawW <= 0 || rawH <= 0) return null
 
-            if (originalBitmap == null) return null
+            var inSampleSize = 1
+            val targetSampleDim = 512
+            if (rawH > targetSampleDim || rawW > targetSampleDim) {
+                val halfH = rawH / 2
+                val halfW = rawW / 2
+                while ((halfH / inSampleSize) >= targetSampleDim && (halfW / inSampleSize) >= targetSampleDim) {
+                    inSampleSize *= 2
+                }
+            }
+
+            val decodeOptions = BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val originalBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOptions)
+            } ?: return null
 
             // Scale down the avatar to max 256x256 (crisp for 128dp circle on xxxhdpi)
             val maxDim = 256f
             val width = originalBitmap.width
             val height = originalBitmap.height
-            val ratio = width.toFloat() / height.toFloat()
+            val ratio = width.toFloat() / height.toFloat().coerceAtLeast(1f)
 
             var newWidth = width
             var newHeight = height
 
             if (width > maxDim || height > maxDim) {
                 if (ratio > 1) {
-                    newWidth = maxDim.toInt()
-                    newHeight = (maxDim / ratio).toInt()
+                    newWidth = maxDim.toInt().coerceAtLeast(1)
+                    newHeight = (maxDim / ratio).toInt().coerceAtLeast(1)
                 } else {
-                    newHeight = maxDim.toInt()
-                    newWidth = (maxDim * ratio).toInt()
+                    newHeight = maxDim.toInt().coerceAtLeast(1)
+                    newWidth = (maxDim * ratio).toInt().coerceAtLeast(1)
                 }
             }
 
             val scaledBitmap = Bitmap.createScaledBitmap(originalBitmap, newWidth, newHeight, true)
-            
+            if (scaledBitmap != originalBitmap) {
+                originalBitmap.recycle()
+            }
+
             // Compress to JPEG and ensure it stays under 30KB (Base64 < 40KB)
             var quality = 75
-            var outputStream = ByteArrayOutputStream()
+            val outputStream = ByteArrayOutputStream()
             scaledBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
-            
+
             val maxSizeBytes = 30 * 1024
-            while (outputStream.toByteArray().size > maxSizeBytes && quality > 30) {
+            while (outputStream.size() > maxSizeBytes && quality > 30) {
                 quality -= 10
                 outputStream.reset()
                 scaledBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
             }
 
             val byteArray = outputStream.toByteArray()
+            scaledBitmap.recycle()
 
             // Encode to Base64 without line breaks (clean for Firestore)
             Base64.encodeToString(byteArray, Base64.NO_WRAP)
 
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (e: Throwable) {
+            Log.w(TAG, "compressUriToBase64 failed: ${e.message}")
             null
         }
     }

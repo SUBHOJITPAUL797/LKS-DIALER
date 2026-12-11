@@ -40,7 +40,7 @@ class CallSignalingManager(
         activeCallListener = firestore.collection("calls").document(callId)
             .addSnapshotListener { snapshot, e ->
                 if (e != null || snapshot == null) return@addSnapshotListener
-                val rawCall = snapshot.toObject(CallDto::class.java)
+                val rawCall = runCatching { snapshot.toObject(CallDto::class.java) }.getOrNull()
                 if (rawCall != null) {
                     val call = if (rawCall.callId.isBlank()) rawCall.copy(callId = snapshot.id.ifBlank { callId }) else rawCall
                     onCallUpdate(call)
@@ -78,8 +78,8 @@ class CallSignalingManager(
                 if (snapshot == null) return@addSnapshotListener
                 for (change in snapshot.documentChanges) {
                     if (change.type == DocumentChange.Type.ADDED) {
-                        val dto = change.document.toObject(IceCandidateDto::class.java)
-                        onCandidateReceived(dto)
+                        val dto = runCatching { change.document.toObject(IceCandidateDto::class.java) }.getOrNull()
+                        if (dto != null) onCandidateReceived(dto)
                     }
                 }
             }

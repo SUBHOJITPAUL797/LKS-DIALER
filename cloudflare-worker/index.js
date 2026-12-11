@@ -265,7 +265,16 @@ async function handleTurnCredentials(env, corsHeaders) {
                 },
               ]);
               cachedCfTurnServers = cfIceServers;
-              cachedCfTurnExpiry = now + 7200;
+              // speed.cloudflare.com/turn-creds tokens expire in ~300s (encoded as g1<8-hex-epoch>).
+              // Never cache them for 2 hours or cellular CGNAT calls will receive expired TURN creds!
+              let safeExpiry = now + 150;
+              if (typeof speedData.username === "string" && speedData.username.startsWith("g1") && speedData.username.length >= 10) {
+                const parsedExp = parseInt(speedData.username.slice(2, 10), 16);
+                if (!Number.isNaN(parsedExp) && parsedExp > now + 90) {
+                  safeExpiry = Math.min(now + 180, parsedExp - 90);
+                }
+              }
+              cachedCfTurnExpiry = safeExpiry;
             }
           }
         } catch (speedErr) {
