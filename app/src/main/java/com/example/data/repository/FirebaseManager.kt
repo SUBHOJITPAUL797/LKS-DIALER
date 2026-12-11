@@ -189,17 +189,16 @@ class FirebaseManager private constructor(private val context: Context) {
                         (it.getString("phoneNumber") ?: it.id) == current.phoneNumber
                     }
                     val remoteInvalidatedToken = myDocSnap?.getString("invalidatedFcmToken") ?: ""
-                    val remoteInvalidatedAt = myDocSnap?.getLong("fcmTokenInvalidatedAt") ?: 0L
                     users.find { it.phoneNumber == current.phoneNumber }?.let { updated ->
                         val localFcm = prefs.getString("fcm_token", "") ?: current.fcmToken
-                        val isLocalTokenFlaggedInvalid = (remoteInvalidatedToken.isNotBlank() && remoteInvalidatedToken == localFcm) ||
-                            (updated.fcmToken.isBlank() && remoteInvalidatedAt > 0L)
+                        val isLocalTokenFlaggedInvalid =
+                            remoteInvalidatedToken.isNotBlank() && localFcm.isNotBlank() && remoteInvalidatedToken == localFcm
                         if (isLocalTokenFlaggedInvalid) {
-                            Log.w(TAG, "⚡ Detected UNREGISTERED FCM token flag on remote user doc — triggering forceRefreshFcmToken()")
+                            Log.w(TAG, "⚡ Detected UNREGISTERED FCM token flag matching local token — triggering forceRefreshFcmToken()")
                             forceRefreshFcmToken(reason = "remote_unregistered_flag")
                         } else if (updated.fcmToken.isBlank() && localFcm.isNotBlank()) {
-                            // Remote token was cleared without an invalidation flag — re-verify or refresh
-                            fetchAndUpdateFcmToken()
+                            // Remote token was cleared without flagging our current local token — re-upload local token
+                            updateFcmToken(localFcm)
                         }
                         val preservedFcm = if (updated.fcmToken.isNotBlank()) updated.fcmToken else localFcm
                         val localPublicKey = try {
@@ -1595,46 +1594,45 @@ class FirebaseManager private constructor(private val context: Context) {
         val phone = ContactsHelper.normalizePhoneNumber(rawPhone).ifBlank { rawPhone.trim() }
         if (phone.isBlank()) return
         val now = System.currentTimeMillis()
-        val cleanDigits = phone.replace(Regex("[^0-9]"), "")
-        val targetDocIds = listOfNotNull(
-            phone,
-            cleanDigits.takeIf { it.length >= 10 && it != phone }
-        ).distinct()
+        // Always update WebRtcEngine in-memory push token cache as well
+        for (variant in ContactsHelper.generateNumberVariations(phone)) {
+            if (variant.isNotBlank()) {
+                val existingWeb = com.example.webrtc.WebRtcEngine.pushTokenCache[variant]?.second ?: (current?.webToken ?: "")
+                com.example.webrtc.WebRtcEngine.pushTokenCache[variant] = Pair(token, existingWeb)
+            }
+        }
 
         if (_isFirebaseConfigured.value) {
             val db = FirebaseFirestore.getInstance()
             val tokenData = mapOf(
+                "phoneNumber" to phone,
                 "fcmToken" to token,
                 "invalidatedFcmToken" to "",
                 "lastSeen" to now
             )
-            for (docId in targetDocIds) {
-                db.collection("users")
-                    .document(docId)
-                    .set(tokenData, com.google.firebase.firestore.SetOptions.merge())
-                    .addOnSuccessListener {
-                        Log.d(TAG, "FCM token updated in Firestore for $docId")
+            db.collection("users")
+                .document(phone)
+                .set(tokenData, com.google.firebase.firestore.SetOptions.merge())
+                .addOnSuccessListener {
+                    Log.d(TAG, "FCM token updated in Firestore for $phone")
+                }
+                .addOnFailureListener { e ->
+                    Log.w(TAG, "Failed to update FCM token via gRPC for $phone (${e.message}), using HTTPS REST fallback")
+                    scope.launch {
+                        com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                            phoneNumber = phone,
+                            stringFields = mapOf("phoneNumber" to phone, "fcmToken" to token, "invalidatedFcmToken" to ""),
+                            longFields = mapOf("lastSeen" to now)
+                        )
                     }
-                    .addOnFailureListener { e ->
-                        Log.w(TAG, "Failed to update FCM token via gRPC for $docId (${e.message}), using HTTPS REST fallback")
-                        scope.launch {
-                            com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
-                                phoneNumber = docId,
-                                stringFields = mapOf("fcmToken" to token, "invalidatedFcmToken" to ""),
-                                longFields = mapOf("lastSeen" to now)
-                            )
-                        }
-                    }
-            }
+                }
         } else {
             scope.launch {
-                for (docId in targetDocIds) {
-                    com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
-                        phoneNumber = docId,
-                        stringFields = mapOf("fcmToken" to token, "invalidatedFcmToken" to ""),
-                        longFields = mapOf("lastSeen" to now)
-                    )
-                }
+                com.example.webrtc.CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                    phoneNumber = phone,
+                    stringFields = mapOf("phoneNumber" to phone, "fcmToken" to token, "invalidatedFcmToken" to ""),
+                    longFields = mapOf("lastSeen" to now)
+                )
             }
         }
     }
@@ -1649,7 +1647,7 @@ class FirebaseManager private constructor(private val context: Context) {
      */
     fun forceRefreshFcmToken(reason: String = "manual") {
         val now = System.currentTimeMillis()
-        if (now - lastForceFcmRefreshAtMs < 20_000L) return
+        if (now - lastForceFcmRefreshAtMs < 45_000L) return
         lastForceFcmRefreshAtMs = now
         try {
             val messaging = FirebaseMessaging.getInstance()
@@ -1678,22 +1676,14 @@ class FirebaseManager private constructor(private val context: Context) {
     fun fetchAndUpdateFcmToken() {
         if (_currentUser.value == null) return
         try {
-            val phone = _currentUser.value?.phoneNumber ?: prefs.getString("user_phone", null) ?: ""
+            val rawPhone = _currentUser.value?.phoneNumber ?: prefs.getString("user_phone", null) ?: ""
+            val phone = ContactsHelper.normalizePhoneNumber(rawPhone).ifBlank { rawPhone.trim() }
             val localToken = prefs.getString("fcm_token", "") ?: ""
-            val lastRotatedAt = prefs.getLong("fcm_token_rotated_at", 0L)
-            val now = System.currentTimeMillis()
-            // If this installation has never force-rotated its cached token (or it's older than 7 days),
-            // verify against Firestore whether a peer flagged it as UNREGISTERED, and proactively rotate if needed.
             if (phone.isNotBlank() && _isFirebaseConfigured.value) {
                 FirebaseFirestore.getInstance().collection("users").document(phone).get()
                     .addOnSuccessListener { doc ->
                         val invalidatedToken = doc.getString("invalidatedFcmToken") ?: ""
-                        val remoteToken = doc.getString("fcmToken") ?: ""
-                        val invalidatedAt = doc.getLong("fcmTokenInvalidatedAt") ?: 0L
-                        if ((invalidatedToken.isNotBlank() && invalidatedToken == localToken) ||
-                            (remoteToken.isBlank() && invalidatedAt > 0L) ||
-                            (lastRotatedAt == 0L && localToken.isNotBlank())
-                        ) {
+                        if (invalidatedToken.isNotBlank() && localToken.isNotBlank() && invalidatedToken == localToken) {
                             forceRefreshFcmToken(reason = "startup_unregistered_heal")
                         } else {
                             FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->

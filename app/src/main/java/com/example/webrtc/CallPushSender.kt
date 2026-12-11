@@ -49,14 +49,19 @@ internal class CallPushSender(
         .retryOnConnectionFailure(true)
         .build()
 
+    private val flaggedDeadTokens = ConcurrentHashMap.newKeySet<String>()
+
+    fun isTokenFlaggedDead(token: String?): Boolean =
+        !token.isNullOrBlank() && flaggedDeadTokens.contains(token)
+
     fun encodePushSdp(sdp: String?): String? {
         if (sdp.isNullOrBlank()) return null
-        if (sdp.length < 3400) return sdp
+        if (sdp.length < 300) return sdp
         return try {
             val bos = ByteArrayOutputStream()
             GZIPOutputStream(bos).use { it.write(sdp.toByteArray(Charsets.UTF_8)) }
             val encoded = "GZ:" + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
-            if (encoded.length < 3300) encoded else null
+            if (encoded.length < 2600) encoded else null
         } catch (_: Exception) {
             null
         }
@@ -110,13 +115,19 @@ internal class CallPushSender(
         fun sendPush(fcmToken: String, webToken: String) {
             scope.launch(Dispatchers.IO) {
                 try {
+                    var currentFcmToken = fcmToken
+                    var currentWebToken = webToken
                     val myUser = FirebaseManager.getInstance(context).currentUser.value
                     val myFcm = myUser?.fcmToken?.ifBlank { cachedMyFcmFallback } ?: cachedMyFcmFallback
                     val myWeb = myUser?.webToken ?: ""
 
+                    val sdpAlreadyBundlesCandidates =
+                        (offerSdp?.contains("a=candidate:") == true) ||
+                        (answerSdp?.contains("a=candidate:") == true)
+
                     val jsonObj = JSONObject().apply {
-                        put("token", fcmToken)
-                        put("webToken", webToken)
+                        put("token", currentFcmToken)
+                        put("webToken", currentWebToken)
                         put("callerName", callerName)
                         put("callerNumber", callerNumber)
                         put("callType", callType)
@@ -132,7 +143,7 @@ internal class CallPushSender(
                         put("callerWebToken", myWeb)
                         encodePushSdp(offerSdp)?.let { put("offerSdp", it) }
                         encodePushSdp(answerSdp)?.let { put("answerSdp", it) }
-                        if (!candidates.isNullOrBlank() && candidates.length < 1500) {
+                        if (!candidates.isNullOrBlank() && !sdpAlreadyBundlesCandidates && candidates.length < 1300) {
                             put("candidates", candidates)
                         }
                         if (!callerTuneTitle.isNullOrBlank()) {
@@ -149,9 +160,20 @@ internal class CallPushSender(
                             put("callerProfilePic", myPic)
                         }
                     }
-                    val json = jsonObj.toString()
+
+                    // Strict 3.2 KB FCM payload budget guard so FCM never rejects with 4096-byte INVALID_ARGUMENT
+                    if (jsonObj.toString().length > 3200 && jsonObj.has("candidates")) {
+                        jsonObj.remove("candidates")
+                    }
+                    if (jsonObj.toString().length > 3300 && jsonObj.has("callerProfilePic")) {
+                        jsonObj.remove("callerProfilePic")
+                    }
+                    if (jsonObj.toString().length > 3400) {
+                        jsonObj.remove("offerSdp")
+                        jsonObj.remove("answerSdp")
+                    }
+
                     val mediaType = "application/json; charset=utf-8".toMediaType()
-                    val body = json.toRequestBody(mediaType)
                     val criticalTypes = setOf("incoming_call", "call_offer", "call_ringing", "call_answered", "call_ended", "call_declined")
                     val maxAttempts = if (type in criticalTypes) 3 else 1
                     val retryDelays = longArrayOf(0L, 450L, 1100L)
@@ -166,6 +188,9 @@ internal class CallPushSender(
                             abortedByObsolescence = true
                             break
                         }
+                        jsonObj.put("token", currentFcmToken)
+                        jsonObj.put("webToken", currentWebToken)
+                        val body = jsonObj.toString().toRequestBody(mediaType)
                         val attemptStartMs = System.currentTimeMillis()
                         try {
                             val request = Request.Builder()
@@ -175,12 +200,13 @@ internal class CallPushSender(
                                 .post(body)
                                 .build()
 
+                            var shouldBreakRetryLoop = false
                             pushHttpClient.newCall(request).execute().use { response ->
                                 val elapsedMs = System.currentTimeMillis() - attemptStartMs
                                 val respBody = try { response.body?.string() ?: "" } catch (_: Exception) { "" }
                                 val outcome = parseWorkerPushResponse(response.code, respBody)
-                                val hasAndroidTarget = fcmToken.isNotBlank()
-                                val hasWebTarget = webToken.isNotBlank()
+                                val hasAndroidTarget = currentFcmToken.isNotBlank()
+                                val hasWebTarget = currentWebToken.isNotBlank()
                                 val targetSatisfied = outcome.httpOk && (
                                     (hasAndroidTarget && outcome.androidDelivered) ||
                                     (!hasAndroidTarget && hasWebTarget && outcome.webDelivered) ||
@@ -230,33 +256,52 @@ internal class CallPushSender(
                                         ),
                                         autoUploadToCloud = false
                                     )
+                                    val isPayloadTooLarge = outcome.androidErrorStatus.equals("INVALID_ARGUMENT", ignoreCase = true) ||
+                                        outcome.androidErrorCode.equals("INVALID_ARGUMENT", ignoreCase = true) ||
+                                        (outcome.androidErrorMsg?.contains("too large", ignoreCase = true) == true)
+                                    if (isPayloadTooLarge) {
+                                        Log.w("WebRtcEngine", "⚡ Push payload hit FCM 4KB limit for $callId — stripping SDP/candidates and retrying lean wake-up push")
+                                        jsonObj.remove("candidates")
+                                        jsonObj.remove("offerSdp")
+                                        jsonObj.remove("answerSdp")
+                                        jsonObj.remove("callerProfilePic")
+                                    }
                                     if (outcome.shouldEvictToken) {
-                                        Log.w("WebRtcEngine", "Push token stale/unregistered for $calleeNumber; evicting cache and signaling peer to self-heal FCM token")
+                                        val deadToken = currentFcmToken
+                                        Log.w("WebRtcEngine", "Push token stale/unregistered for $calleeNumber; evicting cache and checking Firestore for rotated token")
                                         for (v in distinctVariations) pushTokenCache.remove(v)
-                                        if (fcmToken.isNotBlank()) {
-                                            val invalidationPayload = mapOf(
-                                                "fcmToken" to "",
-                                                "invalidatedFcmToken" to fcmToken,
-                                                "fcmTokenInvalidatedAt" to System.currentTimeMillis()
-                                            )
-                                            for (variant in distinctVariations.take(3)) {
-                                                if (variant.isNotBlank()) {
-                                                    try {
-                                                        firestore.collection("users").document(variant)
-                                                            .update(invalidationPayload)
-                                                    } catch (_: Exception) {}
+                                        val canonicalPhone = ContactsHelper.normalizePhoneNumber(calleeNumber).ifBlank { calleeNumber.trim() }
+                                        val (_, remoteUser) = CallFirestoreRestClient.fetchUserTokensViaRestSuspend(canonicalPhone)
+                                        val freshRemoteToken = remoteUser?.fcmToken?.takeIf {
+                                            it.isNotBlank() && it != deadToken && !flaggedDeadTokens.contains(it)
+                                        }
+                                        if (freshRemoteToken != null) {
+                                            Log.i("WebRtcEngine", "⚡ Found freshly rotated FCM token on Firestore for $canonicalPhone — retrying push immediately with new token")
+                                            currentFcmToken = freshRemoteToken
+                                            if (remoteUser.webToken.isNotBlank()) currentWebToken = remoteUser.webToken
+                                            cacheTokens(currentFcmToken, currentWebToken)
+                                        } else {
+                                            if (deadToken.isNotBlank() && flaggedDeadTokens.add(deadToken)) {
+                                                // Only flag invalidatedFcmToken on canonical E.164 user doc if remote still holds deadToken; never wipe fcmToken to "" or touch bare-digit non-existent docs
+                                                if (remoteUser == null || remoteUser.fcmToken == deadToken) {
+                                                    CallFirestoreRestClient.patchUserFieldsViaRestSuspend(
+                                                        phoneNumber = canonicalPhone,
+                                                        stringFields = mapOf("invalidatedFcmToken" to deadToken),
+                                                        longFields = mapOf("fcmTokenInvalidatedAt" to System.currentTimeMillis())
+                                                    )
                                                 }
+                                                LksLogger.selfHealEvent(
+                                                    subsystem = "FCM_PUSH",
+                                                    actionName = "PEER_UNREGISTERED_TOKEN_FLAGGED",
+                                                    details = mapOf("callee" to canonicalPhone, "type" to type)
+                                                )
                                             }
-                                            LksLogger.selfHealEvent(
-                                                subsystem = "FCM_PUSH",
-                                                actionName = "PEER_UNREGISTERED_TOKEN_FLAGGED",
-                                                details = mapOf("callee" to calleeNumber, "type" to type)
-                                            )
+                                            shouldBreakRetryLoop = true
                                         }
                                     }
                                 }
                             }
-                            if (delivered) break
+                            if (delivered || shouldBreakRetryLoop) break
                         } catch (uhe: UnknownHostException) {
                             sawHostUnreachable = true
                             val elapsedMs = System.currentTimeMillis() - attemptStartMs
@@ -277,31 +322,37 @@ internal class CallPushSender(
             }
         }
 
-        // 0. Fast path: If caller passed explicit tokens directly (0ms)
-        if (!explicitFcmToken.isNullOrBlank() || !explicitWebToken.isNullOrBlank()) {
-            val fcm = explicitFcmToken ?: ""
-            val web = explicitWebToken ?: ""
-            cacheTokens(fcm, web)
-            sendPush(fcm, web)
-            return
-        }
-
-        // 1. Check local in-memory pushTokenCache first (0ms)
+        // 0. Check local in-memory pushTokenCache first (0ms, updated immediately when peer pushes arrive)
         for (variant in distinctVariations) {
             val cached = pushTokenCache[variant]
-            if (cached != null && (cached.first.isNotBlank() || cached.second.isNotBlank())) {
-                Log.d("WebRtcEngine", "Push token found in pushTokenCache for $calleeNumber")
-                sendPush(cached.first, cached.second)
-                return
+            if (cached != null) {
+                val liveFcm = cached.first.takeIf { it.isNotBlank() && !flaggedDeadTokens.contains(it) } ?: ""
+                val liveWeb = cached.second
+                if (liveFcm.isNotBlank() || liveWeb.isNotBlank()) {
+                    Log.d("WebRtcEngine", "Push token found in pushTokenCache for $calleeNumber")
+                    sendPush(liveFcm, liveWeb)
+                    return
+                }
             }
+        }
+
+        // 1. Fast path: If caller passed explicit non-dead tokens directly (0ms)
+        val cleanExplicitFcm = explicitFcmToken?.takeIf { it.isNotBlank() && !flaggedDeadTokens.contains(it) } ?: ""
+        val cleanExplicitWeb = explicitWebToken ?: ""
+        if (cleanExplicitFcm.isNotBlank() || cleanExplicitWeb.isNotBlank()) {
+            cacheTokens(cleanExplicitFcm, cleanExplicitWeb)
+            sendPush(cleanExplicitFcm, cleanExplicitWeb)
+            return
         }
 
         // 2. Check in-memory registered users in FirebaseManager (0ms)
         val inMemoryUser = FirebaseManager.getInstance(context).lookupUserByNumber(calleeNumber)
-        if (inMemoryUser != null && (inMemoryUser.fcmToken.isNotBlank() || inMemoryUser.webToken.isNotBlank())) {
+        val inMemFcm = inMemoryUser?.fcmToken?.takeIf { it.isNotBlank() && !flaggedDeadTokens.contains(it) } ?: ""
+        val inMemWeb = inMemoryUser?.webToken ?: ""
+        if (inMemFcm.isNotBlank() || inMemWeb.isNotBlank()) {
             Log.d("WebRtcEngine", "Push token found in FirebaseManager cache for $calleeNumber")
-            cacheTokens(inMemoryUser.fcmToken, inMemoryUser.webToken)
-            sendPush(inMemoryUser.fcmToken, inMemoryUser.webToken)
+            cacheTokens(inMemFcm, inMemWeb)
+            sendPush(inMemFcm, inMemWeb)
             return
         }
 
@@ -310,7 +361,7 @@ internal class CallPushSender(
             if (index >= distinctVariations.size) return
             val docId = distinctVariations[index]
             firestore.collection("users").document(docId).get().addOnSuccessListener { doc ->
-                val fcmToken = doc.getString("fcmToken") ?: ""
+                val fcmToken = (doc.getString("fcmToken") ?: "").takeIf { !flaggedDeadTokens.contains(it) } ?: ""
                 val webToken = doc.getString("webToken") ?: ""
                 if (fcmToken.isNotEmpty() || webToken.isNotEmpty()) {
                     cacheTokens(fcmToken, webToken)

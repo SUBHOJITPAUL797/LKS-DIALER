@@ -191,14 +191,34 @@ internal class CallFirestoreRestClient(
             )
         }
 
+        private val CALL_SIGNALING_FIELDS = listOf(
+            "callId", "callerNumber", "calleeNumber", "callerName", "calleeName",
+            "callType", "status", "createdAt", "endedAt", "offerSdp", "preAnswerSdp",
+            "answerSdp", "videoUpgradeStatus", "videoUpgradeRequestedBy", "isOnHold",
+            "onHold", "heldBy", "callerMuted", "calleeMuted", "callerCameraOn",
+            "calleeCameraOn", "callerCandidates", "calleeCandidates", "callerTuneTitle",
+            "callerTuneUrl", "callerTuneStartMs", "callerTuneEndMs", "callerFcmToken",
+            "callerWebToken", "calleeFcmToken", "calleeWebToken", "reason", "iceRestartRequested"
+        )
+
+        internal val CALL_DOC_MASK_QUERY: String = CALL_SIGNALING_FIELDS.joinToString("&") {
+            "mask.fieldPaths=$it"
+        }
+
         internal fun buildIncomingCallRunQueryBody(calleeVariations: List<String>): String {
             val cleanVars = calleeVariations.filter { it.isNotBlank() }.distinct().take(10)
             val inValues = JSONArray().apply {
                 cleanVars.forEach { put(JSONObject().put("stringValue", it)) }
             }
+            val selectFields = JSONArray().apply {
+                CALL_SIGNALING_FIELDS.forEach { fieldName ->
+                    put(JSONObject().put("fieldPath", fieldName))
+                }
+            }
             val query = JSONObject().put(
                 "structuredQuery",
                 JSONObject()
+                    .put("select", JSONObject().put("fields", selectFields))
                     .put("from", JSONArray().put(JSONObject().put("collectionId", "calls")))
                     .put(
                         "where",
@@ -210,6 +230,7 @@ internal class CallFirestoreRestClient(
                                 .put("value", JSONObject().put("arrayValue", JSONObject().put("values", inValues)))
                         )
                     )
+                    .put("limit", 20)
             )
             return query.toString()
         }
@@ -277,7 +298,9 @@ internal class CallFirestoreRestClient(
                 callerTuneAudioBase64 = str("callerTuneAudioBase64"),
                 callerTuneSource = str("callerTuneSource").ifBlank { "DEFAULT" },
                 callerTuneStartMs = num("callerTuneStartMs"),
-                callerTuneEndMs = num("callerTuneEndMs")
+                callerTuneEndMs = num("callerTuneEndMs"),
+                invalidatedFcmToken = str("invalidatedFcmToken"),
+                fcmTokenInvalidatedAt = num("fcmTokenInvalidatedAt")
             )
         }
 
@@ -334,6 +357,18 @@ internal class CallFirestoreRestClient(
         }
 
         internal suspend fun fetchUserDocViaRestSuspend(phoneNumber: String): Pair<Int, UserDto?> =
+            fetchUserDocViaRestWithMaskSuspend(phoneNumber, fieldMask = null)
+
+        internal suspend fun fetchUserTokensViaRestSuspend(phoneNumber: String): Pair<Int, UserDto?> =
+            fetchUserDocViaRestWithMaskSuspend(
+                phoneNumber = phoneNumber,
+                fieldMask = listOf("phoneNumber", "fcmToken", "webToken", "invalidatedFcmToken")
+            )
+
+        private suspend fun fetchUserDocViaRestWithMaskSuspend(
+            phoneNumber: String,
+            fieldMask: List<String>?
+        ): Pair<Int, UserDto?> =
             suspendCancellableCoroutine { cont ->
                 val clean = phoneNumber.trim()
                 if (clean.isBlank()) {
@@ -341,7 +376,10 @@ internal class CallFirestoreRestClient(
                     return@suspendCancellableCoroutine
                 }
                 val encodedId = URLEncoder.encode(clean, "UTF-8")
-                val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/users/$encodedId"
+                val maskSuffix = if (!fieldMask.isNullOrEmpty()) {
+                    "?" + fieldMask.joinToString("&") { "mask.fieldPaths=$it" }
+                } else ""
+                val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/users/$encodedId$maskSuffix"
                 val req = Request.Builder().url(url).get().build()
                 val call = sharedUserRestHttpClient.newCall(req)
                 cont.invokeOnCancellation {
@@ -511,7 +549,7 @@ internal class CallFirestoreRestClient(
 
     fun fetchCallDocViaRest(callId: String): CallDto? {
         return try {
-            val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId"
+            val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId?$CALL_DOC_MASK_QUERY"
             val req = Request.Builder().url(url).get().build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
@@ -525,7 +563,7 @@ internal class CallFirestoreRestClient(
 
     suspend fun fetchCallDocViaRestSuspend(callId: String): CallDto? =
         suspendCancellableCoroutine { cont ->
-            val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId"
+            val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId?$CALL_DOC_MASK_QUERY"
             val req = Request.Builder().url(url).get().build()
             val call = httpClient.newCall(req)
             val startMs = System.currentTimeMillis()
@@ -599,8 +637,11 @@ internal class CallFirestoreRestClient(
         val isTerminalStatusPatch = statusVal == CallStatus.ENDED.name ||
             statusVal == CallStatus.DECLINED.name ||
             statusVal == CallStatus.MISSED.name
+        val isHighPrioritySignalingPatch = statusVal == CallStatus.ANSWERED.name ||
+            stringFields.containsKey("answerSdp") ||
+            stringFields.containsKey("offerSdp")
         val mutexToUse = when {
-            isTerminalStatusPatch -> null
+            isTerminalStatusPatch || isHighPrioritySignalingPatch -> null
             isCandidateOnlyPatch -> candidatePatchMutex
             else -> priorityPatchMutex
         }
@@ -642,7 +683,7 @@ internal class CallFirestoreRestClient(
                 val maskQuery = allKeys.joinToString("&") { "updateMask.fieldPaths=${URLEncoder.encode(it, "UTF-8")}" }
                 val url = "https://firestore.googleapis.com/v1/projects/lks-dialer/databases/(default)/documents/calls/$callId?$maskQuery"
                 val bodyJson = JSONObject().put("fields", fieldsObj).toString()
-                val maxAttempts = if (isTerminalStatusPatch) 2 else 1
+                val maxAttempts = if (isTerminalStatusPatch || isHighPrioritySignalingPatch) 2 else 1
                 var attempt = 0
                 while (attempt < maxAttempts) {
                     attempt++

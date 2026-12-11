@@ -29,7 +29,9 @@ data class UserDto(
     val callerTuneAudioBase64: String = "",
     val callerTuneSource: String = "DEFAULT",
     val callerTuneStartMs: Long = 0L,
-    val callerTuneEndMs: Long = 0L
+    val callerTuneEndMs: Long = 0L,
+    val invalidatedFcmToken: String = "",
+    val fcmTokenInvalidatedAt: Long = 0L
 )
 
 enum class CallType {
@@ -338,6 +340,11 @@ object CallIdentitySanitizer {
             callerWebToken = incoming.callerWebToken.ifBlank { existing.callerWebToken },
             calleeFcmToken = incoming.calleeFcmToken.ifBlank { existing.calleeFcmToken },
             calleeWebToken = incoming.calleeWebToken.ifBlank { existing.calleeWebToken },
+            callerTuneTitle = incoming.callerTuneTitle?.takeIf { it.isNotBlank() } ?: existing.callerTuneTitle,
+            callerTuneAudioBase64 = incoming.callerTuneAudioBase64?.takeIf { it.isNotBlank() } ?: existing.callerTuneAudioBase64,
+            callerTuneUrl = incoming.callerTuneUrl?.takeIf { it.isNotBlank() } ?: existing.callerTuneUrl,
+            callerTuneStartMs = if (incoming.callerTuneStartMs > 0L) incoming.callerTuneStartMs else existing.callerTuneStartMs,
+            callerTuneEndMs = if (incoming.callerTuneEndMs > 0L) incoming.callerTuneEndMs else existing.callerTuneEndMs,
             callerCandidates = incoming.callerCandidates.ifEmpty { existing.callerCandidates },
             calleeCandidates = incoming.calleeCandidates.ifEmpty { existing.calleeCandidates }
         )

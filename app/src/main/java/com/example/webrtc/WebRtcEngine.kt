@@ -320,8 +320,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         val web = callerWebToken?.trim() ?: ""
 
         if (cleanNum.isNotBlank() && (fcm.isNotBlank() || web.isNotBlank())) {
-            val pair = Pair(fcm, web)
-            com.example.util.ContactsHelper.generateNumberVariations(cleanNum).forEach { pushTokenCache[it] = pair }
+            cachePeerTokensIfLive(cleanNum, fcm, web, overwriteExisting = true)
         }
 
         val existing = incomingCallerMetaCache[callId]
@@ -2560,6 +2559,7 @@ class WebRtcEngine private constructor(private val context: Context) {
     private fun triggerSeamlessIceRestart(callId: String, isCaller: Boolean) {
         val activeCall = _state.value.activeCall ?: return
         if (activeCall.callId != callId || isCallTerminated(callId)) return
+        if (_state.value.callStatus != CallStatus.ANSWERED) return
         val now = System.currentTimeMillis()
         if (now - lastIceRestartTriggerMs < 1500L) return
         lastIceRestartTriggerMs = now
@@ -3330,16 +3330,23 @@ class WebRtcEngine private constructor(private val context: Context) {
             }
     }
 
+    private val isPollingIncomingRest = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private fun pollPendingIncomingCallsViaRest(phoneNumber: String) {
         if (phoneNumber.isBlank()) return
         val distinctVariations = com.example.util.ContactsHelper.generateNumberVariations(phoneNumber)
         if (distinctVariations.isEmpty()) return
+        if (!isPollingIncomingRest.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
-            val restCalls = restClient.queryPendingIncomingCallsViaRest(distinctVariations)
-            if (restCalls.isEmpty()) return@launch
-            val statusMap = restCalls.associate { it.callId to it.status.name }
-            withContext(Dispatchers.Main) {
-                handleIncomingCallsList(restCalls, phoneNumber, statusMap)
+            try {
+                val restCalls = restClient.queryPendingIncomingCallsViaRest(distinctVariations)
+                if (restCalls.isEmpty()) return@launch
+                val statusMap = restCalls.associate { it.callId to it.status.name }
+                withContext(Dispatchers.Main) {
+                    handleIncomingCallsList(restCalls, phoneNumber, statusMap)
+                }
+            } finally {
+                isPollingIncomingRest.set(false)
             }
         }
     }
@@ -3363,9 +3370,12 @@ class WebRtcEngine private constructor(private val context: Context) {
         val cleanDigits = phoneNumber.replace(Regex("[^0-9]"), "")
         val now = System.currentTimeMillis()
 
-                // Auto-cleanup finished calls (>5 minutes old) from Firestore to keep DB lean & fast
+                // Auto-cleanup finished calls (>30s old) and abandoned zombie calls (>1h old) from Firestore to keep DB lean & fast
                 for (call in activeCalls) {
-                    if ((call.status == CallStatus.ENDED || call.status == CallStatus.DECLINED || call.status == CallStatus.MISSED) && (now - call.createdAt > 300_000L)) {
+                    val ageMs = now - call.createdAt
+                    val isFinishedAndOld = (call.status == CallStatus.ENDED || call.status == CallStatus.DECLINED || call.status == CallStatus.MISSED) && (ageMs > 30_000L)
+                    val isAbandonedZombie = call.createdAt > 0L && ageMs > 3_600_000L && _state.value.activeCall?.callId != call.callId
+                    if (isFinishedAndOld || isAbandonedZombie) {
                         deleteCallAndCandidates(call.callId)
                     }
                 }
@@ -3504,10 +3514,6 @@ class WebRtcEngine private constructor(private val context: Context) {
                         if (myTune.isConfigured) {
                             ringUpdates["callerTuneTitle"] = myTune.title
                             restRingStrings["callerTuneTitle"] = myTune.title
-                            if (myTune.audioBase64.isNotBlank()) {
-                                ringUpdates["callerTuneAudioBase64"] = myTune.audioBase64
-                                restRingStrings["callerTuneAudioBase64"] = myTune.audioBase64
-                            }
                             if (myTune.audioUrl.isNotBlank()) {
                                 ringUpdates["callerTuneUrl"] = myTune.audioUrl
                                 restRingStrings["callerTuneUrl"] = myTune.audioUrl
@@ -4044,6 +4050,29 @@ class WebRtcEngine private constructor(private val context: Context) {
      * a high-priority `call_ringing` FCM push ack to the Caller so the Caller transitions to
      * "Ringing..." in <300ms regardless of whether the call was received via FCM or Firestore listener.
      */
+    private val ringingAckedCallIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    private fun cachePeerTokensIfLive(
+        phoneNumber: String,
+        fcmToken: String,
+        webToken: String,
+        overwriteExisting: Boolean
+    ) {
+        if (phoneNumber.isBlank()) return
+        val liveFcm = fcmToken.trim().takeIf { it.isNotBlank() && !pushSender.isTokenFlaggedDead(it) } ?: ""
+        val liveWeb = webToken.trim()
+        if (liveFcm.isBlank() && liveWeb.isBlank()) return
+        val variations = com.example.util.ContactsHelper.generateNumberVariations(phoneNumber)
+        if (!overwriteExisting) {
+            val existing = variations.firstNotNullOfOrNull { pushTokenCache[it] }
+            if (existing != null && existing.first.isNotBlank() && !pushSender.isTokenFlaggedDead(existing.first)) {
+                return
+            }
+        }
+        val pair = Pair(liveFcm, liveWeb)
+        variations.forEach { if (it.isNotBlank()) pushTokenCache[it] = pair }
+    }
+
     fun acknowledgeIncomingCallRingingImmediately(
         callId: String,
         callerNumber: String,
@@ -4052,6 +4081,8 @@ class WebRtcEngine private constructor(private val context: Context) {
         callerWebToken: String? = null
     ) {
         if (callId.isBlank() || isCallTerminated(callId) || isCallAnsweredOrFinished(callId)) return
+        if (ringingAckedCallIds.size > 100) ringingAckedCallIds.clear()
+        if (!ringingAckedCallIds.add(callId)) return
         val myTune = com.example.services.CallMessagingService.resolveMyTune(context)
         val restRingStrings = mutableMapOf("status" to CallStatus.RINGING.name)
         val restRingLongs = mutableMapOf<String, Long>()
@@ -4067,10 +4098,6 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (myTune.isConfigured) {
             ringUpdates["callerTuneTitle"] = myTune.title
             restRingStrings["callerTuneTitle"] = myTune.title
-            if (myTune.audioBase64.isNotBlank()) {
-                ringUpdates["callerTuneAudioBase64"] = myTune.audioBase64
-                restRingStrings["callerTuneAudioBase64"] = myTune.audioBase64
-            }
             if (myTune.audioUrl.isNotBlank()) {
                 ringUpdates["callerTuneUrl"] = myTune.audioUrl
                 restRingStrings["callerTuneUrl"] = myTune.audioUrl
@@ -4971,10 +4998,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                 val call = rawCall?.let { if (it.callId.isBlank()) it.copy(callId = snapshot.id.ifBlank { callId }) else it }
                 if (call != null) {
                     if (call.callerNumber.isNotBlank() && (call.callerFcmToken.isNotBlank() || call.callerWebToken.isNotBlank())) {
-                        pushTokenCache[call.callerNumber] = Pair(call.callerFcmToken, call.callerWebToken)
+                        cachePeerTokensIfLive(call.callerNumber, call.callerFcmToken, call.callerWebToken, overwriteExisting = false)
                     }
                     if (call.calleeNumber.isNotBlank() && (call.calleeFcmToken.isNotBlank() || call.calleeWebToken.isNotBlank())) {
-                        pushTokenCache[call.calleeNumber] = Pair(call.calleeFcmToken, call.calleeWebToken)
+                        cachePeerTokensIfLive(call.calleeNumber, call.calleeFcmToken, call.calleeWebToken, overwriteExisting = false)
                     }
                     handleCallDocumentUpdate(call, snapshot, isCaller)
                 }
@@ -5025,10 +5052,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
                     if (serverCall != null) {
                         if (serverCall.callerNumber.isNotBlank() && (serverCall.callerFcmToken.isNotBlank() || serverCall.callerWebToken.isNotBlank())) {
-                            pushTokenCache[serverCall.callerNumber] = Pair(serverCall.callerFcmToken, serverCall.callerWebToken)
+                            cachePeerTokensIfLive(serverCall.callerNumber, serverCall.callerFcmToken, serverCall.callerWebToken, overwriteExisting = false)
                         }
                         if (serverCall.calleeNumber.isNotBlank() && (serverCall.calleeFcmToken.isNotBlank() || serverCall.calleeWebToken.isNotBlank())) {
-                            pushTokenCache[serverCall.calleeNumber] = Pair(serverCall.calleeFcmToken, serverCall.calleeWebToken)
+                            cachePeerTokensIfLive(serverCall.calleeNumber, serverCall.calleeFcmToken, serverCall.calleeWebToken, overwriteExisting = false)
                         }
                         val sStatus = serverCall.status
                         withContext(Dispatchers.Main) {
@@ -5137,7 +5164,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                     if (!call.callerTuneTitle.isNullOrBlank()) {
                         if (_state.value.activeCallerTuneTitle != call.callerTuneTitle) {
                             _state.value = _state.value.copy(activeCallerTuneTitle = call.callerTuneTitle)
-                            com.example.util.CallSoundEffectsManager.startCallerTune(context, call.callerTuneAudioBase64, call.callerTuneUrl, call.callerTuneTitle, call.callerTuneStartMs)
+                            val cachedTuneAudio = call.callerTuneAudioBase64?.takeIf { it.isNotBlank() }
+                                ?: FirebaseManager.getInstance(context).lookupUserByNumber(call.calleeNumber)?.callerTuneAudioBase64
+                            com.example.util.CallSoundEffectsManager.startCallerTune(context, cachedTuneAudio, call.callerTuneUrl, call.callerTuneTitle, call.callerTuneStartMs)
                         } else {
                             com.example.util.CallSoundEffectsManager.onCallRinging(context)
                         }
@@ -5146,12 +5175,15 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
                 } else if (_state.value.callStatus == CallStatus.RINGING &&
                     _state.value.activeCallerTuneTitle.isNullOrBlank() &&
-                    !call.callerTuneTitle.isNullOrBlank() &&
-                    (!call.callerTuneAudioBase64.isNullOrBlank() || !call.callerTuneUrl.isNullOrBlank())
+                    !call.callerTuneTitle.isNullOrBlank()
                 ) {
-                    // Late-arriving caller tune metadata (when push ack lacked tune details): switch from beep to tune
-                    _state.value = _state.value.copy(activeCallerTuneTitle = call.callerTuneTitle)
-                    com.example.util.CallSoundEffectsManager.startCallerTune(context, call.callerTuneAudioBase64, call.callerTuneUrl, call.callerTuneTitle, call.callerTuneStartMs)
+                    val cachedTuneAudio = call.callerTuneAudioBase64?.takeIf { it.isNotBlank() }
+                        ?: FirebaseManager.getInstance(context).lookupUserByNumber(call.calleeNumber)?.callerTuneAudioBase64
+                    if (!cachedTuneAudio.isNullOrBlank() || !call.callerTuneUrl.isNullOrBlank()) {
+                        // Late-arriving caller tune metadata (when push ack lacked tune details): switch from beep to tune
+                        _state.value = _state.value.copy(activeCallerTuneTitle = call.callerTuneTitle)
+                        com.example.util.CallSoundEffectsManager.startCallerTune(context, cachedTuneAudio, call.callerTuneUrl, call.callerTuneTitle, call.callerTuneStartMs)
+                    }
                 }
             }
 

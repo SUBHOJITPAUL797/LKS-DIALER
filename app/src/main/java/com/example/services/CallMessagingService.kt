@@ -704,34 +704,6 @@ class CallMessagingService : FirebaseMessagingService() {
                     } catch (e: Exception) {
                         Log.w("FCM", "acknowledgeIncomingCallRingingImmediately error: ${e.message}")
                     }
-                    try {
-                        val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                        val docRef = db.collection("calls").document(callId)
-                        val myPhoneForDoc = com.example.data.model.CallIdentitySanitizer.cleanNumber(
-                            fbMgrIncoming.currentUser.value?.phoneNumber
-                        )
-                        val ringUpdates = mutableMapOf<String, Any>("status" to "RINGING")
-                        if (rawCallerNumber.isNotBlank()) ringUpdates["callerNumber"] = rawCallerNumber
-                        if (!com.example.data.model.CallIdentitySanitizer.isPlaceholderName(callerName)) ringUpdates["callerName"] = callerName
-                        if (myPhoneForDoc.isNotBlank()) ringUpdates["calleeNumber"] = myPhoneForDoc
-                        if (myTune.isConfigured) {
-                            ringUpdates["callerTuneTitle"] = myTune.title
-                            if (myTune.audioBase64.isNotBlank()) ringUpdates["callerTuneAudioBase64"] = myTune.audioBase64
-                            if (myTune.audioUrl.isNotBlank()) ringUpdates["callerTuneUrl"] = myTune.audioUrl
-                            ringUpdates["callerTuneStartMs"] = myTune.startMs
-                            ringUpdates["callerTuneEndMs"] = myTune.endMs
-                            Log.i("FCM", "📻 Attaching caller tune '${myTune.title}' (start=${myTune.startMs}ms) to RINGING update (early)")
-                        }
-                        docRef.update(ringUpdates)
-                            .addOnSuccessListener {
-                                Log.i("FCM", "✅ Call status updated to RINGING in Firestore for callId=$callId")
-                            }
-                            .addOnFailureListener { err ->
-                                Log.w("FCM", "RINGING update failed for $callId (${err.message}) — verifying live call status instead of resurrecting deleted doc")
-                            }
-                    } catch (e: Exception) {
-                        Log.w("FCM", "Failed to update call status to RINGING: ${e.message}")
-                    }
                 }
 
                 // Live Ghost-Call Guard: Concurrently verify with Firestore REST/Server that the call has not already
