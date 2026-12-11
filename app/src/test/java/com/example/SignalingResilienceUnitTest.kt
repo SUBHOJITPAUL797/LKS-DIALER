@@ -263,7 +263,7 @@ class SignalingResilienceUnitTest {
     }
 
     @Test
-    fun iceTurnConfigManager_normalizesBloatedCloudflareTurnPortsToThreeCoreTransports() {
+    fun iceTurnConfigManager_normalizesBloatedCloudflareTurnPortsToFourCoreTransports() {
         val workerJsonWith6Ports = """
             {
               "iceServers": [
@@ -292,7 +292,8 @@ class SignalingResilienceUnitTest {
             listOf(
                 "turn:turn.cloudflare.com:3478?transport=udp",
                 "turn:turn.cloudflare.com:3478?transport=tcp",
-                "turns:turn.cloudflare.com:443?transport=tcp"
+                "turns:turn.cloudflare.com:443?transport=tcp",
+                "turns:turn.cloudflare.com:5349?transport=tcp"
             ),
             turnOnlyUrls
         )
@@ -521,7 +522,8 @@ class SignalingResilienceUnitTest {
             listOf(
                 "turn:turn.cloudflare.com:3478?transport=udp",
                 "turn:turn.cloudflare.com:3478?transport=tcp",
-                "turns:turn.cloudflare.com:443?transport=tcp"
+                "turns:turn.cloudflare.com:443?transport=tcp",
+                "turns:turn.cloudflare.com:5349?transport=tcp"
             ),
             cfTurnUrls
         )
