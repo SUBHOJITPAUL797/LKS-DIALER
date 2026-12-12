@@ -125,49 +125,45 @@ jobs:
           node-version: "20"
 
       - name: Deploy Cloudflare Worker
-        if: steps.changes.outputs.worker == 'true' && secrets.CLOUDFLARE_API_TOKEN != ''
+        if: steps.changes.outputs.worker == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::notice::cloudflare-worker changed, but CLOUDFLARE_API_TOKEN secret is not configured — skipping Cloudflare Worker deploy."
+            exit 0
+          fi
           cd cloudflare-worker
           npx --yes wrangler deploy
 
       - name: Build & Deploy Web App to Cloudflare Pages
-        if: steps.changes.outputs.web == 'true' && secrets.CLOUDFLARE_API_TOKEN != ''
+        if: steps.changes.outputs.web == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::notice::lks-dialer-web changed, but CLOUDFLARE_API_TOKEN secret is not configured — skipping Cloudflare Pages deploy."
+            exit 0
+          fi
           cd lks-dialer-web
           npm ci
           npm run build
           npx --yes wrangler pages deploy dist --project-name lksdialerweb --commit-dirty=true
 
       - name: Deploy Firestore Rules
-        if: steps.changes.outputs.firestore == 'true' && secrets.FIREBASE_SERVICE_ACCOUNT != ''
+        if: steps.changes.outputs.firestore == 'true'
         env:
           FIREBASE_SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
+          if [ -z "$FIREBASE_SA" ]; then
+            echo "::notice::firestore.rules changed, but FIREBASE_SERVICE_ACCOUNT secret is not configured — skipping Firestore rules deploy."
+            exit 0
+          fi
           printf '%s' "$FIREBASE_SA" > "$RUNNER_TEMP/firebase-sa.json"
           export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/firebase-sa.json"
           npx --yes firebase-tools deploy --only firestore:rules --project lks-dialer --non-interactive
-
-      - name: Infra deploy summary note
-        if: always()
-        env:
-          HAS_CF: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
-          HAS_FB: ${{ secrets.FIREBASE_SERVICE_ACCOUNT != '' }}
-        run: |
-          echo "worker=${{ steps.changes.outputs.worker }} web=${{ steps.changes.outputs.web }} firestore=${{ steps.changes.outputs.firestore }}"
-          if [ "${{ steps.changes.outputs.worker }}" = "true" ] || [ "${{ steps.changes.outputs.web }}" = "true" ]; then
-            if [ "$HAS_CF" != "true" ]; then
-              echo "::notice::Cloudflare files changed, but CLOUDFLARE_API_TOKEN secret is not set — skipping Cloudflare auto-deploy."
-            fi
-          fi
-          if [ "${{ steps.changes.outputs.firestore }}" = "true" ] && [ "$HAS_FB" != "true" ]; then
-            echo "::notice::firestore.rules changed, but FIREBASE_SERVICE_ACCOUNT secret is not set — skipping Firebase rules auto-deploy."
-          fi
 
   build-and-release:
     name: Build Signed Release APK & Publish
