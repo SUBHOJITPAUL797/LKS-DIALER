@@ -1,0 +1,207 @@
+Run ./gradlew testDebugUnitTest --no-daemon
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.3.1/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+Calculating task graph as no cached configuration is available for tasks: testDebugUnitTest
+> Task :app:preBuild UP-TO-DATE
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest FROM-CACHE
+> Task :app:processDebugGoogleServices FROM-CACHE
+> Task :app:generateDebugResValues FROM-CACHE
+> Task :app:generateDebugBuildConfig
+> Task :app:generateDebugResources FROM-CACHE
+> Task :app:processDebugNavigationResources FROM-CACHE
+> Task :app:mapDebugSourceSetPaths
+> Task :app:compileDebugNavigationResources FROM-CACHE
+> Task :app:createDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksDebug FROM-CACHE
+> Task :app:checkDebugAarMetadata
+> Task :app:javaPreCompileDebug FROM-CACHE
+> Task :app:packageDebugResources FROM-CACHE
+> Task :app:mergeDebugResources FROM-CACHE
+> Task :app:parseDebugLocalResources FROM-CACHE
+> Task :app:mergeDebugShaders
+> Task :app:compileDebugShaders NO-SOURCE
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:mergeDebugAssets
+> Task :app:processDebugMainManifest
+> Task :app:processDebugUnitTestManifest
+> Task :app:processDebugManifest
+> Task :app:processDebugManifestForPackage
+> Task :app:processDebugResources
+> Task :app:packageDebugUnitTestForUnitTest
+> Task :app:generateDebugUnitTestConfig
+> Task :app:kspDebugKotlin
+> Task :app:compileDebugKotlin
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/MainActivity.kt:291:43 Condition is always 'true'.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/MainActivity.kt:1082:64 Condition is always 'true'.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/MainActivity.kt:1655:53 Condition is always 'true'.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/local/ChatDatabase.kt:69:22 'fun fallbackToDestructiveMigration(): RoomDatabase.Builder<ChatDatabase>' is deprecated. Replace by overloaded version with parameter to indicate if all tables should be dropped or not.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:191:13 'field pruneTurnPorts: Boolean' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:209:79 'fun resume(value: SessionDescription?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:212:26 'fun resume(value: SessionDescription?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:222:79 'fun resume(value: SessionDescription?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:225:26 'fun resume(value: SessionDescription?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:235:52 'fun resume(value: Unit, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:238:26 'fun resume(value: Unit, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:248:52 'fun resume(value: Unit, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:251:26 'fun resume(value: Unit, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/p2p/P2pFileTransfer.kt:821:46 'fun resume(value: String?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/repository/ChatRepository.kt:3348:28 Condition is always 'true'.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/repository/FirebaseManager.kt:159:43 Condition is always 'true'.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/repository/FirebaseManager.kt:907:53 'val token: Task<String!>' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/repository/FirebaseManager.kt:1673:23 'fun deleteToken(): Task<Void!>' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/repository/FirebaseManager.kt:1675:27 'val token: Task<String!>' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/repository/FirebaseManager.kt:1708:61 'val token: Task<String!>' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/repository/FirebaseManager.kt:1714:57 'val token: Task<String!>' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/data/repository/FirebaseManager.kt:1720:45 'val token: Task<String!>' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/CallMessagingService.kt:155:18 This declaration overrides a deprecated member but is not marked as deprecated itself. Add the '@Deprecated' annotation or suppress the diagnostic.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/CallMessagingService.kt:165:86 'static field ACQUIRE_CAUSES_WAKEUP: Int' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/CallMessagingService.kt:1015:45 'static field SCREEN_BRIGHT_WAKE_LOCK: Int' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/CallMessagingService.kt:1016:45 'static field ACQUIRE_CAUSES_WAKEUP: Int' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/HeadsetButtonManager.kt:51:17 'fun setMediaButtonReceiver(p0: PendingIntent?): Unit' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/LksConnectionService.kt:45:22 'fun setAudioRoute(p0: Int): Unit' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/LksConnectionService.kt:105:26 'fun <T : Parcelable!> getParcelable(p0: String?): T?' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/LksConnectionService.kt:298:18 This declaration overrides a deprecated member but is not marked as deprecated itself. Add the '@Deprecated' annotation or suppress the diagnostic.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/LksConnectionService.kt:299:15 'fun onCallAudioStateChanged(p0: CallAudioState!): Unit' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/services/LksKeepAliveService.kt:392:83 'val token: Task<String!>' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/components/CallerTunePickerDialog.kt:688:87 'val Icons.Filled.VolumeUp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.VolumeUp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/call/CallScreens.kt:440:98 'val Icons.Filled.VolumeUp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.VolumeUp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/call/CallScreens.kt:1068:59 'val Icons.Filled.KeyboardArrowLeft: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.KeyboardArrowLeft.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/call/CallScreens.kt:1077:59 'val Icons.Filled.KeyboardArrowRight: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.KeyboardArrowRight.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/call/CallScreens.kt:2067:94 'val Icons.Filled.VolumeUp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.VolumeUp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/call/CallScreens.kt:2307:74 'val Icons.Filled.VolumeUp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.VolumeUp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/call/CallScreens.kt:3429:90 'val Icons.Filled.VolumeUp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.VolumeUp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/call/GroupCallScreens.kt:1021:92 'val Icons.Filled.VolumeUp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.VolumeUp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ArCharacterStudio.kt:2118:57 'val Icons.Filled.RotateRight: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.RotateRight.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatConversationScreen.kt:1200:58 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatConversationScreen.kt:1239:62 'val Icons.Filled.ExitToApp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ExitToApp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatConversationScreen.kt:2137:67 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatConversationScreen.kt:2542:45 'val Icons.Filled.ExitToApp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ExitToApp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatConversationScreen.kt:4487:62 Condition is always 'true'.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatConversationScreen.kt:5900:44 'val Icons.Filled.ExitToApp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ExitToApp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatListScreen.kt:232:36 'val Icons.Filled.Chat: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.Chat.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatListScreen.kt:847:48 'val Icons.Filled.ArrowForward: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ArrowForward.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ChatStorageManagementScreen.kt:423:64 'val Icons.Filled.InsertDriveFile: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.InsertDriveFile.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ScheduledMessageManager.kt:707:61 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ScheduledMessageManager.kt:998:35 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ScheduledMessageManager.kt:1192:47 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ScheduledMessageManager.kt:1647:43 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ScheduledMessageManager.kt:1879:47 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/ScheduledMessageManager.kt:1917:47 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/WhatsAppAttachmentsAndLocation.kt:337:46 'val Icons.Filled.ScheduleSend: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ScheduleSend.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/chat/WhatsAppAttachmentsAndLocation.kt:523:37 'fun requestSingleUpdate(p0: String, p1: LocationListener, p2: Looper?): Unit' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/contacts/ContactsScreen.kt:135:42 'fun <T : Parcelable!> getParcelableExtra(p0: String!): T?' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/dialer/DialerScreen.kt:304:39 'val Icons.Filled.HelpOutline: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.HelpOutline.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/settings/LinkedDevicesScreen.kt:175:39 'val Icons.Filled.ExitToApp: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.ExitToApp.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/settings/LinkedDevicesScreen.kt:516:35 'val Icons.Filled.Logout: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.Logout.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/settings/QrScannerView.kt:144:26 'val LocalLifecycleOwner: ProvidableCompositionLocal<LifecycleOwner>' is deprecated. Moved to lifecycle-runtime-compose library in androidx.lifecycle.compose package.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/ui/screens/settings/SettingsScreen.kt:174:42 'fun <T : Parcelable!> getParcelableExtra(p0: String!): T?' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/util/CallSoundEffectsManager.kt:272:38 Condition is always 'false'.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/util/DeviceUtils.kt:159:44 'val line1Number: String!' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/util/DeviceUtils.kt:167:60 'val number: String!' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/util/SimManager.kt:88:51 'val number: String!' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/AudioRouteManager.kt:69:13 Expected performance impact from inlining is insignificant. Inlining works best for functions with parameters of function types.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/AudioRouteManager.kt:675:44 'static fun getDefaultAdapter(): BluetoothAdapter!' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:392:26 'fun resume(value: Pair<Int, UserDto?>, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:407:49 'fun resume(value: Pair<Int, UserDto?>, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:427:49 'fun resume(value: Pair<Int, UserDto?>, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:436:26 'fun resume(value: Boolean, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:455:49 'fun resume(value: Boolean, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:464:49 'fun resume(value: Boolean, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:477:22 'fun resume(value: Boolean, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:510:45 'fun resume(value: Boolean, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:519:45 'fun resume(value: Boolean, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:596:45 'fun resume(value: CallDto?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:613:45 'fun resume(value: CallDto?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:778:42 'fun resume(value: Pair<CallDto?, DocumentSnapshot?>?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/CallFirestoreRestClient.kt:782:57 'fun resume(value: Pair<CallDto?, DocumentSnapshot?>?, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/IceTurnConfigManager.kt:92:13 'field pruneTurnPorts: Boolean' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:1235:39 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:1445:43 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:1465:51 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:1671:25 Condition is always 'true'.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:2147:59 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:2564:55 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:2571:50 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:2578:39 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:2704:63 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:3673:57 'static field SCREEN_BRIGHT_WAKE_LOCK: Int' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:3674:57 'static field ACQUIRE_CAUSES_WAKEUP: Int' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:5057:59 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:5063:50 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:5068:39 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:5535:55 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:5555:59 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+w: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/src/main/java/com/example/webrtc/WebRtcEngine.kt:6108:50 The corresponding parameter in the supertype 'SimpleSdpObserver' is named 'p0'. This may cause problems when calling this function with named arguments.
+
+> Task :app:processDebugJavaRes
+> Task :app:compileDebugJavaWithJavac
+> Task :app:bundleDebugClassesToRuntimeJar
+> Task :app:bundleDebugClassesToCompileJar
+Error: Exception in thread "AWT-EventQueue-0" java.lang.NullPointerException: Cannot invoke "ksp.com.intellij.openapi.application.Application.getService(java.lang.Class)" because the return value of "ksp.com.intellij.openapi.application.ApplicationManager.getApplication()" is null
+> Task :app:kspDebugUnitTestKotlin
+	at ksp.com.intellij.openapi.fileEditor.FileDocumentManager.getInstance(FileDocumentManager.java:35)
+	at ksp.com.intellij.openapi.fileTypes.BinaryFileTypeDecompilers.lambda$notifyDecompilerSetChange$1(BinaryFileTypeDecompilers.java:29)
+	at java.desktop/java.awt.event.InvocationEvent.dispatch(InvocationEvent.java:318)
+	at java.desktop/java.awt.EventQueue.dispatchEventImpl(EventQueue.java:781)
+	at java.desktop/java.awt.EventQueue$4.run(EventQueue.java:728)
+	at java.desktop/java.awt.EventQueue$4.run(EventQueue.java:722)
+	at java.base/java.security.AccessController.doPrivileged(AccessController.java:400)
+	at java.base/java.security.ProtectionDomain$JavaSecurityAccessImpl.doIntersectionPrivilege(ProtectionDomain.java:87)
+	at java.desktop/java.awt.EventQueue.dispatchEvent(EventQueue.java:750)
+	at java.desktop/java.awt.EventDispatchThread.pumpOneEventForFilters(EventDispatchThread.java:207)
+	at java.desktop/java.awt.EventDispatchThread.pumpEventsForFilter(EventDispatchThread.java:128)
+	at java.desktop/java.awt.EventDispatchThread.pumpEventsForHierarchy(EventDispatchThread.java:117)
+	at java.desktop/java.awt.EventDispatchThread.pumpEvents(EventDispatchThread.java:113)
+	at java.desktop/java.awt.EventDispatchThread.pumpEvents(EventDispatchThread.java:105)
+	at java.desktop/java.awt.EventDispatchThread.run(EventDispatchThread.java:92)
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes
+
+
+22 tests completed, 3 failed
+> Task :app:testDebugUnitTest
+
+ChatCryptoUnitTest > classMethod FAILED
+    java.lang.AssertionError at MavenArtifactFetcher.java:129
+        Caused by: java.util.concurrent.ExecutionException at AbstractFuture.java:292
+            Caused by: java.io.IOException at HttpURLConnection.java:2028
+
+ExampleRobolectricTest > classMethod FAILED
+    java.lang.AssertionError at MavenArtifactFetcher.java:129
+        Caused by: java.util.concurrent.ExecutionException at AbstractFuture.java:292
+            Caused by: java.io.IOException at HttpURLConnection.java:2028
+
+SignalingResilienceUnitTest > classMethod FAILED
+    java.lang.AssertionError at MavenArtifactFetcher.java:129
+        Caused by: java.util.concurrent.ExecutionException at AbstractFuture.java:292
+            Caused by: java.io.IOException at HttpURLConnection.java:2028
+
+
+> Task :app:testDebugUnitTest FAILED
+FAILURE: Build failed with an exception.
+> Task :app:finalizeTestRoborazziDebug SKIPPED
+
+gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/__run_2-1797333263672.json
+* What went wrong:
+
+Execution failed for task ':app:testDebugUnitTest'.
+[Incubating] Problems report is available at: file:///home/runner/work/LKS-DIALER/LKS-DIALER/build/reports/problems/problems-report.html
+> There were failing tests. See the report at: file:///home/runner/work/LKS-DIALER/LKS-DIALER/app/build/reports/tests/testDebugUnitTest/index.html
+
+
+* Try:
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+
+BUILD FAILED in 1m 45s
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 10.
+
+You can use '--warning-mode all' to show the individual deprecation warnings and determine if they come from your own scripts or plugins.
+
+For more on this, please refer to https://docs.gradle.org/9.3.1/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
+34 actionable tasks: 23 executed, 11 from cache
+Configuration cache entry stored.
+Error: Process completed with exit code 1.
