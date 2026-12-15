@@ -1,5 +1,6 @@
 package com.example.ui.screens.chat
 
+import android.app.Activity
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
@@ -253,6 +254,8 @@ private sealed interface ChatOverlay {
     data class VideoPlayer(val file: File) : ChatOverlay
     data object NativeCamera : ChatOverlay
     data class MediaReview(val photos: List<File>) : ChatOverlay
+    data object DocumentPicker : ChatOverlay
+    data class ScannedDocumentReview(val draft: ScannedPdfDraft) : ChatOverlay
 }
 
 private sealed interface ComposerLinkPreviewState {
@@ -801,6 +804,88 @@ fun ChatConversationScreen(
                 }
             }
         }
+    }
+
+    // Native Google Drive Document Scanner Launcher (ML Kit Document Scanner)
+    val googleDocumentScannerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            coroutineScope.launch {
+                val draft = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    try {
+                        extractScannedPdfDraft(context, result.data)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                if (draft != null) {
+                    activeOverlay = ChatOverlay.ScannedDocumentReview(draft)
+                } else {
+                    Toast.makeText(context, "Could not prepare scanned PDF.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    // Gallery-as-Document Launcher (uncompressed original photos & videos sent as document files)
+    val galleryAsDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            coroutineScope.launch {
+                var sentAny = false
+                uris.forEach { uri ->
+                    try {
+                        var displayName = "media_${System.currentTimeMillis()}"
+                        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                if (nameIdx != -1) displayName = cursor.getString(nameIdx) ?: displayName
+                            }
+                        }
+                        val ext = displayName.substringAfterLast('.', "bin")
+                        val tempFile = File(context.cacheDir, "doc_media_${System.currentTimeMillis()}_${displayName.hashCode()}.$ext")
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                FileOutputStream(tempFile).use { output -> input.copyTo(output) }
+                            }
+                        }
+                        if (tempFile.exists() && tempFile.length() > 0L) {
+                            chatRepository.sendMessage(
+                                recipientNumber = normPeer,
+                                recipientName = peerDisplayName,
+                                text = displayName,
+                                mediaType = ChatMediaType.DOCUMENT,
+                                mediaFile = tempFile
+                            )
+                            sentAny = true
+                        }
+                    } catch (e: Exception) {
+                        Toast.makeText(context, "Failed to send file: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                if (sentAny) {
+                    listState.animateScrollToItem(0)
+                }
+            }
+        }
+    }
+
+    val startNativeGoogleScanner: () -> Unit = {
+        launchNativeGoogleDocumentScanner(
+            context = context,
+            onIntentSenderReady = { request ->
+                try {
+                    googleDocumentScannerLauncher.launch(request)
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Unable to open Google Scanner: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onError = { message ->
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            }
+        )
     }
 
     // Audio File Picker Launcher (MP3, WAV, M4A, AAC, OGG)
@@ -1835,17 +1920,7 @@ fun ChatConversationScreen(
                 },
                 onDocumentClick = {
                     trayState = ComposerTrayState.NONE
-                    documentPickerLauncher.launch(
-                        arrayOf(
-                            "application/pdf",
-                            "application/msword",
-                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            "application/vnd.ms-excel",
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            "text/plain",
-                            "*/*"
-                        )
-                    )
+                    activeOverlay = ChatOverlay.DocumentPicker
                 },
                 onCameraClick = {
                     trayState = ComposerTrayState.NONE
@@ -3063,6 +3138,85 @@ fun ChatConversationScreen(
                 onClose = {
                     activeOverlay = ChatOverlay.None
                     onSharedContentConsumed()
+                }
+            )
+        }
+
+        ChatOverlay.DocumentPicker -> {
+            WhatsAppDocumentPickerSheet(
+                onDismiss = { activeOverlay = ChatOverlay.None },
+                onScanDocumentClick = {
+                    activeOverlay = ChatOverlay.None
+                    startNativeGoogleScanner()
+                },
+                onBrowseFilesClick = {
+                    activeOverlay = ChatOverlay.None
+                    documentPickerLauncher.launch(
+                        arrayOf(
+                            "application/pdf",
+                            "application/msword",
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            "application/vnd.ms-excel",
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            "text/plain",
+                            "*/*"
+                        )
+                    )
+                },
+                onGalleryAsDocumentClick = {
+                    activeOverlay = ChatOverlay.None
+                    galleryAsDocumentLauncher.launch(arrayOf("image/*", "video/*"))
+                }
+            )
+        }
+
+        is ChatOverlay.ScannedDocumentReview -> {
+            val draft = overlay.draft
+            ScannedDocumentReviewDialog(
+                draft = draft,
+                onSend = { finalFileName ->
+                    activeOverlay = ChatOverlay.None
+                    coroutineScope.launch {
+                        try {
+                            val sendFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                val target = File(draft.pdfFile.parentFile ?: context.cacheDir, finalFileName)
+                                if (target.absolutePath != draft.pdfFile.absolutePath) {
+                                    if (target.exists()) target.delete()
+                                    if (!draft.pdfFile.renameTo(target)) {
+                                        draft.pdfFile.copyTo(target, overwrite = true)
+                                        draft.pdfFile.delete()
+                                    }
+                                    target
+                                } else {
+                                    draft.pdfFile
+                                }
+                            }
+                            draft.previewImageFile?.delete()
+                            if (sendFile.exists() && sendFile.length() > 0L) {
+                                chatRepository.sendMessage(
+                                    recipientNumber = normPeer,
+                                    recipientName = peerDisplayName,
+                                    text = finalFileName,
+                                    mediaType = ChatMediaType.DOCUMENT,
+                                    mediaFile = sendFile
+                                )
+                                listState.animateScrollToItem(0)
+                            }
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "Failed to send scanned PDF: ${e.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onRescan = {
+                    draft.pdfFile.delete()
+                    draft.previewImageFile?.delete()
+                    activeOverlay = ChatOverlay.None
+                    startNativeGoogleScanner()
+                },
+                onDismiss = {
+                    draft.pdfFile.delete()
+                    draft.previewImageFile?.delete()
+                    activeOverlay = ChatOverlay.None
                 }
             )
         }

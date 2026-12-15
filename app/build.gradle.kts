@@ -97,6 +97,7 @@ dependencies {
   implementation(libs.androidx.camera.lifecycle)
   implementation(libs.androidx.camera.view)
   implementation("com.google.mlkit:barcode-scanning:17.3.0")
+  implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
   implementation("com.google.guava:guava:31.1-android")
   implementation("androidx.concurrent:concurrent-futures:1.2.0")
   implementation(libs.androidx.compose.material.icons.core)
