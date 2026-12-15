@@ -24,13 +24,28 @@ class ActiveCallService : Service() {
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private val serviceJob = kotlinx.coroutines.SupervisorJob()
     private val serviceScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main + serviceJob)
+    private var stateMonitorJob: Job? = null
+    private var watchdogJob: Job? = null
 
     companion object {
         const val CHANNEL_ID = "active_call_channel"
         const val NOTIFICATION_ID = 2001
-        
+
+        @Volatile
+        private var isForegroundActive: Boolean = false
+        @Volatile
+        private var activeServiceCallId: String = ""
+        @Volatile
+        private var pendingStopRequested: Boolean = false
+        private val pendingStartCount = java.util.concurrent.atomic.AtomicInteger(0)
+
         fun start(context: Context, callId: String, callType: String) {
             try {
+                pendingStopRequested = false
+                if (callId.isNotBlank()) {
+                    activeServiceCallId = callId
+                }
+                pendingStartCount.incrementAndGet()
                 val intent = Intent(context, ActiveCallService::class.java).apply {
                     putExtra("callId", callId)
                     putExtra("callType", callType)
@@ -41,21 +56,49 @@ class ActiveCallService : Service() {
                     context.startService(intent)
                 }
             } catch (e: Exception) {
+                pendingStartCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
                 e.printStackTrace()
             }
         }
-        
-        fun stop(context: Context) {
-            val intent = Intent(context, ActiveCallService::class.java)
-            context.stopService(intent)
+
+        fun stop(context: Context, expectedCallId: String? = null) {
+            if (!expectedCallId.isNullOrBlank() &&
+                activeServiceCallId.isNotBlank() &&
+                activeServiceCallId != expectedCallId
+            ) {
+                android.util.Log.d(
+                    "ActiveCallService",
+                    "Ignoring stop() for superseded callId=$expectedCallId (active=$activeServiceCallId)"
+                )
+                return
+            }
+            pendingStopRequested = true
+            // Android 12+ throws ForegroundServiceDidNotStartInTimeException if stopService() cancels
+            // a queued startForegroundService() before onStartCommand() calls startForeground().
+            // Only invoke stopService() once foreground is active and no start is pending in flight.
+            if (isForegroundActive && pendingStartCount.get() == 0) {
+                try {
+                    val intent = Intent(context, ActiveCallService::class.java)
+                    context.stopService(intent)
+                } catch (_: Exception) {}
+            } else {
+                android.util.Log.d(
+                    "ActiveCallService",
+                    "Deferring stop until pending startForegroundService completes (fg=$isForegroundActive, pending=${pendingStartCount.get()})"
+                )
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        pendingStartCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
         val callId = intent?.getStringExtra("callId") ?: ""
         val callType = intent?.getStringExtra("callType") ?: "Audio"
+        if (callId.isNotBlank()) {
+            activeServiceCallId = callId
+        }
 
-        // Satisfy startForegroundService() contract immediately before acquiring locks or touching WebRtcEngine
+        // Satisfy startForegroundService() contract immediately before acquiring locks or stopping
         createNotificationChannel()
         currentCallId = callId
         currentCallType = callType
@@ -64,7 +107,25 @@ class ActiveCallService : Service() {
         val isCaller = initialEngine?.state?.value?.isCaller == true
         currentPeerName = if (isCaller) activeCall?.calleeName else activeCall?.callerName
         currentPeerNumber = if (isCaller) activeCall?.calleeNumber else activeCall?.callerNumber
-        startForegroundImmediately(callType, initialEngine?.state?.value?.callStartedAtMillis ?: 0L)
+        val fgStarted = startForegroundImmediately(callType, initialEngine?.state?.value?.callStartedAtMillis ?: 0L)
+        if (!fgStarted) {
+            return START_NOT_STICKY
+        }
+        isForegroundActive = true
+
+        val initialStatus = initialEngine?.state?.value?.callStatus
+        val callAlreadyTerminated = callId.isNotBlank() && com.example.webrtc.WebRtcEngine.isCallTerminated(callId)
+        val engineSwitchedToNewCall = callId.isNotBlank() &&
+            activeCall != null &&
+            activeCall.callId.isNotBlank() &&
+            activeCall.callId != callId &&
+            initialStatus != com.example.data.model.CallStatus.IDLE
+        if ((pendingStopRequested || callAlreadyTerminated) && pendingStartCount.get() == 0 && !engineSwitchedToNewCall) {
+            android.util.Log.i("ActiveCallService", "Stopping ActiveCallService cleanly after startForeground() (callId=$callId, pendingStop=$pendingStopRequested, terminated=$callAlreadyTerminated)")
+            releaseCallLocks()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
 
         if (headsetButtonManager == null) {
             headsetButtonManager = HeadsetButtonManager(this).also { it.startListening() }
@@ -112,8 +173,9 @@ class ActiveCallService : Service() {
             } catch (_: Exception) {}
         }
 
-        // Auto-stop self if call ends in WebRtcEngine
-        serviceScope.launch {
+        // Auto-stop self if call ends in WebRtcEngine (replace any prior collectors on re-start)
+        stateMonitorJob?.cancel()
+        stateMonitorJob = serviceScope.launch {
             val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
                 ?: com.example.webrtc.WebRtcEngine.getInstance(applicationContext)
             engine.state.collectLatest { s ->
@@ -122,8 +184,14 @@ class ActiveCallService : Service() {
                     com.example.data.model.CallStatus.DECLINED,
                     com.example.data.model.CallStatus.MISSED,
                     com.example.data.model.CallStatus.IDLE -> {
-                        releaseCallLocks()
-                        stopSelf()
+                        val activeMatchesThisService = s.activeCall == null ||
+                            s.activeCall.callId.isBlank() ||
+                            currentCallId.isBlank() ||
+                            s.activeCall.callId == currentCallId
+                        if (pendingStartCount.get() == 0 && activeMatchesThisService) {
+                            releaseCallLocks()
+                            stopSelf(startId)
+                        }
                     }
                     else -> {
                         val shouldLock = (s.callStatus == com.example.data.model.CallStatus.ANSWERED ||
@@ -143,7 +211,10 @@ class ActiveCallService : Service() {
                             val resolvedNum = if (s.isCaller) ac.calleeNumber else ac.callerNumber
                             if (resolvedName.isNotBlank()) currentPeerName = resolvedName
                             if (resolvedNum.isNotBlank()) currentPeerNumber = resolvedNum
-                            if (ac.callId.isNotBlank()) currentCallId = ac.callId
+                            if (ac.callId.isNotBlank()) {
+                                currentCallId = ac.callId
+                                activeServiceCallId = ac.callId
+                            }
                         }
                         currentCallType = s.callType.name.lowercase().replaceFirstChar { it.uppercase() }
 
@@ -156,18 +227,22 @@ class ActiveCallService : Service() {
         }
 
         // Watchdog: heartbeat check every 10 seconds to eliminate zombie notifications
-        serviceScope.launch {
+        watchdogJob?.cancel()
+        watchdogJob = serviceScope.launch {
             while (isActive) {
                 delay(10_000L)
                 val eng = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
                 val status = eng?.state?.value?.callStatus
-                if (status == null || status == com.example.data.model.CallStatus.IDLE ||
-                    status == com.example.data.model.CallStatus.ENDED ||
-                    status == com.example.data.model.CallStatus.DECLINED ||
-                    status == com.example.data.model.CallStatus.MISSED ||
-                    status == com.example.data.model.CallStatus.FAILED) {
+                if (pendingStartCount.get() == 0 && (
+                        status == null || status == com.example.data.model.CallStatus.IDLE ||
+                            status == com.example.data.model.CallStatus.ENDED ||
+                            status == com.example.data.model.CallStatus.DECLINED ||
+                            status == com.example.data.model.CallStatus.MISSED ||
+                            status == com.example.data.model.CallStatus.FAILED
+                        )
+                ) {
                     android.util.Log.i("ActiveCallService", "Watchdog: call no longer active (status=$status) -> stopping service")
-                    stopSelf()
+                    stopSelf(startId)
                     break
                 }
             }
@@ -176,10 +251,10 @@ class ActiveCallService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startForegroundImmediately(callType: String, callStartedAtMillis: Long) {
+    private fun startForegroundImmediately(callType: String, callStartedAtMillis: Long): Boolean {
         lastNotifiedSignature = computeNotificationSignature(callStartedAtMillis)
         val notification = buildOngoingNotification(callStartedAtMillis = callStartedAtMillis)
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
                     this,
@@ -207,6 +282,7 @@ class ActiveCallService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (t: Throwable) {
             android.util.Log.e("ActiveCallService", "Failed typed startForeground, trying fallback: ${t.message}")
             try {
@@ -220,9 +296,11 @@ class ActiveCallService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                true
             } catch (t2: Throwable) {
                 android.util.Log.e("ActiveCallService", "Fallback startForeground failed (${t2.message}); stopping cleanly")
                 try { stopSelf() } catch (_: Throwable) {}
+                false
             }
         }
     }
@@ -317,6 +395,11 @@ class ActiveCallService : Service() {
     }
 
     override fun onDestroy() {
+        isForegroundActive = false
+        if (pendingStartCount.get() == 0) {
+            pendingStopRequested = false
+            activeServiceCallId = ""
+        }
         serviceJob.cancel()
         releaseCallLocks()
         proximityWakeLock = null

@@ -1,16 +1,46 @@
 package com.example.webrtc
 
 import android.content.Context
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
 import org.json.JSONObject
 import org.webrtc.PeerConnection
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
 
 /**
  * Manages STUN/TURN ICE server configurations, Cloudflare Anycast TURN credential rotation,
  * firewall-piercing port 80/443 synthesis, and Opus/FEC SDP tuning.
  */
 internal object IceTurnConfigManager {
+
+    private val turnHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(ResilientDns)
+            .eventListenerFactory {
+                object : EventListener() {
+                    override fun connectFailed(
+                        call: Call,
+                        inetSocketAddress: InetSocketAddress,
+                        proxy: Proxy,
+                        protocol: Protocol?,
+                        ioe: IOException
+                    ) {
+                        ResilientDns.markAddressUnhealthy(call.request().url.host, inetSocketAddress.address)
+                    }
+                }
+            }
+            .connectTimeout(2200, TimeUnit.MILLISECONDS)
+            .readTimeout(2800, TimeUnit.MILLISECONDS)
+            .writeTimeout(2200, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     const val MAX_INCOMING_CALL_PUSH_AGE_MS = 32_000L
     const val MAX_CLOCK_SKEW_TOLERANCE_MS = 300_000L
@@ -231,14 +261,14 @@ internal object IceTurnConfigManager {
 
     /**
      * Extracts the Unix epoch expiry (seconds) embedded in Cloudflare Realtime TURN usernames.
-     * Cloudflare TURN usernames start with `g1<8-hex-epoch-seconds>...` (e.g., `g16b1bb92c...`).
+     * Cloudflare TURN usernames start with `g<version><8-hex-epoch-seconds>...` (e.g., `g16b1bb92c...`, `g26b20ffa7...`).
      * `speed.cloudflare.com/turn-creds` tokens expire in 300s (5 minutes), whereas paid Calls API
      * tokens expire in up to 86400s (24 hours). Decoding this exact timestamp prevents ever
      * constructing a PeerConnection with expired TURN credentials (which causes `relay=0` on CGNAT).
      */
     internal fun extractCloudflareTurnExpiryEpochSec(servers: List<PeerConnection.IceServer>?): Long? {
         val username = getCloudflareTurnUsername(servers) ?: return null
-        if (username.length >= 10 && username.startsWith("g1")) {
+        if (username.length >= 10 && username[0] == 'g' && username[1].isDigit()) {
             val hexEpoch = username.substring(2, 10)
             val parsed = hexEpoch.toLongOrNull(16)
             if (parsed != null && parsed > 1_600_000_000L) {
@@ -263,37 +293,34 @@ internal object IceTurnConfigManager {
     }
 
     private fun fetchDirectCloudflareTurnServers(context: Context): List<PeerConnection.IceServer>? {
-        var conn: HttpURLConnection? = null
         return try {
-            val url = URL("https://speed.cloudflare.com/turn-creds")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-                setRequestProperty("Origin", "https://speed.cloudflare.com")
-                setRequestProperty("Referer", "https://speed.cloudflare.com/")
-                connectTimeout = 2800
-                readTimeout = 2800
-            }
-            if (conn.responseCode == 200) {
-                val body = conn.inputStream.bufferedReader().readText()
-                val parsed = parseDirectCloudflareTurnCredsJson(body)
-                if (!parsed.isNullOrEmpty()) {
-                    wrapDirectCloudflareTurnAsIceServersJson(body)?.let { wrapped ->
-                        saveCachedIceServers(context, wrapped)
+            val req = Request.Builder()
+                .url("https://speed.cloudflare.com/turn-creds")
+                .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+                .addHeader("Origin", "https://speed.cloudflare.com")
+                .addHeader("Referer", "https://speed.cloudflare.com/")
+                .get()
+                .build()
+            turnHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string() ?: return null
+                    val parsed = parseDirectCloudflareTurnCredsJson(body)
+                    if (!parsed.isNullOrEmpty()) {
+                        wrapDirectCloudflareTurnAsIceServersJson(body)?.let { wrapped ->
+                            saveCachedIceServers(context, wrapped)
+                        }
+                        com.example.util.logging.LksLogger.i(
+                            "WebRtcEngine",
+                            "⚡ Auto-minted live Cloudflare Anycast TURN credentials (turn.cloudflare.com UDP/TCP/TLS 443)"
+                        )
+                        return parsed
                     }
-                    com.example.util.logging.LksLogger.i(
-                        "WebRtcEngine",
-                        "⚡ Auto-minted live Cloudflare Anycast TURN credentials (turn.cloudflare.com UDP/TCP/TLS 443)"
-                    )
-                    return parsed
                 }
             }
             null
         } catch (e: Exception) {
             com.example.util.logging.LksLogger.w("WebRtcEngine", "Direct Cloudflare TURN mint fallback failed: ${e.message}")
             null
-        } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
@@ -327,39 +354,36 @@ internal object IceTurnConfigManager {
         workerUrlProvider: () -> String,
         workerSecretProvider: () -> String
     ): List<PeerConnection.IceServer>? {
-        var conn: HttpURLConnection? = null
         var workerParsed: List<PeerConnection.IceServer>? = null
         try {
             val workerUrl = workerUrlProvider()
                 .removeSuffix("/").let { if (it.endsWith("/call")) it.dropLast(5) else it }
-            val url = URL("$workerUrl/turn-credentials")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                setRequestProperty("X-Worker-Secret", workerSecretProvider())
-                setRequestProperty("User-Agent", "LKS-Dialer-Android")
-                connectTimeout = 2800
-                readTimeout = 2800
-            }
-            if (conn.responseCode == 200) {
-                val body = conn.inputStream.bufferedReader().readText()
-                val parsed = parseIceServersFromJson(body)
-                if (areIceServersFresh(parsed, minRemainingSec = 75L)) {
-                    saveCachedIceServers(context, body)
-                    return parsed
-                } else if (hasActiveCloudflareTurnServer(parsed)) {
-                    val exp = extractCloudflareTurnExpiryEpochSec(parsed)
-                    val rem = if (exp != null) exp - (System.currentTimeMillis() / 1000L) else -999L
-                    com.example.util.logging.LksLogger.w(
-                        "WebRtcEngine",
-                        "Worker returned stale/expired Cloudflare TURN credential (remaining=${rem}s) — minting fresh credential directly"
-                    )
+            val req = Request.Builder()
+                .url("$workerUrl/turn-credentials")
+                .addHeader("X-Worker-Secret", workerSecretProvider())
+                .addHeader("User-Agent", "LKS-Dialer-Android")
+                .get()
+                .build()
+            turnHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string() ?: ""
+                    val parsed = parseIceServersFromJson(body)
+                    if (areIceServersFresh(parsed, minRemainingSec = 75L)) {
+                        saveCachedIceServers(context, body)
+                        return parsed
+                    } else if (hasActiveCloudflareTurnServer(parsed)) {
+                        val exp = extractCloudflareTurnExpiryEpochSec(parsed)
+                        val rem = if (exp != null) exp - (System.currentTimeMillis() / 1000L) else -999L
+                        com.example.util.logging.LksLogger.w(
+                            "WebRtcEngine",
+                            "Worker returned stale/expired Cloudflare TURN credential (remaining=${rem}s) — minting fresh credential directly"
+                        )
+                    }
+                    workerParsed = parsed
                 }
-                workerParsed = parsed
             }
         } catch (e: Exception) {
             com.example.util.logging.LksLogger.w("WebRtcEngine", "Worker TURN fetch failed, trying direct Cloudflare Anycast TURN minting: ${e.message}")
-        } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
         }
 
         // If the Worker returned STUN-only, deprecated openrelayproject, or a stale cached 5-minute token,

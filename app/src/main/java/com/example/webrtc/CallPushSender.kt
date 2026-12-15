@@ -11,14 +11,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -38,12 +44,25 @@ internal class CallPushSender(
 ) {
     private val pushHttpClient = OkHttpClient.Builder()
         .dns(ResilientDns)
+        .eventListenerFactory {
+            object : EventListener() {
+                override fun connectFailed(
+                    call: Call,
+                    inetSocketAddress: InetSocketAddress,
+                    proxy: Proxy,
+                    protocol: Protocol?,
+                    ioe: IOException
+                ) {
+                    ResilientDns.markAddressUnhealthy(call.request().url.host, inetSocketAddress.address)
+                }
+            }
+        }
         .dispatcher(Dispatcher().apply {
             maxRequests = 32
             maxRequestsPerHost = 12
         })
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-        .connectTimeout(3500, TimeUnit.MILLISECONDS)
+        .connectTimeout(2200, TimeUnit.MILLISECONDS)
         .readTimeout(4500, TimeUnit.MILLISECONDS)
         .writeTimeout(3500, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(true)

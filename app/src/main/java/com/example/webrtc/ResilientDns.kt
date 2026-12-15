@@ -31,7 +31,10 @@ internal object ResilientDns : Dns {
         val cachedAtMs: Long
     )
 
+    private const val UNHEALTHY_IP_TTL_MS = 120_000L
+
     private val cache = ConcurrentHashMap<String, CachedEntry>()
+    private val unhealthyAddresses = ConcurrentHashMap<String, Long>()
 
     // Direct-IP URLs require zero DNS resolution to reach Cloudflare / Google DoH endpoints
     private val dohHttpClient: OkHttpClient by lazy {
@@ -43,15 +46,57 @@ internal object ResilientDns : Dns {
             .build()
     }
 
+    fun markAddressUnhealthy(hostname: String, address: InetAddress?) {
+        val hostIp = address?.hostAddress ?: return
+        if (hostname.isBlank()) return
+        unhealthyAddresses["$hostname|$hostIp"] = System.currentTimeMillis()
+        Log.w(TAG, "Demoted unreachable IP $hostIp for $hostname for ${UNHEALTHY_IP_TTL_MS / 1000}s")
+    }
+
+    internal fun sortHealthyFirst(hostname: String, addresses: List<InetAddress>, nowMs: Long = System.currentTimeMillis()): List<InetAddress> {
+        if (addresses.size <= 1) return addresses
+        val healthy = mutableListOf<InetAddress>()
+        val degraded = mutableListOf<InetAddress>()
+        for (addr in addresses) {
+            val key = "$hostname|${addr.hostAddress}"
+            val failedAt = unhealthyAddresses[key]
+            if (failedAt != null && (nowMs - failedAt) < UNHEALTHY_IP_TTL_MS) {
+                degraded.add(addr)
+            } else {
+                if (failedAt != null) unhealthyAddresses.remove(key)
+                healthy.add(addr)
+            }
+        }
+        return if (healthy.isNotEmpty()) healthy + degraded else degraded
+    }
+
+    internal fun clearHealthStateForTest() {
+        unhealthyAddresses.clear()
+        cache.clear()
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         if (hostname.isBlank()) throw UnknownHostException("Blank hostname")
 
-        // If already a literal IP or valid via system DNS, return immediately (0ms extra overhead)
+        val now = System.currentTimeMillis()
+        // If already a literal IP or valid via system DNS, return immediately (0ms extra overhead when healthy)
         val systemError: UnknownHostException = try {
             val resolved = Dns.SYSTEM.lookup(hostname)
             if (resolved.isNotEmpty()) {
-                cache[hostname] = CachedEntry(resolved, System.currentTimeMillis())
-                return resolved
+                val hasHealthySystemIp = sortHealthyFirst(hostname, resolved, now).let { sorted ->
+                    val firstKey = "$hostname|${sorted.firstOrNull()?.hostAddress}"
+                    val failedAt = unhealthyAddresses[firstKey]
+                    failedAt == null || (now - failedAt) >= UNHEALTHY_IP_TTL_MS
+                }
+                val combined = if (hasHealthySystemIp) {
+                    resolved
+                } else {
+                    // System DNS only gave degraded IPs: try DoH A + AAAA for fresh alternate edge IPs
+                    (resolved + resolveViaDoh(hostname)).distinctBy { it.hostAddress }
+                }
+                val ordered = sortHealthyFirst(hostname, combined, now)
+                cache[hostname] = CachedEntry(ordered, now)
+                return ordered
             }
             UnknownHostException("System DNS returned empty list for $hostname")
         } catch (uhe: UnknownHostException) {
@@ -61,18 +106,19 @@ internal object ResilientDns : Dns {
         // System DNS failed (e.g. cellular EAI_NODATA / Private DNS stall): try DoH endpoints
         val dohResolved = resolveViaDoh(hostname)
         if (dohResolved.isNotEmpty()) {
-            cache[hostname] = CachedEntry(dohResolved, System.currentTimeMillis())
-            Log.i(TAG, "Recovered DNS for $hostname via DoH (${dohResolved.size} addr)")
-            return dohResolved
+            val ordered = sortHealthyFirst(hostname, dohResolved, now)
+            cache[hostname] = CachedEntry(ordered, now)
+            Log.i(TAG, "Recovered DNS for $hostname via DoH (${ordered.size} addr)")
+            return ordered
         }
 
         // Last-resort fallback: reuse recent known-good IP from this session
         val cached = cache[hostname]
         if (cached != null && cached.addresses.isNotEmpty() &&
-            (System.currentTimeMillis() - cached.cachedAtMs) <= CACHE_TTL_MS
+            (now - cached.cachedAtMs) <= CACHE_TTL_MS
         ) {
             Log.w(TAG, "Using cached IP fallback for $hostname after system + DoH failure")
-            return cached.addresses
+            return sortHealthyFirst(hostname, cached.addresses, now)
         }
 
         throw systemError
@@ -82,8 +128,10 @@ internal object ResilientDns : Dns {
         val encoded = URLEncoder.encode(hostname, "UTF-8")
         val endpoints = listOf(
             "https://1.1.1.1/dns-query?name=$encoded&type=A",
-            "https://8.8.8.8/resolve?name=$encoded&type=A"
+            "https://8.8.8.8/resolve?name=$encoded&type=A",
+            "https://1.1.1.1/dns-query?name=$encoded&type=AAAA"
         )
+        val collected = mutableListOf<InetAddress>()
         for (url in endpoints) {
             try {
                 val req = Request.Builder()
@@ -95,21 +143,17 @@ internal object ResilientDns : Dns {
                     if (!resp.isSuccessful) return@use
                     val body = resp.body?.string() ?: return@use
                     val ips = parseDohAnswerIps(body)
-                    if (ips.isNotEmpty()) {
-                        return ips.mapNotNull { ip ->
-                            try {
-                                InetAddress.getByName(ip)
-                            } catch (_: Exception) {
-                                null
-                            }
-                        }
+                    for (ip in ips) {
+                        try {
+                            collected.add(InetAddress.getByName(ip))
+                        } catch (_: Exception) {}
                     }
                 }
             } catch (_: Exception) {
                 // Try next DoH endpoint
             }
         }
-        return emptyList()
+        return collected.distinctBy { it.hostAddress }
     }
 
     internal fun parseDohAnswerIps(jsonBody: String): List<String> {

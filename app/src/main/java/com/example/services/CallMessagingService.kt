@@ -76,7 +76,7 @@ class CallMessagingService : FirebaseMessagingService() {
                 try { notificationManager.cancel(2001) } catch (_: Exception) {}
                 try { notificationManager.cancel(2002) } catch (_: Exception) {}
             } catch (_: Exception) {}
-            ActiveCallService.stop(this)
+            ActiveCallService.stop(this, callId)
             engine?.forceEndCallFromPush(callId, com.example.data.model.CallStatus.MISSED, "caller_timeout_or_cancelled")
             FloatingCallBubbleService.silenceRingtone(this)
             FloatingCallBubbleService.hide(this, callId)
@@ -290,13 +290,15 @@ class CallMessagingService : FirebaseMessagingService() {
                     callerFcmToken = callerFcm,
                     callerWebToken = callerWeb
                 )
-                if (offerSdp.isNotBlank()) {
+                val triggeredNewOfferForAnsweredCall = if (offerSdp.isNotBlank()) {
                     rtc.cacheIncomingOffer(callId, offerSdp)
+                } else {
+                    false
                 }
                 if (callerCandidates.isNotBlank()) {
                     rtc.addCandidatesFromPush(callerCandidates)
                 }
-                if (rtc.resendAnsweredAckIfActive(
+                if (!triggeredNewOfferForAnsweredCall && rtc.resendAnsweredAckIfActive(
                         callId = callId,
                         callerNumber = callerNumber,
                         callerFcmToken = callerFcm,
@@ -365,7 +367,7 @@ class CallMessagingService : FirebaseMessagingService() {
                     notificationManager.cancel(NOTIFICATION_ID)
                     try { notificationManager.cancel(2001) } catch (_: Exception) {}
                     try { notificationManager.cancel(2002) } catch (_: Exception) {}
-                    ActiveCallService.stop(this)
+                    ActiveCallService.stop(this, callId)
                     
                     // Force end the call in WebRtcEngine to drop the ringing / calling UI immediately
                     engine?.forceEndCallFromPush(callId, endStatus, reason)

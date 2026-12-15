@@ -102,6 +102,8 @@ internal class ActiveCallSessionContext(
     @Volatile var lastProcessedAnswerSdp: String? = null
     @Volatile var lastProcessedAnswerIceUfrag: String? = null
     @Volatile var lastProcessedAnswerHasVideo: Boolean = false
+    @Volatile var stalePreRestartAnswerSdp: String? = null
+    @Volatile var stalePreRestartAnswerIceUfrag: String? = null
     @Volatile var lastLoggedUnmutedTrackKey: String? = null
     @Volatile var isDirectVideoCall: Boolean = false
     @Volatile var isVideoUpgradeInFlight: Boolean = false
@@ -144,6 +146,8 @@ internal class ActiveCallSessionContext(
         lastProcessedAnswerSdp = null
         lastProcessedAnswerIceUfrag = null
         lastProcessedAnswerHasVideo = false
+        stalePreRestartAnswerSdp = null
+        stalePreRestartAnswerIceUfrag = null
         lastLoggedUnmutedTrackKey = null
         isDirectVideoCall = false
         isVideoUpgradeInFlight = false

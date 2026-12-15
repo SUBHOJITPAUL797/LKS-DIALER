@@ -815,6 +815,81 @@ class SignalingResilienceUnitTest {
             )
         )
     }
+
+    @Test
+    fun iceTurnConfigManager_extractsExpiryFromG0G1G2CloudflareTurnUsernamesAndChecksFreshness() {
+        // Live speed.cloudflare.com/turn-creds prefix rotated to g2<8-hex-epoch>... (e.g. g26b20ffa7...)
+        val futureEpoch = 1_800_000_000L
+        val g2Username = "g2" + futureEpoch.toString(16).padStart(8, '0') + "abcd1234ef"
+        val g1Username = "g1" + futureEpoch.toString(16).padStart(8, '0') + "abcd1234ef"
+        val g0Username = "g0" + futureEpoch.toString(16).padStart(8, '0') + "abcd1234ef"
+
+        fun turnList(username: String) = listOf(
+            org.webrtc.PeerConnection.IceServer.builder("turn:turn.cloudflare.com:3478?transport=udp")
+                .setUsername(username)
+                .setPassword("cred")
+                .createIceServer()
+        )
+
+        val g2Servers = turnList(g2Username)
+        val g1Servers = turnList(g1Username)
+        val g0Servers = turnList(g0Username)
+
+        assertEquals(futureEpoch, com.example.webrtc.IceTurnConfigManager.extractCloudflareTurnExpiryEpochSec(g2Servers))
+        assertEquals(futureEpoch, com.example.webrtc.IceTurnConfigManager.extractCloudflareTurnExpiryEpochSec(g1Servers))
+        assertEquals(futureEpoch, com.example.webrtc.IceTurnConfigManager.extractCloudflareTurnExpiryEpochSec(g0Servers))
+
+        // Fresh when >= 60s remaining
+        assertTrue(
+            com.example.webrtc.IceTurnConfigManager.areIceServersFresh(
+                servers = g2Servers,
+                minRemainingSec = 60L,
+                nowSec = futureEpoch - 180L
+            )
+        )
+        // Stale when < 60s remaining or already expired (must NOT return true just because prefix wasn't g1!)
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.areIceServersFresh(
+                servers = g2Servers,
+                minRemainingSec = 60L,
+                nowSec = futureEpoch - 20L
+            )
+        )
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.areIceServersFresh(
+                servers = g2Servers,
+                minRemainingSec = 60L,
+                nowSec = futureEpoch + 30L
+            )
+        )
+    }
+
+    @Test
+    fun resilientDns_demotesUnhealthyIpAddressesAndRecoversAfterCooldown() {
+        ResilientDns.clearHealthStateForTest()
+        val host = "lks-dialer-call-notifier.subhojit.workers.dev"
+        val blackholedIp = java.net.InetAddress.getByName("104.21.16.1")
+        val healthyIp = java.net.InetAddress.getByName("104.21.32.1")
+
+        // Before any failure, original order is preserved
+        assertEquals(
+            listOf(blackholedIp, healthyIp),
+            ResilientDns.sortHealthyFirst(host, listOf(blackholedIp, healthyIp))
+        )
+
+        // After TCP connect timeout/failure on 104.21.16.1, 104.21.32.1 moves to front immediately
+        ResilientDns.markAddressUnhealthy(host, blackholedIp)
+        val now = System.currentTimeMillis()
+        assertEquals(
+            listOf(healthyIp, blackholedIp),
+            ResilientDns.sortHealthyFirst(host, listOf(blackholedIp, healthyIp), nowMs = now + 5_000L)
+        )
+
+        // After 120s cooldown expires, original IP recovers gracefully
+        assertEquals(
+            listOf(blackholedIp, healthyIp),
+            ResilientDns.sortHealthyFirst(host, listOf(blackholedIp, healthyIp), nowMs = now + 130_000L)
+        )
+        ResilientDns.clearHealthStateForTest()
+    }
 }
-
-

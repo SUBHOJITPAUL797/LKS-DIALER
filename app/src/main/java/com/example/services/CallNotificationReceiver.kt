@@ -81,7 +81,7 @@ class CallNotificationReceiver : BroadcastReceiver() {
                 // Dismiss any floating bubble notification
                 try { notificationManager.cancel(2001) } catch (_: Exception) {}
                 try { notificationManager.cancel(2002) } catch (_: Exception) {}
-                ActiveCallService.stop(context)
+                ActiveCallService.stop(context, callId)
                 val callerNumber = intent.getStringExtra("caller_number") ?: ""
 
                 val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated() 
@@ -100,7 +100,7 @@ class CallNotificationReceiver : BroadcastReceiver() {
                 try { notificationManager.cancel(1001) } catch (_: Exception) {}
                 try { notificationManager.cancel(2001) } catch (_: Exception) {}
                 try { notificationManager.cancel(2002) } catch (_: Exception) {}
-                ActiveCallService.stop(context)
+                ActiveCallService.stop(context, callId)
                 FloatingCallBubbleService.hide(context, callId)
                 val engine = com.example.webrtc.WebRtcEngine.getInstanceIfCreated() 
                     ?: com.example.webrtc.WebRtcEngine.getInstance(context)

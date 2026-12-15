@@ -1101,7 +1101,8 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
     }
 
-    fun cacheIncomingOffer(callId: String, offerSdp: String) {
+    fun cacheIncomingOffer(callId: String, offerSdp: String): Boolean {
+        var triggeredNewOfferForAnsweredCall = false
         if (callId.isNotBlank() && offerSdp.isNotBlank()) {
             cachedIncomingOfferSdp = offerSdp
             val cur = _state.value.activeCall
@@ -1120,6 +1121,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     newRawSdp = offerSdp
                 )
                 if (_state.value.callStatus == CallStatus.ANSWERED && !isDuplicateOffer) {
+                    triggeredNewOfferForAnsweredCall = true
                     Log.i("WebRtcEngine", "⚡ cacheIncomingOffer: processing new/pending offer SDP for answered call $callId (hasVideo=$offerHasVideo)")
                     if (offerHasVideo && _state.value.callType == CallType.AUDIO) {
                         executeVideoUpgrade(isCaller = false)
@@ -1129,8 +1131,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                     preNegotiateAnswerDuringRinging(callId)
                 }
             }
-            Log.i("WebRtcEngine", "⚡ In-band push SDP offer pre-cached in RAM for $callId (${offerSdp.length} chars)")
+            Log.i("WebRtcEngine", "⚡ In-band push SDP offer pre-cached in RAM for $callId (${offerSdp.length} chars, newForAnswered=$triggeredNewOfferForAnsweredCall)")
         }
+        return triggeredNewOfferForAnsweredCall
     }
 
     /**
@@ -1296,10 +1299,20 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         val pcForAnswer = peerConnection
         val answerHasVideoNow = IceTurnConfigManager.hasVideoMediaSection(answerSdp)
+        val incomingAnswerUfrag = IceTurnConfigManager.extractIceUfrag(answerSdp)
+        val isStalePreRestartAnswer = !answerSdp.isNullOrBlank() && (
+            (!callSession.stalePreRestartAnswerSdp.isNullOrBlank() && answerSdp == callSession.stalePreRestartAnswerSdp) ||
+            (!callSession.stalePreRestartAnswerIceUfrag.isNullOrBlank() &&
+                !incomingAnswerUfrag.isNullOrBlank() &&
+                incomingAnswerUfrag == callSession.stalePreRestartAnswerIceUfrag)
+        )
+        if (isStalePreRestartAnswer) {
+            Log.d("WebRtcEngine", "🛡️ Ignoring stale pre-restart push answerSdp (ufrag=$incomingAnswerUfrag) while awaiting ICE restart answer")
+        }
         val isStaleAudioOnlyAnswerDuringVideoUpgrade =
             (_state.value.callType == CallType.VIDEO || _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED) &&
                 !answerHasVideoNow && callSession.lastProcessedAnswerSdp != null
-        val isDuplicateAnswer = isStaleAudioOnlyAnswerDuringVideoUpgrade || (
+        val isDuplicateAnswer = isStalePreRestartAnswer || isStaleAudioOnlyAnswerDuringVideoUpgrade || (
             hasProcessedAnswer && IceTurnConfigManager.isSameSdpIceSession(
                 prevRawSdp = callSession.lastProcessedAnswerSdp,
                 prevIceUfrag = callSession.lastProcessedAnswerIceUfrag,
@@ -1317,8 +1330,10 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (!answerSdp.isNullOrBlank() && canApplyAnswerNow && pcForAnswer != null) {
             Log.i("WebRtcEngine", "⚡ Fast-path answer: processing in-band push answerSdp immediately (<0ms, hasVideo=$answerHasVideoNow, sigState=$sigStateNow)")
             hasProcessedAnswer = true
+            callSession.stalePreRestartAnswerSdp = null
+            callSession.stalePreRestartAnswerIceUfrag = null
             callSession.lastProcessedAnswerSdp = answerSdp
-            callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(answerSdp)
+            callSession.lastProcessedAnswerIceUfrag = incomingAnswerUfrag
             callSession.lastProcessedAnswerHasVideo = answerHasVideoNow
             com.example.util.logging.LksLogger.mutateCallDiagnostic(callId) {
                 if (it.answeredAtMs == 0L) it.answeredAtMs = System.currentTimeMillis()
@@ -2607,6 +2622,22 @@ class WebRtcEngine private constructor(private val context: Context) {
             }
             if (isCaller) {
                 try {
+                    // Preserve pre-restart answer SDP/ufrag BEFORE clearing so REST polling or Firestore snapshots
+                    // arriving before Callee uploads the restart answer cannot re-apply the old answer to our new offer!
+                    val prevAns = callSession.lastProcessedAnswerSdp ?: _state.value.activeCall?.answerSdp
+                    val prevUfrag = callSession.lastProcessedAnswerIceUfrag ?: IceTurnConfigManager.extractIceUfrag(prevAns)
+                    if (!prevAns.isNullOrBlank()) {
+                        callSession.stalePreRestartAnswerSdp = prevAns
+                    }
+                    if (!prevUfrag.isNullOrBlank()) {
+                        callSession.stalePreRestartAnswerIceUfrag = prevUfrag
+                    }
+                    _state.value = _state.value.copy(
+                        activeCall = _state.value.activeCall?.copy(
+                            answerSdp = null,
+                            calleeCandidates = emptyList()
+                        )
+                    )
                     // Allow processing of the Callee's new ICE-restart answer SDP and prioritize fresh network candidates
                     hasProcessedAnswer = false
                     callSession.lastProcessedAnswerSdp = null
@@ -2623,36 +2654,57 @@ class WebRtcEngine private constructor(private val context: Context) {
                             if (desc != null && _state.value.activeCall?.callId == callId) {
                                 val tunedSdp = preferOpusAndEnableFec(desc.description)
                                 val tunedDesc = SessionDescription(desc.type, tunedSdp)
-                                peerConnection?.setLocalDescription(SimpleSdpObserver(), tunedDesc)
-                                // Reset callerCandidates so dead-ufrag candidates do not pollute the restarted ICE session
-                                patchCallDocViaRest(
-                                    callId = callId,
-                                    stringFields = mapOf("offerSdp" to tunedSdp),
-                                    listFields = mapOf("callerCandidates" to emptyList())
-                                )
-                                firestore.collection("calls").document(callId)
-                                    .set(
-                                        mapOf("offerSdp" to tunedSdp, "callerCandidates" to emptyList<String>()),
-                                        com.google.firebase.firestore.SetOptions.merge()
-                                    )
-                                if (activeCall.calleeNumber.isNotBlank()) {
-                                    val cachedTokens = pushTokenCache[activeCall.calleeNumber]
-                                        ?: com.example.util.ContactsHelper.generateNumberVariations(activeCall.calleeNumber)
-                                            .firstNotNullOfOrNull { pushTokenCache[it] }
-                                    val myPhone = getEffectivePhoneNumber()
-                                    triggerPushNotification(
-                                        calleeNumber = activeCall.calleeNumber,
-                                        callerName = activeCall.callerName.ifBlank { myPhone },
-                                        callerNumber = activeCall.callerNumber.ifBlank { myPhone },
-                                        callType = activeCall.callType.name,
-                                        callId = callId,
-                                        type = "call_offer",
-                                        explicitFcmToken = cachedTokens?.first,
-                                        explicitWebToken = cachedTokens?.second,
-                                        offerSdp = tunedSdp
-                                    )
-                                }
-                                Log.i("WebRtcEngine", "Caller uploaded & pushed ICE restart offerSdp for $callId")
+                                peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
+                                    override fun onSetSuccess() {
+                                        _state.value = _state.value.copy(
+                                            activeCall = _state.value.activeCall?.copy(
+                                                offerSdp = tunedSdp,
+                                                answerSdp = null,
+                                                calleeCandidates = emptyList()
+                                            )
+                                        )
+                                        // Reset stale pre-restart answer & candidates so neither peer reuses dead ufrag/answer
+                                        patchCallDocViaRest(
+                                            callId = callId,
+                                            stringFields = mapOf("offerSdp" to tunedSdp, "answerSdp" to ""),
+                                            listFields = mapOf(
+                                                "callerCandidates" to emptyList(),
+                                                "calleeCandidates" to emptyList()
+                                            )
+                                        )
+                                        firestore.collection("calls").document(callId)
+                                            .set(
+                                                mapOf(
+                                                    "offerSdp" to tunedSdp,
+                                                    "answerSdp" to "",
+                                                    "callerCandidates" to emptyList<String>(),
+                                                    "calleeCandidates" to emptyList<String>()
+                                                ),
+                                                com.google.firebase.firestore.SetOptions.merge()
+                                            )
+                                        if (activeCall.calleeNumber.isNotBlank()) {
+                                            val cachedTokens = pushTokenCache[activeCall.calleeNumber]
+                                                ?: com.example.util.ContactsHelper.generateNumberVariations(activeCall.calleeNumber)
+                                                    .firstNotNullOfOrNull { pushTokenCache[it] }
+                                            val myPhone = getEffectivePhoneNumber()
+                                            triggerPushNotification(
+                                                calleeNumber = activeCall.calleeNumber,
+                                                callerName = activeCall.callerName.ifBlank { myPhone },
+                                                callerNumber = activeCall.callerNumber.ifBlank { myPhone },
+                                                callType = activeCall.callType.name,
+                                                callId = callId,
+                                                type = "call_offer",
+                                                explicitFcmToken = cachedTokens?.first,
+                                                explicitWebToken = cachedTokens?.second,
+                                                offerSdp = tunedSdp
+                                            )
+                                        }
+                                        Log.i("WebRtcEngine", "Caller uploaded & pushed ICE restart offerSdp for $callId (staleAnswerUfrag=${callSession.stalePreRestartAnswerIceUfrag ?: "-"})")
+                                    }
+                                    override fun onSetFailure(error: String?) {
+                                        Log.w("WebRtcEngine", "Caller ICE restart setLocalDescription failed ($error)")
+                                    }
+                                }, tunedDesc)
                             }
                         }
                     }, constraints)
@@ -4750,7 +4802,9 @@ class WebRtcEngine private constructor(private val context: Context) {
         com.example.util.logging.LksLogger.mutateCallDiagnostic(call.callId) {
             if (it.offerTransport.isBlank()) it.offerTransport = "SDP_APPLIED"
         }
-        Log.i("WebRtcEngine", "⚡ processOfferSdpIfAvailable: setting remote offer description (ufrag=${callSession.lastProcessedOfferIceUfrag}, hasVideo=$offerHasVideo)")
+        Log.i("WebRtcEngine", "⚡ processOfferSdpIfAvailable: setting remote offer description (ufrag=${callSession.lastProcessedOfferIceUfrag}, hasVideo=$offerHasVideo, isIceRestart=$isIceRestart)")
+        val needsTurnRefreshForRestart = isIceRestart && !IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)
+        val applyRemoteOffer = {
         val sessionDescription = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
@@ -5019,6 +5073,21 @@ class WebRtcEngine private constructor(private val context: Context) {
                 callSession.lastProcessedOfferHasVideo = false
             }
         }, sessionDescription)
+        }
+        if (needsTurnRefreshForRestart) {
+            scope.launch {
+                try {
+                    val fresh = withTimeoutOrNull(1400L) { getFreshIceServers() }
+                    if (!fresh.isNullOrEmpty() && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED) {
+                        pc.setConfiguration(buildRtcConfiguration(fresh))
+                        Log.i("WebRtcEngine", "🔄 Refreshed expired TURN credentials on Callee before ICE restart answer for ${call.callId}")
+                    }
+                } catch (_: Exception) {}
+                applyRemoteOffer()
+            }
+        } else {
+            applyRemoteOffer()
+        }
     }
 
     private fun configureAudio(callType: CallType) {
@@ -5402,12 +5471,22 @@ class WebRtcEngine private constructor(private val context: Context) {
 
             val answerSdpNow = call.answerSdp
             val answerHasVideoNow = IceTurnConfigManager.hasVideoMediaSection(answerSdpNow)
+            val answerUfragNow = IceTurnConfigManager.extractIceUfrag(answerSdpNow)
+            val isStalePreRestartAnswer = !answerSdpNow.isNullOrBlank() && (
+                (!callSession.stalePreRestartAnswerSdp.isNullOrBlank() && answerSdpNow == callSession.stalePreRestartAnswerSdp) ||
+                (!callSession.stalePreRestartAnswerIceUfrag.isNullOrBlank() &&
+                    !answerUfragNow.isNullOrBlank() &&
+                    answerUfragNow == callSession.stalePreRestartAnswerIceUfrag)
+            )
+            if (isStalePreRestartAnswer) {
+                Log.d("WebRtcEngine", "🛡️ Ignoring stale pre-restart doc answerSdp (ufrag=$answerUfragNow) while awaiting ICE restart answer")
+            }
             // Always compare against lastProcessedAnswerSdp even when hasProcessedAnswer was reset for video renegotiation,
             // AND when in VIDEO mode, ignore stale 1-m-line audio-only answerSdp sitting in Firestore from initial call setup!
             val isStaleAudioOnlyAnswerDuringVideoUpgrade =
                 (_state.value.callType == CallType.VIDEO || _state.value.videoUpgradePhase == VideoUpgradePhase.ACCEPTED) &&
                     !answerHasVideoNow && callSession.lastProcessedAnswerSdp != null
-            val isDuplicateAnswer = isStaleAudioOnlyAnswerDuringVideoUpgrade || (
+            val isDuplicateAnswer = isStalePreRestartAnswer || isStaleAudioOnlyAnswerDuringVideoUpgrade || (
                 hasProcessedAnswer && IceTurnConfigManager.isSameSdpIceSession(
                     prevRawSdp = callSession.lastProcessedAnswerSdp,
                     prevIceUfrag = callSession.lastProcessedAnswerIceUfrag,
@@ -5426,8 +5505,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                         )
                 ) {
                     hasProcessedAnswer = true
+                    callSession.stalePreRestartAnswerSdp = null
+                    callSession.stalePreRestartAnswerIceUfrag = null
                     callSession.lastProcessedAnswerSdp = answerSdpNow
-                    callSession.lastProcessedAnswerIceUfrag = IceTurnConfigManager.extractIceUfrag(answerSdpNow)
+                    callSession.lastProcessedAnswerIceUfrag = answerUfragNow
                     callSession.lastProcessedAnswerHasVideo = answerHasVideoNow
                     com.example.util.logging.LksLogger.mutateCallDiagnostic(finalEffectiveCall.callId) {
                         if (it.answeredAtMs == 0L) it.answeredAtMs = System.currentTimeMillis()
@@ -7082,7 +7163,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 try { com.example.services.LksConnectionService.disconnectCall() } catch (_: Throwable) {}
             }
-            try { com.example.services.ActiveCallService.stop(context) } catch (_: Throwable) {}
+            try { com.example.services.ActiveCallService.stop(context, prevCall?.callId) } catch (_: Throwable) {}
             try { com.example.services.FloatingCallBubbleService.hide(context, prevCall?.callId) } catch (_: Throwable) {}
 
             if (status != CallStatus.IDLE && callEpoch.get() == teardownEpoch) {
