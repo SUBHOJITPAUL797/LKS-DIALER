@@ -892,4 +892,255 @@ class SignalingResilienceUnitTest {
         )
         ResilientDns.clearHealthStateForTest()
     }
+
+    @Test
+    fun iceTurnConfigManager_toleratesLowLossCellularLatencySpikesWithoutFalseWeakNetwork() {
+        // High TURN latency on 4G/5G bridge (920ms RTT, 3% loss, 35ms jitter) should stay Fair Connection (2 bars)
+        val first = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
+            smoothedRttMs = 920.0,
+            smoothedLossPercent = 3.0,
+            smoothedJitterMs = 35.0,
+            isVideoCall = false,
+            previousConsecutiveWeakWindows = 0
+        )
+        val second = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
+            smoothedRttMs = 920.0,
+            smoothedLossPercent = 3.0,
+            smoothedJitterMs = 35.0,
+            isVideoCall = false,
+            previousConsecutiveWeakWindows = first.nextConsecutiveWeakWindows
+        )
+        assertEquals(2, second.bars)
+        assertEquals("Fair Connection", second.badge)
+        assertEquals(0, second.nextConsecutiveWeakWindows)
+    }
+
+    @Test
+    fun iceTurnConfigManager_evaluateQualityIceRestartPreventsRestartStorms() {
+        // 1. Warmup grace (< 6s after ICE connected) must never restart
+        assertEquals(
+            com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.NONE,
+            com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
+                isAnswered = true,
+                isOnHold = false,
+                isRemoteMuted = false,
+                isIceConnected = true,
+                iceConnectedAgeMs = 4_000L,
+                iceRestartInFlight = false,
+                msSinceLastIceRestart = -1L,
+                iceRestartCountThisCall = 0,
+                consecutiveZeroInboundWindows = 10,
+                consecutiveSevereLossWindows = 12,
+                smoothedRttMs = 250.0,
+                smoothedLossPercent = 30.0
+            )
+        )
+
+        // 2. While another ICE restart is in flight or within 22s cooldown, never stack restarts
+        assertEquals(
+            com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.NONE,
+            com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
+                isAnswered = true,
+                isOnHold = false,
+                isRemoteMuted = false,
+                isIceConnected = true,
+                iceConnectedAgeMs = 15_000L,
+                iceRestartInFlight = true,
+                msSinceLastIceRestart = 25_000L,
+                iceRestartCountThisCall = 1,
+                consecutiveZeroInboundWindows = 8,
+                consecutiveSevereLossWindows = 12,
+                smoothedRttMs = 250.0,
+                smoothedLossPercent = 30.0
+            )
+        )
+        assertEquals(
+            com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.NONE,
+            com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
+                isAnswered = true,
+                isOnHold = false,
+                isRemoteMuted = false,
+                isIceConnected = true,
+                iceConnectedAgeMs = 15_000L,
+                iceRestartInFlight = false,
+                msSinceLastIceRestart = 10_000L,
+                iceRestartCountThisCall = 1,
+                consecutiveZeroInboundWindows = 8,
+                consecutiveSevereLossWindows = 12,
+                smoothedRttMs = 250.0,
+                smoothedLossPercent = 30.0
+            )
+        )
+
+        // 3. Remote mute must never falsely trigger ZERO_INBOUND_RTP restart
+        assertEquals(
+            com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.NONE,
+            com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
+                isAnswered = true,
+                isOnHold = false,
+                isRemoteMuted = true,
+                isIceConnected = true,
+                iceConnectedAgeMs = 20_000L,
+                iceRestartInFlight = false,
+                msSinceLastIceRestart = -1L,
+                iceRestartCountThisCall = 0,
+                consecutiveZeroInboundWindows = 8,
+                consecutiveSevereLossWindows = 0,
+                smoothedRttMs = 180.0,
+                smoothedLossPercent = 0.0
+            )
+        )
+
+        // 4. Cellular 990ms RTT with only 3% loss must NEVER trigger sustained-loss restart
+        assertEquals(
+            com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.NONE,
+            com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
+                isAnswered = true,
+                isOnHold = false,
+                isRemoteMuted = false,
+                isIceConnected = true,
+                iceConnectedAgeMs = 40_000L,
+                iceRestartInFlight = false,
+                msSinceLastIceRestart = 40_000L,
+                iceRestartCountThisCall = 0,
+                consecutiveZeroInboundWindows = 0,
+                consecutiveSevereLossWindows = 15,
+                smoothedRttMs = 990.0,
+                smoothedLossPercent = 3.0
+            )
+        )
+
+        // 5. Legitimate sustained 6s unmuted zero-inbound CGNAT drop after warmup & cooldown triggers ZERO_INBOUND_RTP
+        assertEquals(
+            com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.ZERO_INBOUND_RTP,
+            com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
+                isAnswered = true,
+                isOnHold = false,
+                isRemoteMuted = false,
+                isIceConnected = true,
+                iceConnectedAgeMs = 12_000L,
+                iceRestartInFlight = false,
+                msSinceLastIceRestart = 26_000L,
+                iceRestartCountThisCall = 1,
+                consecutiveZeroInboundWindows = 6,
+                consecutiveSevereLossWindows = 0,
+                smoothedRttMs = 220.0,
+                smoothedLossPercent = 1.0
+            )
+        )
+
+        // 6. Cap at 4 auto quality restarts per call
+        assertEquals(
+            com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.NONE,
+            com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
+                isAnswered = true,
+                isOnHold = false,
+                isRemoteMuted = false,
+                isIceConnected = true,
+                iceConnectedAgeMs = 60_000L,
+                iceRestartInFlight = false,
+                msSinceLastIceRestart = 40_000L,
+                iceRestartCountThisCall = 4,
+                consecutiveZeroInboundWindows = 10,
+                consecutiveSevereLossWindows = 12,
+                smoothedRttMs = 2000.0,
+                smoothedLossPercent = 35.0
+            )
+        )
+    }
+
+    @Test
+    fun resilientDns_hostCircuitBreakerOpensAfterRepeatedFailuresAndResetsOnSuccess() {
+        ResilientDns.clearHealthStateForTest()
+        val workerHost = "lks-dialer-call-notifier.subhojit.workers.dev"
+        val now = 1_000_000L
+
+        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now))
+
+        // First failure keeps circuit closed
+        ResilientDns.markHostConnectFailure(workerHost, now)
+        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 500L))
+
+        // Second failure opens circuit for 90s
+        ResilientDns.markHostConnectFailure(workerHost, now + 1_000L)
+        assertTrue(ResilientDns.isHostCircuitOpen(workerHost, now + 10_000L))
+
+        // Expires after 90s
+        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 95_000L))
+
+        // Re-open and verify immediate close on HTTP success
+        ResilientDns.markHostConnectFailure(workerHost, now + 100_000L)
+        ResilientDns.markHostConnectFailure(workerHost, now + 101_000L)
+        assertTrue(ResilientDns.isHostCircuitOpen(workerHost, now + 102_000L))
+        ResilientDns.recordHostSuccess(workerHost)
+        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 103_000L))
+
+        ResilientDns.clearHealthStateForTest()
+    }
+
+    @Test
+    fun iceTurnConfigManager_buildRtcConfigurationUsesCellularSafeJitterAndUnwritableThresholds() {
+        val rtcConfig = com.example.webrtc.IceTurnConfigManager.buildRtcConfiguration(
+            com.example.webrtc.IceTurnConfigManager.buildDefaultGlobalIceServers()
+        )
+        assertEquals(120, rtcConfig.audioJitterBufferMaxPackets)
+        org.junit.Assert.assertFalse(rtcConfig.audioJitterBufferFastAccelerate)
+        assertEquals(10_000, rtcConfig.iceUnwritableTimeMs)
+        assertEquals(5, rtcConfig.iceUnwritableMinChecks)
+        assertEquals(15_000, rtcConfig.iceBackupCandidatePairPingInterval)
+        assertTrue(rtcConfig.presumeWritableWhenFullyRelayed)
+        org.junit.Assert.assertFalse(rtcConfig.suspendBelowMinBitrate)
+    }
+
+    @Test
+    fun iceTurnConfigManager_shouldTriggerAudioFocusHoldPreventsSpuriousBluetoothAndStartupHolds() {
+        val audioFocusLoss = -1
+        val audioFocusLossTransient = -2
+
+        // 1. Within 5s startup grace, neither LOSS nor LOSS_TRANSIENT triggers hold without an active GSM call
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldTriggerAudioFocusHold(
+                focusChange = audioFocusLoss,
+                msSinceFocusGrant = 1_200L,
+                isCellularCallActive = false,
+                telephonyCheckAvailable = false
+            )
+        )
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldTriggerAudioFocusHold(
+                focusChange = audioFocusLossTransient,
+                msSinceFocusGrant = 2_500L,
+                isCellularCallActive = false,
+                telephonyCheckAvailable = true
+            )
+        )
+
+        // 2. When telephony state confirms NO GSM call is active, BT/system focus blips never silence VoIP
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldTriggerAudioFocusHold(
+                focusChange = audioFocusLossTransient,
+                msSinceFocusGrant = 20_000L,
+                isCellularCallActive = false,
+                telephonyCheckAvailable = true
+            )
+        )
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldTriggerAudioFocusHold(
+                focusChange = audioFocusLoss,
+                msSinceFocusGrant = 20_000L,
+                isCellularCallActive = false,
+                telephonyCheckAvailable = true
+            )
+        )
+
+        // 3. Real GSM call active always triggers hold immediately (even right after VoIP focus grant)
+        assertTrue(
+            com.example.webrtc.IceTurnConfigManager.shouldTriggerAudioFocusHold(
+                focusChange = audioFocusLossTransient,
+                msSinceFocusGrant = 400L,
+                isCellularCallActive = true,
+                telephonyCheckAvailable = true
+            )
+        )
+    }
 }

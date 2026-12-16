@@ -32,9 +32,13 @@ internal object ResilientDns : Dns {
     )
 
     private const val UNHEALTHY_IP_TTL_MS = 120_000L
+    private const val HOST_CIRCUIT_OPEN_MS = 90_000L
+    private const val HOST_FAILURE_THRESHOLD = 2
 
     private val cache = ConcurrentHashMap<String, CachedEntry>()
     private val unhealthyAddresses = ConcurrentHashMap<String, Long>()
+    private val hostFailureCounts = ConcurrentHashMap<String, Int>()
+    private val hostCircuitOpenUntil = ConcurrentHashMap<String, Long>()
 
     // Direct-IP URLs require zero DNS resolution to reach Cloudflare / Google DoH endpoints
     private val dohHttpClient: OkHttpClient by lazy {
@@ -51,6 +55,33 @@ internal object ResilientDns : Dns {
         if (hostname.isBlank()) return
         unhealthyAddresses["$hostname|$hostIp"] = System.currentTimeMillis()
         Log.w(TAG, "Demoted unreachable IP $hostIp for $hostname for ${UNHEALTHY_IP_TTL_MS / 1000}s")
+    }
+
+    fun markHostConnectFailure(hostname: String, nowMs: Long = System.currentTimeMillis()) {
+        if (hostname.isBlank()) return
+        val newCount = (hostFailureCounts[hostname] ?: 0) + 1
+        hostFailureCounts[hostname] = newCount
+        if (newCount >= HOST_FAILURE_THRESHOLD) {
+            hostCircuitOpenUntil[hostname] = nowMs + HOST_CIRCUIT_OPEN_MS
+            Log.w(TAG, "Opened host circuit breaker for $hostname for ${HOST_CIRCUIT_OPEN_MS / 1000}s after $newCount transport failures")
+        }
+    }
+
+    fun recordHostSuccess(hostname: String) {
+        if (hostname.isBlank()) return
+        hostFailureCounts.remove(hostname)
+        hostCircuitOpenUntil.remove(hostname)
+    }
+
+    fun isHostCircuitOpen(hostname: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (hostname.isBlank()) return false
+        val openUntil = hostCircuitOpenUntil[hostname] ?: return false
+        if (nowMs >= openUntil) {
+            hostCircuitOpenUntil.remove(hostname)
+            hostFailureCounts.remove(hostname)
+            return false
+        }
+        return true
     }
 
     internal fun sortHealthyFirst(hostname: String, addresses: List<InetAddress>, nowMs: Long = System.currentTimeMillis()): List<InetAddress> {
@@ -72,6 +103,8 @@ internal object ResilientDns : Dns {
 
     internal fun clearHealthStateForTest() {
         unhealthyAddresses.clear()
+        hostFailureCounts.clear()
+        hostCircuitOpenUntil.clear()
         cache.clear()
     }
 

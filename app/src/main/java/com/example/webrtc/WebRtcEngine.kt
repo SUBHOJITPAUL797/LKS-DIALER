@@ -704,8 +704,12 @@ class WebRtcEngine private constructor(private val context: Context) {
             .setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
                 override fun onWebRtcAudioRecordStart() {
                     voiceIsolationProcessor.reset()
-                    if (_state.value.callStatus == CallStatus.RINGING || com.example.util.LksIncomingRingtonePlayer.isRinging) {
+                    val st = _state.value
+                    if (st.callStatus == CallStatus.RINGING || com.example.util.LksIncomingRingtonePlayer.isRinging) {
                         try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
+                    } else if (st.callStatus == CallStatus.ANSWERED && !st.isOnHold) {
+                        try { audioDeviceModule?.setMicrophoneMute(st.isMuted) } catch (_: Exception) {}
+                        try { localAudioTrack?.setEnabled(!st.isMuted) } catch (_: Exception) {}
                     }
                     Log.i("WebRtcEngine", "WebRTC AudioRecord started - attaching hardware DSP NoiseSuppressor/AEC + StudioVoiceIsolation")
                     attachHardwareDspAudioEffects()
@@ -739,8 +743,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                         return
                     }
                     Log.i("WebRtcEngine", "WebRTC AudioTrack started - reasserting route & injecting recording tap")
-                    audioRouteManager.reassertCurrentRoute()
-                    hookWebRtcAudioTrackPlayout()
+                    val st = _state.value
+                    if (st.callStatus == CallStatus.ANSWERED && !st.isOnHold) {
+                        unmuteAllAudioTracks()
+                    } else {
+                        audioRouteManager.reassertCurrentRoute()
+                        hookWebRtcAudioTrackPlayout()
+                    }
                 }
                 override fun onWebRtcAudioTrackStop() {
                     Log.i("WebRtcEngine", "WebRTC AudioTrack stopped")
@@ -1056,6 +1065,12 @@ class WebRtcEngine private constructor(private val context: Context) {
      */
     fun unmuteAllAudioTracks() {
         try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+            if (am != null) {
+                try {
+                    am.isMicrophoneMute = _state.value.isMuted
+                } catch (_: Exception) {}
+            }
             try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
             if (!_state.value.isMuted) {
                 try { audioDeviceModule?.setMicrophoneMute(false) } catch (_: Exception) {}
@@ -1084,12 +1099,13 @@ class WebRtcEngine private constructor(private val context: Context) {
 
     /**
      * Guarantees zero-delay two-way voice audio immediately upon call answer.
-     * Unmutes immediately (0ms) and re-asserts at 120ms and 400ms to override any delayed OEM AudioHAL transition.
+     * Unmutes immediately (0ms) and re-asserts across 150ms, 450ms, and 1000ms to override any delayed
+     * OEM AudioHAL or Bluetooth HFP SCO transition.
      */
     private fun scheduleZeroDelayPostAnswerAudioVerification(callId: String) {
         unmuteAllAudioTracks()
         scope.launch(Dispatchers.Main) {
-            for (waitMs in longArrayOf(120L, 400L)) {
+            for (waitMs in longArrayOf(150L, 300L, 550L)) {
                 delay(waitMs)
                 if (_state.value.activeCall?.callId == callId &&
                     _state.value.callStatus == CallStatus.ANSWERED &&
@@ -1707,6 +1723,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                 if (newState == PeerConnection.PeerConnectionState.CONNECTED) {
                     reconnectJob?.cancel()
                     reconnectJob = null
+                    callSession.iceConnectedAtMs = System.currentTimeMillis()
+                    callSession.iceRestartInFlight = false
+                    callSession.consecutiveZeroInboundWindows = 0
+                    callSession.consecutiveSevereLossWindows = 0
+                    callSession.consecutiveWeakWindows = 0
                     val currentStatus = _state.value.callStatus
                     if (currentStatus == CallStatus.ANSWERED) {
                         _state.value = _state.value.copy(
@@ -1728,7 +1749,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     // Check immediately if remote peer ended the call before attempting seamless ICE restart
                     verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
                     Log.w("WebRtcEngine", "PeerConnectionState=FAILED for $callId — delegating to seamless ICE restart recovery")
-                    triggerSeamlessIceRestart(callId, isCaller)
+                    triggerSeamlessIceRestart(callId, isCaller, isFatalOrHandoff = true)
                 }
             }
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
@@ -1738,13 +1759,18 @@ class WebRtcEngine private constructor(private val context: Context) {
                     PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> {
                         reconnectJob?.cancel()
                         reconnectJob = null
+                        val nowConnected = System.currentTimeMillis()
+                        callSession.iceConnectedAtMs = nowConnected
+                        callSession.iceRestartInFlight = false
+                        callSession.consecutiveZeroInboundWindows = 0
+                        callSession.consecutiveSevereLossWindows = 0
+                        callSession.consecutiveWeakWindows = 0
                         var postAnswerMs = -1L
                         var localSdpToIceMs = -1L
                         com.example.util.logging.LksLogger.mutateCallDiagnostic(callId) {
-                            val now = System.currentTimeMillis()
-                            if (it.iceConnectedAtMs == 0L) it.iceConnectedAtMs = now
-                            if (it.answeredAtMs > 0L) postAnswerMs = now - it.answeredAtMs
-                            if (it.localAnswerSetAtMs > 0L) localSdpToIceMs = now - it.localAnswerSetAtMs
+                            if (it.iceConnectedAtMs == 0L) it.iceConnectedAtMs = nowConnected
+                            if (it.answeredAtMs > 0L) postAnswerMs = nowConnected - it.answeredAtMs
+                            if (it.localAnswerSetAtMs > 0L) localSdpToIceMs = nowConnected - it.localAnswerSetAtMs
                         }
                         com.example.util.logging.LksLogger.event(
                             "WEBRTC_ICE",
@@ -1791,7 +1817,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                      peerConnection?.iceConnectionState() == PeerConnection.IceConnectionState.FAILED)) {
                                     verifyRemoteHangupOnTransportDisconnect(callId, isCaller)
                                     Log.i("WebRtcEngine", "ICE DISCONNECTED for 3.5s ── triggering proactive ICE restart")
-                                    triggerSeamlessIceRestart(callId, isCaller)
+                                    triggerSeamlessIceRestart(callId, isCaller, isFatalOrHandoff = true)
                                 }
                                 delay(10500)
                                 if (_state.value.activeCall?.callId == callId &&
@@ -1818,7 +1844,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                         if (_state.value.callStatus == CallStatus.ANSWERED) {
                             _state.value = _state.value.copy(connectionStatusText = "Connection Failed • Retrying...")
                         }
-                        triggerSeamlessIceRestart(callId, isCaller)
+                        triggerSeamlessIceRestart(callId, isCaller, isFatalOrHandoff = true)
                         if (reconnectJob == null || reconnectJob?.isActive == false) {
                             reconnectJob = scope.launch {
                                 delay(15000)
@@ -2360,7 +2386,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (!IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    withTimeoutOrNull(450L) { getFreshIceServers() }
+                    withTimeoutOrNull(1200L) { getFreshIceServers() }
                 } catch (_: Exception) {}
                 withContext(Dispatchers.Main) {
                     createAndPreNegotiate()
@@ -2595,13 +2621,38 @@ class WebRtcEngine private constructor(private val context: Context) {
     @Volatile
     private var lastIceRestartTriggerMs: Long = 0L
 
-    private fun triggerSeamlessIceRestart(callId: String, isCaller: Boolean) {
+    private fun triggerSeamlessIceRestart(callId: String, isCaller: Boolean, isFatalOrHandoff: Boolean = false) {
         val activeCall = _state.value.activeCall ?: return
         if (activeCall.callId != callId || isCallTerminated(callId)) return
         if (_state.value.callStatus != CallStatus.ANSWERED) return
         val now = System.currentTimeMillis()
-        if (now - lastIceRestartTriggerMs < 1500L) return
+        val minCooldownMs = if (isFatalOrHandoff) 5_000L else 22_000L
+        if (now - lastIceRestartTriggerMs < minCooldownMs) {
+            Log.d("WebRtcEngine", "🛡️ Skipping ICE restart for $callId (cooldown ${(now - lastIceRestartTriggerMs)}ms < ${minCooldownMs}ms, fatal=$isFatalOrHandoff)")
+            return
+        }
+        if (!isFatalOrHandoff && callSession.iceRestartInFlight && (now - callSession.iceRestartStartedAtMs) < 15_000L) {
+            Log.d("WebRtcEngine", "🛡️ Skipping ICE restart for $callId — previous ICE restart still negotiating")
+            return
+        }
         lastIceRestartTriggerMs = now
+        callSession.iceRestartInFlight = true
+        callSession.iceRestartStartedAtMs = now
+        callSession.iceRestartCountThisCall += 1
+        callSession.consecutiveZeroInboundWindows = 0
+        callSession.consecutiveSevereLossWindows = 0
+        callSession.lastStatsPacketsReceived = 0L
+        callSession.smoothedRttMs = -1.0
+
+        scope.launch {
+            delay(14_000L)
+            if (_state.value.activeCall?.callId == callId &&
+                callSession.iceRestartInFlight &&
+                callSession.iceRestartStartedAtMs == now
+            ) {
+                callSession.iceRestartInFlight = false
+            }
+        }
 
         scope.launch {
             com.example.util.logging.LksLogger.mutateCallDiagnostic(callId) { it.iceRestartCount += 1 }
@@ -2702,13 +2753,21 @@ class WebRtcEngine private constructor(private val context: Context) {
                                         Log.i("WebRtcEngine", "Caller uploaded & pushed ICE restart offerSdp for $callId (staleAnswerUfrag=${callSession.stalePreRestartAnswerIceUfrag ?: "-"})")
                                     }
                                     override fun onSetFailure(error: String?) {
+                                        callSession.iceRestartInFlight = false
                                         Log.w("WebRtcEngine", "Caller ICE restart setLocalDescription failed ($error)")
                                     }
                                 }, tunedDesc)
+                            } else {
+                                callSession.iceRestartInFlight = false
                             }
+                        }
+                        override fun onCreateFailure(error: String?) {
+                            callSession.iceRestartInFlight = false
+                            Log.w("WebRtcEngine", "Caller ICE restart createOffer failed ($error)")
                         }
                     }, constraints)
                 } catch (e: Exception) {
+                    callSession.iceRestartInFlight = false
                     Log.w("WebRtcEngine", "Caller ICE restart failed: ${e.message}")
                 }
             } else {
@@ -2722,6 +2781,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     firestore.collection("calls").document(callId)
                         .set(mapOf("iceRestartRequested" to reqTs), com.google.firebase.firestore.SetOptions.merge())
                 } catch (e: Exception) {
+                    callSession.iceRestartInFlight = false
                     Log.w("WebRtcEngine", "Failed to request ICE restart: ${e.message}")
                 }
             }
@@ -2739,7 +2799,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                         val activeId = _state.value.activeCall?.callId
                         if (activeId != null) {
                             Log.i("WebRtcEngine", "Default network switch detected ($activeNet -> $network) ── initiating seamless ICE restart")
-                            triggerSeamlessIceRestart(activeId, _state.value.isCaller)
+                            triggerSeamlessIceRestart(activeId, _state.value.isCaller, isFatalOrHandoff = true)
                         }
                     }
                     activeNet = network
@@ -2976,9 +3036,9 @@ class WebRtcEngine private constructor(private val context: Context) {
 
             val needsFreshTurnBeforePc = !IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)
 
-            // Safety fallback: Give createOffer (and optional 550ms TURN refresh) time to finish local SDP synthesis.
+            // Safety fallback: Give createOffer (and optional 1200ms TURN refresh) time to finish local SDP synthesis.
             scope.launch {
-                delay(if (needsFreshTurnBeforePc) 950L else 450L)
+                delay(if (needsFreshTurnBeforePc) 1450L else 450L)
                 sendPushToCallee(null)
             }
 
@@ -3104,15 +3164,21 @@ class WebRtcEngine private constructor(private val context: Context) {
             }, constraints)
             }
 
+            // Start Microphone/PhoneCall Foreground Service BEFORE PeerConnection creates AudioRecord
+            // so Android 14+ (Samsung One UI / Xiaomi HyperOS) never blocks background mic capture.
+            com.example.services.ActiveCallService.start(context, newCall.callId, callType.name)
+            headsetButtonManager.startListening()
+
             // ⚡ CRITICAL FOR 0ms ONLINE RINGING & LIVE CELLULAR TURN:
-            // If Cloudflare TURN credentials expired (>4 min old), mint fresh ones off-thread (capped at 550ms)
+            // If Cloudflare TURN credentials expired (>4 min old), mint fresh ones off-thread (capped at 1200ms
+            // so even if Cloudflare Worker is blocked on BSNL 4G, direct speed.cloudflare.com TURN minting succeeds)
             // so the PeerConnection starts gathering live `typ relay` candidates immediately on symmetric CGNAT!
             if (needsFreshTurnBeforePc) {
                 scope.launch(Dispatchers.IO) {
                     try {
-                        withTimeoutOrNull(550L) { getFreshIceServers() }
+                        withTimeoutOrNull(1200L) { getFreshIceServers() }
                     } catch (_: Exception) {}
-                    // If network took >550ms, keep refreshing in background so setConfiguration upgrades PC immediately
+                    // If network took >1200ms, keep refreshing in background so setConfiguration upgrades PC immediately
                     fetchIceServersAsync {}
                     startPeerConnectionAndOffer()
                 }
@@ -3124,10 +3190,6 @@ class WebRtcEngine private constructor(private val context: Context) {
             listenToActiveCall(newCall.callId, isCaller = true)
             listenForIceCandidates(newCall.callId, isCaller = true)
 
-            // Start Foreground Service, Telecom registration, AudioManager routing, and connecting tone
-            // AFTER createOffer and listeners are already running!
-            com.example.services.ActiveCallService.start(context, newCall.callId, callType.name)
-            headsetButtonManager.startListening()
             scope.launch {
                 try {
                     com.example.services.LksTelecomManager.reportOutgoingCall(context, newCall.callId, calleeName, calleeNumber, callType)
@@ -3965,20 +4027,37 @@ class WebRtcEngine private constructor(private val context: Context) {
         try { audioDeviceModule?.setMicrophoneMute(_state.value.isMuted) } catch (_: Exception) {}
         configureAudio(type)
 
-        // Reuse pre-warmed PeerConnection (or create right away) so it is ready the moment offerSdp is resolved
-        reuseOrCreatePeerConnectionForAnswer(callId = callId, callType = type)
-        scheduleZeroDelayPostAnswerAudioVerification(callId)
-        if (type == CallType.VIDEO) {
-            startVideoCaptureIfNeeded()
+        val needFreshTurnForNewPc = peerConnection == null &&
+            !IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)
+
+        fun finishBackgroundAnswerSetup() {
+            if (isCallTerminated(callId) || _state.value.activeCall?.callId != callId) return
+            // Reuse pre-warmed PeerConnection (or create right away) so it is ready the moment offerSdp is resolved
+            reuseOrCreatePeerConnectionForAnswer(callId = callId, callType = type)
+            scheduleZeroDelayPostAnswerAudioVerification(callId)
+            if (type == CallType.VIDEO) {
+                startVideoCaptureIfNeeded()
+            }
+            val latestOffer = _state.value.activeCall?.offerSdp ?: cachedIncomingOfferSdp
+            if (!latestOffer.isNullOrBlank()) {
+                _state.value = _state.value.copy(
+                    activeCall = _state.value.activeCall?.copy(offerSdp = latestOffer)
+                )
+                processOfferSdpIfAvailable()
+            }
         }
 
-        // Concurrently race Source.SERVER + REST fallback from attempt 1 to acquire offerSdp AND caller TURN relay candidates
-        val initialOffer = currentCall?.offerSdp ?: cachedIncomingOfferSdp
-        if (!initialOffer.isNullOrBlank()) {
-            _state.value = _state.value.copy(
-                activeCall = _state.value.activeCall?.copy(offerSdp = initialOffer)
-            )
-            processOfferSdpIfAvailable()
+        if (needFreshTurnForNewPc) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    withTimeoutOrNull(1200L) { getFreshIceServers() }
+                } catch (_: Exception) {}
+                withContext(Dispatchers.Main) {
+                    finishBackgroundAnswerSetup()
+                }
+            }
+        } else {
+            finishBackgroundAnswerSetup()
         }
         postAnswerSyncJob?.cancel()
         postAnswerSyncJob = scope.launch(Dispatchers.IO) {
@@ -4663,7 +4742,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             if (needFreshTurnForNewPc) {
                 scope.launch(Dispatchers.IO) {
                     try {
-                        withTimeoutOrNull(450L) { getFreshIceServers() }
+                        withTimeoutOrNull(1200L) { getFreshIceServers() }
                     } catch (_: Exception) {}
                     withContext(Dispatchers.Main) {
                         finishDirectAnswer()
@@ -5418,7 +5497,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             if (isCaller && iceRestartTs > lastProcessedIceRestartTimestamp && _state.value.callStatus == CallStatus.ANSWERED) {
                 lastProcessedIceRestartTimestamp = iceRestartTs
                 Log.i("WebRtcEngine", "Peer requested ICE restart ($iceRestartTs) — initiating IceRestart as caller")
-                triggerSeamlessIceRestart(call.callId, isCaller = true)
+                triggerSeamlessIceRestart(call.callId, isCaller = true, isFatalOrHandoff = false)
             }
 
             // ⚡ Early ICE Tunnel: If Caller receives preAnswerSdp while still in CALLING/RINGING,
@@ -5447,7 +5526,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                         else -> "Connecting P2P..."
                     }
                 )
-                unmuteAllAudioTracks()
+                scheduleZeroDelayPostAnswerAudioVerification(finalEffectiveCall.callId)
                 // Phase 3: Reliable call logs — record outgoing call start immediately on answer
                 com.example.data.repository.FirebaseManager.getInstance(context).recordCallStarted(
                     callId = finalEffectiveCall.callId,
@@ -5523,7 +5602,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     if (it.remoteAnswerSetAtMs == 0L) it.remoteAnswerSetAtMs = System.currentTimeMillis()
                                 }
                                 drainQueuedRemoteIceCandidates()
-                                unmuteAllAudioTracks()
+                                scheduleZeroDelayPostAnswerAudioVerification(finalEffectiveCall.callId)
                                 if (isDirectVideoCall || answerHasVideoNow) {
                                     _state.value = _state.value.copy(
                                         callType = CallType.VIDEO,
@@ -5572,7 +5651,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     callType = if (isDirectVideoCall || answerHasVideoNow) CallType.VIDEO else _state.value.callType,
                     activeCall = if (isDirectVideoCall || answerHasVideoNow) (_state.value.activeCall ?: call).copy(callType = CallType.VIDEO) else (_state.value.activeCall ?: call)
                 )
-                unmuteAllAudioTracks()
+                scheduleZeroDelayPostAnswerAudioVerification(finalEffectiveCall.callId)
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                     try {
                         com.example.services.LksConnectionService.setCallActive()
@@ -6333,32 +6412,72 @@ class WebRtcEngine private constructor(private val context: Context) {
                     callSession.smoothedLossRate = smoothedLoss
                     callSession.smoothedJitterMs = smoothedJitter
 
+                    val now = System.currentTimeMillis()
+                    if (callSession.iceRestartInFlight && (now - callSession.iceRestartStartedAtMs) >= 15_000L) {
+                        callSession.iceRestartInFlight = false
+                    }
+                    val isIceConn = isPeerOrIceConnected()
+                    val iceConnectedAgeMs = if (callSession.iceConnectedAtMs > 0L) {
+                        now - callSession.iceConnectedAtMs
+                    } else {
+                        _state.value.callDurationSeconds * 1000L
+                    }
+
                     // Silent UDP / CGNAT dead-air & sustained severe packet-loss auto-heal watchdog:
-                    if (_state.value.callStatus == CallStatus.ANSWERED && !_state.value.isOnHold && _state.value.callDurationSeconds >= 4) {
-                        if (deltaReceived == 0L) {
+                    if (_state.value.callStatus == CallStatus.ANSWERED &&
+                        !_state.value.isOnHold &&
+                        isIceConn &&
+                        !callSession.iceRestartInFlight &&
+                        iceConnectedAgeMs >= 6_000L
+                    ) {
+                        if (deltaReceived == 0L && !_state.value.isRemoteMuted) {
                             callSession.consecutiveZeroInboundWindows += 1
-                            if (callSession.consecutiveZeroInboundWindows >= 4) {
+                        } else {
+                            callSession.consecutiveZeroInboundWindows = 0
+                        }
+
+                        val isSevereWindow = (smoothedLoss >= 25.0) ||
+                            (smoothedLoss >= 12.0 && smoothedRtt >= 1100.0) ||
+                            (smoothedRtt >= 1800.0)
+                        if (isSevereWindow) {
+                            callSession.consecutiveSevereLossWindows += 1
+                        } else {
+                            callSession.consecutiveSevereLossWindows = 0
+                        }
+
+                        val msSinceLastRestart = if (lastIceRestartTriggerMs > 0L) {
+                            now - lastIceRestartTriggerMs
+                        } else {
+                            -1L
+                        }
+                        when (IceTurnConfigManager.evaluateQualityIceRestart(
+                            isAnswered = true,
+                            isOnHold = _state.value.isOnHold,
+                            isRemoteMuted = _state.value.isRemoteMuted,
+                            isIceConnected = isIceConn,
+                            iceConnectedAgeMs = iceConnectedAgeMs,
+                            iceRestartInFlight = callSession.iceRestartInFlight,
+                            msSinceLastIceRestart = msSinceLastRestart,
+                            iceRestartCountThisCall = callSession.iceRestartCountThisCall,
+                            consecutiveZeroInboundWindows = callSession.consecutiveZeroInboundWindows,
+                            consecutiveSevereLossWindows = callSession.consecutiveSevereLossWindows,
+                            smoothedRttMs = smoothedRtt,
+                            smoothedLossPercent = smoothedLoss
+                        )) {
+                            IceTurnConfigManager.QualityIceRestartReason.ZERO_INBOUND_RTP -> {
                                 callSession.consecutiveZeroInboundWindows = 0
                                 val activeId = _state.value.activeCall?.callId
                                 if (!activeId.isNullOrBlank()) {
-                                    Log.w("WebRtcEngine", "🛡️ Detected 4s of zero inbound RTP packets (silent CGNAT drop) ── triggering proactive seamless ICE restart")
+                                    Log.w("WebRtcEngine", "🛡️ Detected 6s of zero inbound RTP packets (silent CGNAT drop) ── triggering proactive seamless ICE restart")
                                     com.example.util.logging.LksLogger.selfHealEvent(
                                         subsystem = "CALL_AUDIO_QUALITY",
                                         actionName = "ZERO_INBOUND_RTP_ICE_RECOVERY",
                                         details = mapOf("callId" to activeId, "rttMs" to smoothedRtt.toInt())
                                     )
-                                    triggerSeamlessIceRestart(activeId, _state.value.isCaller)
+                                    triggerSeamlessIceRestart(activeId, _state.value.isCaller, isFatalOrHandoff = false)
                                 }
                             }
-                        } else {
-                            callSession.consecutiveZeroInboundWindows = 0
-                        }
-
-                        // Sustained severe voice loss (>= 20% loss or >= 850ms RTT for ~8s): migrate to a cleaner route via ICE restart
-                        if (smoothedLoss >= 20.0 || smoothedRtt >= 850.0) {
-                            callSession.consecutiveSevereLossWindows += 1
-                            val now = System.currentTimeMillis()
-                            if (callSession.consecutiveSevereLossWindows >= 8 && (now - callSession.lastLossRecoveryRestartMs) >= 35_000L) {
+                            IceTurnConfigManager.QualityIceRestartReason.SUSTAINED_LOSS -> {
                                 callSession.consecutiveSevereLossWindows = 0
                                 callSession.lastLossRecoveryRestartMs = now
                                 val activeId = _state.value.activeCall?.callId
@@ -6374,28 +6493,32 @@ class WebRtcEngine private constructor(private val context: Context) {
                                             "jitterMs" to smoothedJitter.toInt()
                                         )
                                     )
-                                    triggerSeamlessIceRestart(activeId, _state.value.isCaller)
+                                    triggerSeamlessIceRestart(activeId, _state.value.isCaller, isFatalOrHandoff = false)
                                 }
                             }
-                        } else {
-                            callSession.consecutiveSevereLossWindows = 0
+                            IceTurnConfigManager.QualityIceRestartReason.NONE -> {}
                         }
                     } else {
                         callSession.consecutiveZeroInboundWindows = 0
                         callSession.consecutiveSevereLossWindows = 0
                     }
 
+                    val isQualityWarmingUp = !isIceConn ||
+                        iceConnectedAgeMs < 3_500L ||
+                        callSession.iceRestartInFlight ||
+                        (rttMs < 0.0 && totalPacketsReceived < 5L)
+
                     val assessment = IceTurnConfigManager.assessCallQuality(
                         smoothedRttMs = smoothedRtt,
                         smoothedLossPercent = smoothedLoss,
                         smoothedJitterMs = smoothedJitter,
                         isVideoCall = _state.value.callType == CallType.VIDEO,
-                        previousConsecutiveWeakWindows = callSession.consecutiveWeakWindows
+                        previousConsecutiveWeakWindows = if (isQualityWarmingUp) 0 else callSession.consecutiveWeakWindows
                     )
-                    callSession.consecutiveWeakWindows = assessment.nextConsecutiveWeakWindows
+                    callSession.consecutiveWeakWindows = if (isQualityWarmingUp) 0 else assessment.nextConsecutiveWeakWindows
 
-                    val bars = assessment.bars
-                    val badge = assessment.badge
+                    val bars = if (isQualityWarmingUp && assessment.bars < 2) 2 else assessment.bars
+                    val badge = if (isQualityWarmingUp && assessment.bars < 2) "Fair Connection" else assessment.badge
 
                     // Compute real-time audio codec bitrate (kbps) from RTP byte deltas
                     val nowStatsMs = System.currentTimeMillis()

@@ -131,6 +131,10 @@ internal class ActiveCallSessionContext(
     @Volatile var consecutiveSevereLossWindows: Int = 0
     @Volatile var lastLossRecoveryRestartMs: Long = 0L
     @Volatile var consecutiveZeroInboundWindows: Int = 0
+    @Volatile var iceRestartInFlight: Boolean = false
+    @Volatile var iceRestartStartedAtMs: Long = 0L
+    @Volatile var iceConnectedAtMs: Long = 0L
+    @Volatile var iceRestartCountThisCall: Int = 0
     val sentIceCandidateHashes = ConcurrentHashMap.newKeySet<String>()
     val processedCandidateStrings = ConcurrentHashMap.newKeySet<String>()
     val localGatheredCandidates = CopyOnWriteArrayList<String>()
@@ -175,6 +179,10 @@ internal class ActiveCallSessionContext(
         consecutiveSevereLossWindows = 0
         lastLossRecoveryRestartMs = 0L
         consecutiveZeroInboundWindows = 0
+        iceRestartInFlight = false
+        iceRestartStartedAtMs = 0L
+        iceConnectedAtMs = 0L
+        iceRestartCountThisCall = 0
         sentIceCandidateHashes.clear()
         processedCandidateStrings.clear()
         localGatheredCandidates.clear()

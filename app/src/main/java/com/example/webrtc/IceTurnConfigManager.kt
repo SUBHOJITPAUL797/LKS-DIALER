@@ -35,10 +35,19 @@ internal object IceTurnConfigManager {
                     }
                 }
             }
-            .connectTimeout(2200, TimeUnit.MILLISECONDS)
-            .readTimeout(2800, TimeUnit.MILLISECONDS)
-            .writeTimeout(2200, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(true)
+            .connectTimeout(1600, TimeUnit.MILLISECONDS)
+            .readTimeout(2400, TimeUnit.MILLISECONDS)
+            .writeTimeout(1800, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    private val turnWorkerFastClient: OkHttpClient by lazy {
+        turnHttpClient.newBuilder()
+            .connectTimeout(950, TimeUnit.MILLISECONDS)
+            .readTimeout(1600, TimeUnit.MILLISECONDS)
+            .writeTimeout(1400, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
 
@@ -92,16 +101,19 @@ internal object IceTurnConfigManager {
             pruneTurnPorts = false
             // QoS & Real-Time Low-Latency HD Voice Optimization:
             // - enableDscp: Marks voice RTP packets with DiffServ Expedited Forwarding (EF) so Wi-Fi WMM & LTE/5G prioritize speech
-            // - audioJitterBufferMaxPackets = 60 & FastAccelerate = true: Prevents multi-second lag buildup and catches up immediately after jitter spikes
+            // - audioJitterBufferMaxPackets = 120 & FastAccelerate = false: Gives cellular TURN jitter bursts
+            //   headroom without aggressive NetEq underruns or robotic time-stretching
             // - suspendBelowMinBitrate = false: Never mute/suspend audio on weak cellular signal
+            // - iceUnwritableTimeMs = 10_000 & minChecks = 5: Prevents transient 4G/5G carrier spikes from
+            //   falsely flipping a healthy TURN relay pair to DISCONNECTED ("Reconnecting...")
             enableDscp = true
-            audioJitterBufferMaxPackets = 60
-            audioJitterBufferFastAccelerate = true
+            audioJitterBufferMaxPackets = 120
+            audioJitterBufferFastAccelerate = false
             suspendBelowMinBitrate = false
             presumeWritableWhenFullyRelayed = true
-            iceBackupCandidatePairPingInterval = 10_000
-            iceUnwritableTimeMs = 4_000
-            iceUnwritableMinChecks = 4
+            iceBackupCandidatePairPingInterval = 15_000
+            iceUnwritableTimeMs = 10_000
+            iceUnwritableMinChecks = 5
         }
     }
 
@@ -355,39 +367,56 @@ internal object IceTurnConfigManager {
         workerSecretProvider: () -> String
     ): List<PeerConnection.IceServer>? {
         var workerParsed: List<PeerConnection.IceServer>? = null
-        try {
-            val workerUrl = workerUrlProvider()
-                .removeSuffix("/").let { if (it.endsWith("/call")) it.dropLast(5) else it }
-            val req = Request.Builder()
-                .url("$workerUrl/turn-credentials")
-                .addHeader("X-Worker-Secret", workerSecretProvider())
-                .addHeader("User-Agent", "LKS-Dialer-Android")
-                .get()
-                .build()
-            turnHttpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string() ?: ""
-                    val parsed = parseIceServersFromJson(body)
-                    if (areIceServersFresh(parsed, minRemainingSec = 75L)) {
-                        saveCachedIceServers(context, body)
-                        return parsed
-                    } else if (hasActiveCloudflareTurnServer(parsed)) {
-                        val exp = extractCloudflareTurnExpiryEpochSec(parsed)
-                        val rem = if (exp != null) exp - (System.currentTimeMillis() / 1000L) else -999L
-                        com.example.util.logging.LksLogger.w(
-                            "WebRtcEngine",
-                            "Worker returned stale/expired Cloudflare TURN credential (remaining=${rem}s) — minting fresh credential directly"
-                        )
+        val workerUrl = workerUrlProvider()
+            .removeSuffix("/").let { if (it.endsWith("/call")) it.dropLast(5) else it }
+        val workerHost = try { java.net.URL(workerUrl).host ?: "" } catch (_: Exception) { "" }
+        val skipWorkerForOutage = workerHost.isNotBlank() && ResilientDns.isHostCircuitOpen(workerHost)
+
+        if (!skipWorkerForOutage) {
+            try {
+                val req = Request.Builder()
+                    .url("$workerUrl/turn-credentials")
+                    .addHeader("X-Worker-Secret", workerSecretProvider())
+                    .addHeader("User-Agent", "LKS-Dialer-Android")
+                    .get()
+                    .build()
+                turnWorkerFastClient.newCall(req).execute().use { resp ->
+                    if (workerHost.isNotBlank()) ResilientDns.recordHostSuccess(workerHost)
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string() ?: ""
+                        val parsed = parseIceServersFromJson(body)
+                        if (areIceServersFresh(parsed, minRemainingSec = 75L)) {
+                            saveCachedIceServers(context, body)
+                            return parsed
+                        } else if (hasActiveCloudflareTurnServer(parsed)) {
+                            val exp = extractCloudflareTurnExpiryEpochSec(parsed)
+                            val rem = if (exp != null) exp - (System.currentTimeMillis() / 1000L) else -999L
+                            com.example.util.logging.LksLogger.w(
+                                "WebRtcEngine",
+                                "Worker returned stale/expired Cloudflare TURN credential (remaining=${rem}s) — minting fresh credential directly"
+                            )
+                        }
+                        workerParsed = parsed
                     }
-                    workerParsed = parsed
                 }
+            } catch (e: Exception) {
+                val isTransportFailure = e is java.net.SocketTimeoutException ||
+                    e is java.net.ConnectException ||
+                    e is java.net.UnknownHostException
+                if (isTransportFailure && workerHost.isNotBlank()) {
+                    ResilientDns.markHostConnectFailure(workerHost)
+                }
+                com.example.util.logging.LksLogger.w("WebRtcEngine", "Worker TURN fetch failed, trying direct Cloudflare Anycast TURN minting: ${e.message}")
             }
-        } catch (e: Exception) {
-            com.example.util.logging.LksLogger.w("WebRtcEngine", "Worker TURN fetch failed, trying direct Cloudflare Anycast TURN minting: ${e.message}")
+        } else {
+            com.example.util.logging.LksLogger.i(
+                "WebRtcEngine",
+                "⚡ Worker circuit open ($workerHost) — bypassing straight to direct Cloudflare Anycast TURN minting"
+            )
         }
 
-        // If the Worker returned STUN-only, deprecated openrelayproject, or a stale cached 5-minute token,
-        // automatically mint fresh live Cloudflare Anycast TURN credentials directly!
+        // If the Worker is blocked/unreachable on cellular (e.g. BSNL 4G), returned STUN-only,
+        // or returned a stale token, mint fresh live Cloudflare Anycast TURN credentials directly!
         val directCf = fetchDirectCloudflareTurnServers(context)
         if (!directCf.isNullOrEmpty() && areIceServersFresh(directCf, minRemainingSec = 45L)) {
             return directCf
@@ -491,10 +520,64 @@ internal object IceTurnConfigManager {
         val nextConsecutiveWeakWindows: Int
     )
 
+    internal enum class QualityIceRestartReason {
+        NONE,
+        ZERO_INBOUND_RTP,
+        SUSTAINED_LOSS
+    }
+
+    /**
+     * Evaluates whether active quality telemetry warrants a destructive mid-call ICE restart.
+     * Enforces post-connect warmup grace, in-flight suppression, per-call restart caps,
+     * remote-mute immunity, and high cooldowns so slow 4G/5G cross-carrier TURN calls do not
+     * enter self-inflicted ICE restart storms that wipe SDP answers and break voice.
+     */
+    internal fun evaluateQualityIceRestart(
+        isAnswered: Boolean,
+        isOnHold: Boolean,
+        isRemoteMuted: Boolean,
+        isIceConnected: Boolean,
+        iceConnectedAgeMs: Long,
+        iceRestartInFlight: Boolean,
+        msSinceLastIceRestart: Long,
+        iceRestartCountThisCall: Int,
+        consecutiveZeroInboundWindows: Int,
+        consecutiveSevereLossWindows: Int,
+        smoothedRttMs: Double,
+        smoothedLossPercent: Double
+    ): QualityIceRestartReason {
+        if (!isAnswered || isOnHold || !isIceConnected || iceRestartInFlight) {
+            return QualityIceRestartReason.NONE
+        }
+        if (iceConnectedAgeMs < 6_000L) {
+            return QualityIceRestartReason.NONE
+        }
+        if (iceRestartCountThisCall >= 4) {
+            return QualityIceRestartReason.NONE
+        }
+        if (msSinceLastIceRestart in 0L until 22_000L) {
+            return QualityIceRestartReason.NONE
+        }
+        if (!isRemoteMuted && consecutiveZeroInboundWindows >= 6) {
+            return QualityIceRestartReason.ZERO_INBOUND_RTP
+        }
+        val isSevereMediaDegradation = (smoothedLossPercent >= 25.0) ||
+            (smoothedLossPercent >= 12.0 && smoothedRttMs >= 1100.0) ||
+            (smoothedRttMs >= 1800.0)
+        if (isSevereMediaDegradation &&
+            consecutiveSevereLossWindows >= 10 &&
+            (msSinceLastIceRestart < 0L || msSinceLastIceRestart >= 35_000L)
+        ) {
+            return QualityIceRestartReason.SUSTAINED_LOSS
+        }
+        return QualityIceRestartReason.NONE
+    }
+
     /**
      * Evaluates call quality from smoothed audio RTT, packet loss %, and jitter (ms)
-     * with hysteresis so momentary 1-window cellular hiccups don't flash "Weak Network"
-     * or cause bitrate thrashing while real sustained degradation triggers fast adaptation.
+     * with hysteresis so momentary 1-window cellular hiccups or low-loss cellular TURN latency
+     * spikes don't flash "Weak Network" or cause bitrate thrashing while real sustained loss
+     * triggers fast adaptation.
      */
     internal fun assessCallQuality(
         smoothedRttMs: Double,
@@ -503,11 +586,12 @@ internal object IceTurnConfigManager {
         isVideoCall: Boolean,
         previousConsecutiveWeakWindows: Int
     ): QualityAssessment {
+        val isLowLossCellularLatencySpike = smoothedLossPercent < 6.0 && smoothedRttMs < 1100.0
         val rawBars = when {
             smoothedRttMs < 160.0 && smoothedLossPercent < 2.5 && smoothedJitterMs < 35.0 -> 5
             smoothedRttMs < 280.0 && smoothedLossPercent < 6.0 && smoothedJitterMs < 60.0 -> 4
             smoothedRttMs < 450.0 && smoothedLossPercent < 12.0 && smoothedJitterMs < 95.0 -> 3
-            smoothedRttMs < 700.0 && smoothedLossPercent < 22.0 -> 2
+            (smoothedRttMs < 700.0 || isLowLossCellularLatencySpike) && smoothedLossPercent < 22.0 -> 2
             else -> 1
         }
 
@@ -588,5 +672,32 @@ internal object IceTurnConfigManager {
         if (prevIceUfrag.isNullOrBlank()) return false
         val newUfrag = extractIceUfrag(newRawSdp) ?: return false
         return newUfrag != prevIceUfrag
+    }
+
+    /**
+     * Decides whether an AudioFocus loss callback (`AUDIOFOCUS_LOSS` = -1 or `AUDIOFOCUS_LOSS_TRANSIENT` = -2)
+     * should place the active VoIP call into `CELLULAR_HOLD` (which mutes mic & remote playback).
+     *
+     * Prevents Bluetooth SCO negotiation, Telecom chimes, or AudioFocus refresh transients during call setup
+     * or mid-call from silently muting the call into a false "On Hold (Cellular Call)" state.
+     */
+    internal fun shouldTriggerAudioFocusHold(
+        focusChange: Int,
+        msSinceFocusGrant: Long,
+        isCellularCallActive: Boolean,
+        telephonyCheckAvailable: Boolean,
+        startupGraceMs: Long = 5_000L
+    ): Boolean {
+        // Only AUDIOFOCUS_LOSS (-1) and AUDIOFOCUS_LOSS_TRANSIENT (-2) can ever trigger hold
+        if (focusChange != -1 && focusChange != -2) return false
+        // Confirmed GSM/cellular call always takes precedence
+        if (isCellularCallActive) return true
+        // Suppress startup focus transients for both LOSS and LOSS_TRANSIENT
+        if (msSinceFocusGrant in 0L until startupGraceMs) return false
+        // If we verified TelephonyManager + AudioManager mode and NO cellular call is active,
+        // do NOT drop a live VoIP call into "On Hold (Cellular Call)" on BT/notification focus blips
+        if (telephonyCheckAvailable) return false
+        // Fallback when READ_PHONE_STATE is unavailable: only hold on permanent LOSS outside grace
+        return focusChange == -1
     }
 }

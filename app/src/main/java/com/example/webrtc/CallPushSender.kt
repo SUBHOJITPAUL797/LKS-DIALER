@@ -62,10 +62,10 @@ internal class CallPushSender(
             maxRequestsPerHost = 12
         })
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-        .connectTimeout(2200, TimeUnit.MILLISECONDS)
-        .readTimeout(4500, TimeUnit.MILLISECONDS)
-        .writeTimeout(3500, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(true)
+        .connectTimeout(1600, TimeUnit.MILLISECONDS)
+        .readTimeout(4000, TimeUnit.MILLISECONDS)
+        .writeTimeout(3200, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val flaggedDeadTokens = ConcurrentHashMap.newKeySet<String>()
@@ -194,7 +194,17 @@ internal class CallPushSender(
 
                     val mediaType = "application/json; charset=utf-8".toMediaType()
                     val criticalTypes = setOf("incoming_call", "call_offer", "call_ringing", "call_answered", "call_ended", "call_declined")
-                    val maxAttempts = if (type in criticalTypes) 3 else 1
+                    val workerHost = try { java.net.URL(workerUrl).host ?: "" } catch (_: Exception) { "" }
+                    val workerCircuitOpenAtStart = workerHost.isNotBlank() && ResilientDns.isHostCircuitOpen(workerHost)
+                    if (workerCircuitOpenAtStart && type == "call_candidates") {
+                        Log.d("WebRtcEngine", "🛡️ Skipping candidate push to $workerHost while circuit is open — Firestore/REST signaling active")
+                        return@launch
+                    }
+                    val maxAttempts = when {
+                        workerCircuitOpenAtStart -> 1
+                        type in criticalTypes -> 3
+                        else -> 1
+                    }
                     val retryDelays = longArrayOf(0L, 450L, 1100L)
                     var delivered = false
                     var abortedByObsolescence = false
@@ -221,6 +231,9 @@ internal class CallPushSender(
 
                             var shouldBreakRetryLoop = false
                             pushHttpClient.newCall(request).execute().use { response ->
+                                if (workerHost.isNotBlank()) {
+                                    ResilientDns.recordHostSuccess(workerHost)
+                                }
                                 val elapsedMs = System.currentTimeMillis() - attemptStartMs
                                 val respBody = try { response.body?.string() ?: "" } catch (_: Exception) { "" }
                                 val outcome = parseWorkerPushResponse(response.code, respBody)
@@ -323,13 +336,22 @@ internal class CallPushSender(
                             if (delivered || shouldBreakRetryLoop) break
                         } catch (uhe: UnknownHostException) {
                             sawHostUnreachable = true
+                            if (workerHost.isNotBlank()) ResilientDns.markHostConnectFailure(workerHost)
                             val elapsedMs = System.currentTimeMillis() - attemptStartMs
                             LksLogger.recordCallPushOutcome(callId, type, ok = false, errorSummary = "UnknownHostException")
                             Log.w("WebRtcEngine", "Push server host unreachable in ${elapsedMs}ms (attempt=${attempt + 1}): ${uhe.message}")
                         } catch (e: Exception) {
+                            val isConnectTimeout = e is java.net.SocketTimeoutException || e is java.net.ConnectException
+                            if (isConnectTimeout && workerHost.isNotBlank()) {
+                                ResilientDns.markHostConnectFailure(workerHost)
+                            }
                             val elapsedMs = System.currentTimeMillis() - attemptStartMs
                             LksLogger.recordCallPushOutcome(callId, type, ok = false, errorSummary = "${e.javaClass.simpleName}:${e.message}")
                             Log.w("WebRtcEngine", "Failed to trigger push in ${elapsedMs}ms (attempt=${attempt + 1}): ${e.message}")
+                            if (workerHost.isNotBlank() && ResilientDns.isHostCircuitOpen(workerHost)) {
+                                sawHostUnreachable = true
+                                break
+                            }
                         }
                     }
                     if (!delivered && !abortedByObsolescence) {

@@ -267,8 +267,21 @@ internal class CallFirestoreRestClient(
         private val sharedUserRestHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .dns(ResilientDns)
+                .eventListenerFactory {
+                    object : okhttp3.EventListener() {
+                        override fun connectFailed(
+                            call: okhttp3.Call,
+                            inetSocketAddress: java.net.InetSocketAddress,
+                            proxy: java.net.Proxy,
+                            protocol: okhttp3.Protocol?,
+                            ioe: java.io.IOException
+                        ) {
+                            ResilientDns.markAddressUnhealthy(call.request().url.host, inetSocketAddress.address)
+                        }
+                    }
+                }
                 .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
-                .connectTimeout(3000, TimeUnit.MILLISECONDS)
+                .connectTimeout(2000, TimeUnit.MILLISECONDS)
                 .readTimeout(4000, TimeUnit.MILLISECONDS)
                 .writeTimeout(4000, TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(true)

@@ -1,5 +1,6 @@
 package com.example.webrtc
 
+import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
@@ -8,13 +9,16 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.telephony.TelephonyManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.example.data.model.CallType
 
 /**
@@ -151,6 +155,35 @@ class AudioRouteManager(
             is AudioRoutePhase.InterruptedByCellular -> p.resumeState.selectedDevice
         }
 
+    /**
+     * Checks whether a real GSM/carrier phone call is active.
+     * Returns (telephonyCheckAvailable, isCellularActive).
+     */
+    private fun queryCellularCallState(): Pair<Boolean, Boolean> {
+        val mode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
+        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE) {
+            return true to true
+        }
+        val hasPhonePerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPhonePerm) {
+            return false to false
+        }
+        return try {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                ?: return false to false
+            @Suppress("DEPRECATION")
+            val state = tm.callState
+            true to (state != TelephonyManager.CALL_STATE_IDLE)
+        } catch (_: SecurityException) {
+            false to false
+        } catch (_: Exception) {
+            false to false
+        }
+    }
+
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         Log.d(TAG, "AudioFocus changed: $focusChange")
         when (focusChange) {
@@ -159,20 +192,25 @@ class AudioRouteManager(
                 // VoIP call retains top priority: do NOT place VoIP call on hold!
                 Log.d(TAG, "AudioFocus transient can duck received ── maintaining active VoIP call (media ducked)")
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val active = phase as? AudioRoutePhase.Active ?: return@OnAudioFocusChangeListener
-                val timeSinceFocusGrant = System.currentTimeMillis() - active.focusGrantedAtMs
-                if (timeSinceFocusGrant < 5000L) {
-                    Log.d(TAG, "Suppressing auto-hold: audio focus granted only ${timeSinceFocusGrant}ms ago (startup transient)")
-                    return@OnAudioFocusChangeListener
-                }
-                Log.i(TAG, "Cellular call or alarm interruption detected ── placing VoIP call on hold")
-                phase = AudioRoutePhase.InterruptedByCellular(active)
-                onCellularInterruption(true)
-            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS -> {
                 val active = phase as? AudioRoutePhase.Active ?: return@OnAudioFocusChangeListener
-                Log.i(TAG, "Permanent audio focus loss ── placing VoIP call on hold")
+                val timeSinceFocusGrant = System.currentTimeMillis() - active.focusGrantedAtMs
+                val (telephonyCheckAvailable, isCellularActive) = queryCellularCallState()
+                val shouldHold = IceTurnConfigManager.shouldTriggerAudioFocusHold(
+                    focusChange = focusChange,
+                    msSinceFocusGrant = timeSinceFocusGrant,
+                    isCellularCallActive = isCellularActive,
+                    telephonyCheckAvailable = telephonyCheckAvailable
+                )
+                if (!shouldHold) {
+                    Log.d(
+                        TAG,
+                        "Suppressing false auto-hold (focus=$focusChange, msSinceGrant=$timeSinceFocusGrant, telephonyAvail=$telephonyCheckAvailable, cellularActive=$isCellularActive)"
+                    )
+                    return@OnAudioFocusChangeListener
+                }
+                Log.i(TAG, "Cellular call interruption detected (focus=$focusChange) ── placing VoIP call on hold")
                 phase = AudioRoutePhase.InterruptedByCellular(active)
                 onCellularInterruption(true)
             }
@@ -1129,9 +1167,18 @@ class AudioRouteManager(
                         activeCommType == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                         activeCommType == AudioDeviceInfo.TYPE_USB_HEADSET
                     AudioDeviceType.BLUETOOTH -> activeCommType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        activeCommType == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        activeCommType == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        activeCommType == AudioDeviceInfo.TYPE_HEARING_AID
                 }
                 if (alreadyActiveOnHardware) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        audioManager.isSpeakerphoneOn = (selected == AudioDeviceType.SPEAKERPHONE)
+                        com.example.util.SamsungVoiceFocusManager.updateRoute(
+                            isSpeaker = (selected == AudioDeviceType.SPEAKERPHONE),
+                            context = context
+                        )
+                    } catch (_: Exception) {}
                     return@post
                 }
             }
