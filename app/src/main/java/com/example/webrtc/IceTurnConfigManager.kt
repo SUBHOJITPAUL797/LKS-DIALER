@@ -586,12 +586,12 @@ internal object IceTurnConfigManager {
         isVideoCall: Boolean,
         previousConsecutiveWeakWindows: Int
     ): QualityAssessment {
-        val isLowLossCellularLatencySpike = smoothedLossPercent < 6.0 && smoothedRttMs < 1100.0
+        val isLowLossCellularLatencySpike = smoothedLossPercent < 10.0 && smoothedRttMs < 1400.0
         val rawBars = when {
-            smoothedRttMs < 160.0 && smoothedLossPercent < 2.5 && smoothedJitterMs < 35.0 -> 5
-            smoothedRttMs < 280.0 && smoothedLossPercent < 6.0 && smoothedJitterMs < 60.0 -> 4
-            smoothedRttMs < 450.0 && smoothedLossPercent < 12.0 && smoothedJitterMs < 95.0 -> 3
-            (smoothedRttMs < 700.0 || isLowLossCellularLatencySpike) && smoothedLossPercent < 22.0 -> 2
+            smoothedRttMs < 180.0 && smoothedLossPercent < 3.0 && smoothedJitterMs < 40.0 -> 5
+            smoothedRttMs < 320.0 && smoothedLossPercent < 7.0 && smoothedJitterMs < 70.0 -> 4
+            smoothedRttMs < 520.0 && smoothedLossPercent < 13.0 && smoothedJitterMs < 110.0 -> 3
+            (smoothedRttMs < 850.0 || isLowLossCellularLatencySpike) && smoothedLossPercent < 22.0 -> 2
             else -> 1
         }
 

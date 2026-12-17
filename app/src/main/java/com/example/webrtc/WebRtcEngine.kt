@@ -632,8 +632,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context)
                 .setFieldTrials(
-                    "WebRTC-Audio-Red-For-Opus/Enabled-2/" +
-                        "WebRTC-Audio-ABWENoTWCC/Enabled/" +
+                    "WebRTC-Audio-ABWENoTWCC/Enabled/" +
                         "WebRTC-Bwe-LossBasedBweV2/Enabled:true/" +
                         "WebRTC-SendSideBwe-WithOverhead/Enabled/"
                 )
@@ -819,14 +818,14 @@ class WebRtcEngine private constructor(private val context: Context) {
                 val encoding = params.encodings[0]
                 encoding.bitratePriority = 4.0
                 encoding.networkPriority = org.webrtc.Priority.HIGH
-                // Keep crisp 20ms real-time packets on normal/good links (bars >= 2) to eliminate 60ms packetization lag & NetEq time-stretching
-                encoding.adaptiveAudioPacketTime = (qualityBars <= 1)
+                // Always keep crisp 20ms packetization (60-120ms coalescing sounds choppy/broken on voice)
+                encoding.adaptiveAudioPacketTime = false
                 encoding.maxBitrateBps = when (qualityBars) {
-                    5 -> 56_000    // Studio-grade 48kHz fullband crystal-clear HD voice + FEC/RED headroom
+                    5 -> 56_000    // Studio-grade 48kHz fullband crystal-clear HD voice + in-band FEC
                     4 -> 48_000    // Fullband 48kHz HD voice
-                    3 -> 36_000    // Crisp fullband/super-wideband voice + active FEC/RED
-                    2 -> 24_000    // Resilient mobile voice + RED
-                    else -> 18_000 // Ultra-resilient low-bandwidth voice + FEC so voice never breaks
+                    3 -> 40_000    // Crisp fullband voice + in-band FEC
+                    2 -> 36_000    // Smooth cellular HD voice without bufferbloat
+                    else -> 32_000 // Healthy minimum bitrate floor so speech never starves into broken audio
                 }
                 audioSender.parameters = params
             }
@@ -6287,17 +6286,27 @@ class WebRtcEngine private constructor(private val context: Context) {
             pc.getStats(object : RTCStatsCollectorCallback {
                 override fun onStatsDelivered(report: RTCStatsReport?) {
                     if (report == null) return
-                    var rttMs = -1.0
+                    var selectedPairRttMs = -1.0
+                    var nominatedPairRttMs = -1.0
+                    var fallbackSucceededRttMs = -1.0
+                    var selectedPairId: String? = null
                     var audioPacketsLost = 0L
                     var audioPacketsReceived = 0L
                     var totalPacketsReceived = 0L
                     var audioJitterMs = 0.0
-                    var remoteAudioLossFraction = 0.0
+                    var remoteAudioLossFraction = -1.0
                     var remoteAudioPacketsLost = 0L
                     var outboundAudioPacketsSent = 0L
                     var inboundAudioBytesReceived = 0L
                     var outboundAudioBytesSent = 0L
                     var detectedAudioCodec = _state.value.audioCodecName.ifBlank { "Opus" }
+
+                    for (stat in report.statsMap.values) {
+                        if (stat.type == "transport") {
+                            val selId = stat.members["selectedCandidatePairId"]?.toString()?.ifBlank { null }
+                            if (selId != null) selectedPairId = selId
+                        }
+                    }
 
                     for (stat in report.statsMap.values) {
                         if (stat.type == "codec") {
@@ -6312,10 +6321,17 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 }
                             }
                         }
-                        if (stat.type == "candidate-pair" && (stat.members["nominated"] == true || stat.members["state"] == "succeeded")) {
+                        if (stat.type == "candidate-pair") {
                             val currentRtt = (stat.members["currentRoundTripTime"] as? Number)?.toDouble()
                             if (currentRtt != null && currentRtt > 0.0) {
-                                rttMs = currentRtt * 1000.0
+                                val ms = currentRtt * 1000.0
+                                if (selectedPairId != null && stat.id == selectedPairId) {
+                                    selectedPairRttMs = ms
+                                } else if (stat.members["nominated"] == true) {
+                                    nominatedPairRttMs = ms
+                                } else if (stat.members["state"] == "succeeded" && fallbackSucceededRttMs < 0.0) {
+                                    fallbackSucceededRttMs = ms
+                                }
                             }
                         }
                         if (stat.type == "inbound-rtp") {
@@ -6342,10 +6358,6 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 }
                                 val rLost = ((stat.members["packetsLost"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
                                 remoteAudioPacketsLost += rLost
-                                val rRtt = (stat.members["roundTripTime"] as? Number)?.toDouble()
-                                if (rttMs < 0.0 && rRtt != null && rRtt > 0.0) {
-                                    rttMs = rRtt * 1000.0
-                                }
                                 val rJitterSec = (stat.members["jitter"] as? Number)?.toDouble()
                                 if (audioJitterMs <= 0.0 && rJitterSec != null && rJitterSec >= 0.0) {
                                     audioJitterMs = rJitterSec * 1000.0
@@ -6361,6 +6373,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                         }
                     }
 
+                    val rttMs = when {
+                        selectedPairRttMs > 0.0 -> selectedPairRttMs
+                        nominatedPairRttMs > 0.0 -> nominatedPairRttMs
+                        else -> fallbackSucceededRttMs
+                    }
                     val measuredRttMs = if (rttMs > 0.0) rttMs else if (callSession.smoothedRttMs > 0.0) callSession.smoothedRttMs else 80.0
 
                     // Compute real-time window delta packet loss specifically for AUDIO (both downlink & uplink)
@@ -6372,7 +6389,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val deltaReceived = if (audioPacketsReceived >= prevReceived) audioPacketsReceived - prevReceived else audioPacketsReceived
                     val deltaLost = if (audioPacketsLost >= prevLost) audioPacketsLost - prevLost else audioPacketsLost
                     val windowTotal = deltaReceived + deltaLost
-                    val downlinkLossRate = if (windowTotal >= 5L) {
+                    val downlinkLossRate = if (windowTotal >= 12L) {
                         ((deltaLost.toDouble() / windowTotal) * 100.0).coerceIn(0.0, 100.0)
                     } else {
                         0.0
@@ -6384,9 +6401,16 @@ class WebRtcEngine private constructor(private val context: Context) {
                     callSession.lastOutboundPacketsSent = outboundAudioPacketsSent
                     val deltaRemoteLost = if (remoteAudioPacketsLost >= prevRemoteLost) remoteAudioPacketsLost - prevRemoteLost else 0L
                     val deltaSent = if (outboundAudioPacketsSent >= prevSent) outboundAudioPacketsSent - prevSent else 0L
+                    val prevFraction = callSession.lastAppliedRemoteFractionLost
+                    val hasFreshFractionReport = remoteAudioLossFraction >= 0.0 && kotlin.math.abs(remoteAudioLossFraction - prevFraction) > 0.01
+                    if (remoteAudioLossFraction >= 0.0) {
+                        callSession.lastAppliedRemoteFractionLost = remoteAudioLossFraction
+                    }
                     val uplinkLossRate = when {
-                        remoteAudioLossFraction > 0.0 -> remoteAudioLossFraction
-                        deltaSent >= 5L -> ((deltaRemoteLost.toDouble() / deltaSent) * 100.0).coerceIn(0.0, 100.0)
+                        deltaSent >= 12L && (deltaRemoteLost > 0L || !hasFreshFractionReport) -> {
+                            ((deltaRemoteLost.toDouble() / (deltaSent + deltaRemoteLost)) * 100.0).coerceIn(0.0, 100.0)
+                        }
+                        deltaSent >= 12L && hasFreshFractionReport -> remoteAudioLossFraction
                         else -> 0.0
                     }
 
@@ -7312,40 +7336,16 @@ class WebRtcEngine private constructor(private val context: Context) {
      * StudioVoiceIsolationProcessor and WebRTC's software adaptive digital gain controller (AGC2).
      */
     private fun attachHardwareDspAudioEffects() {
+        // JavaAudioDeviceModule already enables built-in hardware AEC/NS cleanly when OEM-supported,
+        // and uses WebRTC software AEC3 + NS2 otherwise. Manually attaching extra audiofx instances
+        // alongside WebRTC software NS2/AEC3 causes double-filtering and broken/underwater audio.
         releaseHardwareDspAudioEffects()
-        try {
-            val adm = audioDeviceModule ?: return
-            val audioInputField = JavaAudioDeviceModule::class.java.getDeclaredField("audioInput").apply {
-                isAccessible = true
-            }
-            val webRtcAudioRecord = audioInputField.get(adm) ?: return
-            val audioRecordField = webRtcAudioRecord.javaClass.getDeclaredField("audioRecord").apply {
-                isAccessible = true
-            }
-            val record = audioRecordField.get(webRtcAudioRecord) as? android.media.AudioRecord ?: return
-            val sessionId = record.audioSessionId
-            if (sessionId <= 0) return
-
-            val admHasBuiltInNs = try { JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported() } catch (_: Exception) { false }
-            val admHasBuiltInAec = try { JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported() } catch (_: Exception) { false }
-
-            if (!admHasBuiltInNs && android.media.audiofx.NoiseSuppressor.isAvailable()) {
-                hwNoiseSuppressor = android.media.audiofx.NoiseSuppressor.create(sessionId)?.apply {
-                    enabled = true
-                }
-            }
-            if (!admHasBuiltInAec && android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
-                hwEchoCanceler = android.media.audiofx.AcousticEchoCanceler.create(sessionId)?.apply {
-                    enabled = true
-                }
-            }
-            Log.i(
-                "WebRtcEngine",
-                "🎙️ Hardware DSP + StudioVoiceIsolation active on session $sessionId (admNS=$admHasBuiltInNs, admAEC=$admHasBuiltInAec, extraNS=${hwNoiseSuppressor?.enabled == true}, extraAEC=${hwEchoCanceler?.enabled == true}, hwAGC=disabled)"
-            )
-        } catch (e: Throwable) {
-            Log.d("WebRtcEngine", "Hardware DSP audio effect attachment skipped (StudioVoiceIsolation + software AEC3/NS2 active): ${e.message}")
-        }
+        val admHasBuiltInNs = try { JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported() } catch (_: Exception) { false }
+        val admHasBuiltInAec = try { JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported() } catch (_: Exception) { false }
+        Log.i(
+            "WebRtcEngine",
+            "🎙️ Clean single-pipeline audio DSP active (admNS=$admHasBuiltInNs, admAEC=$admHasBuiltInAec, softwareFallback=AEC3/NS2)"
+        )
     }
 
     private fun releaseHardwareDspAudioEffects() {

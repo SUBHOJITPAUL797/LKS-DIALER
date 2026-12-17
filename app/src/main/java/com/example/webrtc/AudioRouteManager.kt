@@ -823,8 +823,9 @@ class AudioRouteManager(
                         val validCommBt = (device.rawDevice as? AudioDeviceInfo)?.takeIf { dev ->
                             audioManager.availableCommunicationDevices.any { it.id == dev.id }
                         } ?: audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        } ?: audioManager.availableCommunicationDevices.firstOrNull {
                             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
                             it.type == AudioDeviceInfo.TYPE_HEARING_AID
                         } ?: audioManager.availableCommunicationDevices.firstOrNull {
                             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP

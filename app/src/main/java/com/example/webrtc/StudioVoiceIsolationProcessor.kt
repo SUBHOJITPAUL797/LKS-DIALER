@@ -49,14 +49,14 @@ class StudioVoiceIsolationProcessor {
     private var initialized: Boolean = false
 
     companion object {
-        // -26 dB floor (~5% residual) suppresses 95% of surrounding fan/ambient noise during silence
-        private const val MIN_NOISE_GATE_GAIN = 0.05f
-        // Hangover of 32 frames (~320ms at 10ms/frame) prevents clipping trailing consonants or inter-word pauses
-        private const val SPEECH_HANGOVER_FRAMES = 32
-        // Speech presence SNR threshold above tracked ambient noise floor
-        private const val SPEECH_SNR_THRESHOLD = 1.85f
-        // Absolute minimum RMS where voice activity triggers in a quiet room
-        private const val MIN_VOICE_RMS_THRESHOLD = 200f
+        // Gentle silence attenuation without aggressive syllable clipping
+        private const val MIN_NOISE_GATE_GAIN = 0.08f
+        // Hangover of 48 frames (~480ms at 10ms/frame) preserves inter-word pauses & trailing consonants naturally
+        private const val SPEECH_HANGOVER_FRAMES = 48
+        // Speech presence SNR threshold above tracked ambient noise floor (accommodates soft/Bluetooth mics)
+        private const val SPEECH_SNR_THRESHOLD = 1.40f
+        // Lower minimum RMS so quiet voices and Bluetooth SCO capture never get gated out
+        private const val MIN_VOICE_RMS_THRESHOLD = 95f
     }
 
     @Synchronized
@@ -65,7 +65,7 @@ class StudioVoiceIsolationProcessor {
         x2 = 0f
         y1 = 0f
         y2 = 0f
-        noiseFloorRms = 160f
+        noiseFloorRms = 110f
         currentGateGain = 1.0f
         speechHoldFrames = 0
         initialized = false
@@ -134,28 +134,26 @@ class StudioVoiceIsolationProcessor {
         val frameRms = sqrt(sumSq / sampleCount).toFloat()
 
         if (!initialized) {
-            noiseFloorRms = frameRms.coerceIn(85f, 550f)
+            noiseFloorRms = frameRms.coerceIn(50f, 360f)
             initialized = true
         }
 
-        // Broad ZCR range (0.005 .. 0.78) accepts both warm vowel formants and crisp high-frequency consonants ('s', 't', 'k', 'f', 'sh')
+        // Broad ZCR range (0.004 .. 0.82) accepts warm vowel formants, soft Bluetooth SCO speech, and crisp sibilants
         val zcr = zeroCrossings.toFloat() / sampleCount.toFloat()
-        val isPlausibleSpeechZcr = zcr in 0.005f..0.78f
+        val isPlausibleSpeechZcr = zcr in 0.004f..0.82f
 
-        val snr = frameRms / noiseFloorRms.coerceAtLeast(55f)
+        val snr = frameRms / noiseFloorRms.coerceAtLeast(45f)
         val isSpeechActive = (frameRms >= MIN_VOICE_RMS_THRESHOLD &&
             isPlausibleSpeechZcr &&
-            (snr >= SPEECH_SNR_THRESHOLD || frameRms >= noiseFloorRms + 320f)) ||
-            (frameRms >= 600f && snr >= 2.1f)
+            (snr >= SPEECH_SNR_THRESHOLD || frameRms >= noiseFloorRms + 110f)) ||
+            (frameRms >= 360f && snr >= 1.6f)
 
-        // Update adaptive noise floor using asymmetric minimum-statistics tracking:
-        // - Drops quickly when ambient noise quiets down
-        // - Rises slowly only during true non-speech steady background noise (after hangover expires)
+        // Update adaptive noise floor with lower upper ceiling (360f) so noisy background never locks out real speech
         if (!isSpeechActive && speechHoldFrames == 0) {
-            val alpha = if (frameRms < noiseFloorRms) 0.18f else 0.02f
-            noiseFloorRms = (noiseFloorRms * (1f - alpha) + frameRms * alpha).coerceIn(65f, 1100f)
+            val alpha = if (frameRms < noiseFloorRms) 0.22f else 0.015f
+            noiseFloorRms = (noiseFloorRms * (1f - alpha) + frameRms * alpha).coerceIn(45f, 360f)
         } else if (frameRms < noiseFloorRms) {
-            noiseFloorRms = (noiseFloorRms * 0.85f + frameRms * 0.15f).coerceIn(65f, 1100f)
+            noiseFloorRms = (noiseFloorRms * 0.82f + frameRms * 0.18f).coerceIn(45f, 360f)
         }
 
         val targetGain: Float
@@ -165,16 +163,16 @@ class StudioVoiceIsolationProcessor {
             targetGain = 1.0f
         } else if (speechHoldFrames > 0) {
             speechHoldFrames--
-            // Hold pure 1.0f unity gain for the first 240ms of hangover, then gently taper over the final 80ms
-            targetGain = if (speechHoldFrames >= 8) {
+            // Hold pure 1.0f unity gain for the first 360ms of hangover, then gently taper over the final 120ms
+            targetGain = if (speechHoldFrames >= 12) {
                 1.0f
             } else {
-                0.55f + 0.45f * (speechHoldFrames.toFloat() / 8f)
+                0.55f + 0.45f * (speechHoldFrames.toFloat() / 12f)
             }
         } else {
             // Soft-knee downward expander when only steady surrounding noise is present
             val ratio = (snr / SPEECH_SNR_THRESHOLD).coerceIn(0f, 1f)
-            targetGain = (MIN_NOISE_GATE_GAIN + (ratio * ratio) * 0.25f).coerceIn(MIN_NOISE_GATE_GAIN, 0.30f)
+            targetGain = (MIN_NOISE_GATE_GAIN + (ratio * ratio) * 0.25f).coerceIn(MIN_NOISE_GATE_GAIN, 0.32f)
         }
 
         // Fast attack (opens in ~1.2ms when person talks), smooth release (closes without clicks or pumping)

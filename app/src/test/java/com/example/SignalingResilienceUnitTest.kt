@@ -1143,4 +1143,80 @@ class SignalingResilienceUnitTest {
             )
         )
     }
+
+    @Test
+    fun studioVoiceIsolationProcessor_preservesSoftAndBluetoothSpeechWithoutChoppyGating() {
+        val processor = com.example.webrtc.StudioVoiceIsolationProcessor()
+        val sampleRate = 16000 // Common Bluetooth SCO wideband rate
+        val frameSamples = 160 // 10ms at 16kHz
+
+        fun computeRms(buf: java.nio.ByteBuffer, samples: Int): Double {
+            var sumSq = 0.0
+            for (i in 0 until samples) {
+                val lo = buf.get(i * 2).toInt() and 0xFF
+                val hi = buf.get(i * 2 + 1).toInt()
+                val s = ((hi shl 8) or lo).toShort().toDouble()
+                sumSq += s * s
+            }
+            return kotlin.math.sqrt(sumSq / samples)
+        }
+
+        // Warm up with ambient room background noise (~180 RMS)
+        val noiseBuf = java.nio.ByteBuffer.allocateDirect(frameSamples * 2)
+        for (frame in 0 until 25) {
+            noiseBuf.clear()
+            for (i in 0 until frameSamples) {
+                val t = (frame * frameSamples + i).toDouble() / sampleRate
+                val s = (250.0 * kotlin.math.sin(2.0 * Math.PI * 190.0 * t)).toInt().toShort()
+                noiseBuf.put((s.toInt() and 0xFF).toByte())
+                noiseBuf.put(((s.toInt() shr 8) and 0xFF).toByte())
+            }
+            noiseBuf.flip()
+            processor.processInPlace(sampleRate, 1, noiseBuf)
+        }
+
+        // Now speak softly (~280 RMS soft voice / BT SCO input) — must stay cleanly open (>92% RMS)
+        var rawSoftRms = 0.0
+        var processedSoftRms = 0.0
+        val voiceBuf = java.nio.ByteBuffer.allocateDirect(frameSamples * 2)
+        for (frame in 0 until 10) {
+            voiceBuf.clear()
+            for (i in 0 until frameSamples) {
+                val t = (frame * frameSamples + i).toDouble() / sampleRate
+                val v = 300.0 * kotlin.math.sin(2.0 * Math.PI * 240.0 * t) +
+                    220.0 * kotlin.math.sin(2.0 * Math.PI * 720.0 * t)
+                val s = v.toInt().coerceIn(-32768, 32767).toShort()
+                voiceBuf.put((s.toInt() and 0xFF).toByte())
+                voiceBuf.put(((s.toInt() shr 8) and 0xFF).toByte())
+            }
+            voiceBuf.flip()
+            rawSoftRms = computeRms(voiceBuf, frameSamples)
+            processor.processInPlace(sampleRate, 1, voiceBuf)
+            processedSoftRms = computeRms(voiceBuf, frameSamples)
+        }
+        assertTrue(
+            "Expected soft BT/voice speech RMS ($processedSoftRms) to preserve >92% of raw RMS ($rawSoftRms)",
+            processedSoftRms > rawSoftRms * 0.92
+        )
+    }
+
+    @Test
+    fun iceTurnConfigManager_assessCallQualityToleratesCellularRttUpTo1300MsWithModerateLoss() {
+        val first = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
+            smoothedRttMs = 1280.0,
+            smoothedLossPercent = 8.5,
+            smoothedJitterMs = 65.0,
+            isVideoCall = false,
+            previousConsecutiveWeakWindows = 0
+        )
+        val second = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
+            smoothedRttMs = 1280.0,
+            smoothedLossPercent = 8.5,
+            smoothedJitterMs = 65.0,
+            isVideoCall = false,
+            previousConsecutiveWeakWindows = first.nextConsecutiveWeakWindows
+        )
+        assertEquals(2, second.bars)
+        assertEquals("Fair Connection", second.badge)
+    }
 }

@@ -120,6 +120,7 @@ internal class ActiveCallSessionContext(
     @Volatile var lastStatsPacketsLost: Long = 0L
     @Volatile var lastRemotePacketsLost: Long = 0L
     @Volatile var lastOutboundPacketsSent: Long = 0L
+    @Volatile var lastAppliedRemoteFractionLost: Double = -1.0
     @Volatile var lastStatsTimestampMs: Long = 0L
     @Volatile var lastAudioBytesSent: Long = 0L
     @Volatile var lastAudioBytesReceived: Long = 0L
@@ -168,6 +169,7 @@ internal class ActiveCallSessionContext(
         lastStatsPacketsLost = 0L
         lastRemotePacketsLost = 0L
         lastOutboundPacketsSent = 0L
+        lastAppliedRemoteFractionLost = -1.0
         lastStatsTimestampMs = 0L
         lastAudioBytesSent = 0L
         lastAudioBytesReceived = 0L
