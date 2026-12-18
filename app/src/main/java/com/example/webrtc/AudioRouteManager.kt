@@ -101,17 +101,19 @@ class AudioRouteManager(
     private fun requestVoipAudioFocus(forceRefresh: Boolean = false) {
         val now = System.currentTimeMillis()
         val lastGrantedAt = activePhaseOrNull()?.focusGrantedAtMs ?: 0L
-        if (!forceRefresh && lastGrantedAt > 0L && (now - lastGrantedAt) < 250L &&
+        if (!forceRefresh && lastGrantedAt > 0L &&
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || audioFocusRequest != null)
         ) {
             return
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { prior ->
-                try {
-                    audioManager.abandonAudioFocusRequest(prior)
-                } catch (_: Exception) {}
+            if (forceRefresh) {
+                audioFocusRequest?.let { prior ->
+                    try {
+                        audioManager.abandonAudioFocusRequest(prior)
+                    } catch (_: Exception) {}
+                }
             }
             val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
@@ -909,8 +911,10 @@ class AudioRouteManager(
                     } else {
                         @Suppress("DEPRECATION")
                         try {
-                            audioManager.startBluetoothSco()
-                            audioManager.isBluetoothScoOn = true
+                            if (!audioManager.isBluetoothScoOn) {
+                                audioManager.startBluetoothSco()
+                                audioManager.isBluetoothScoOn = true
+                            }
                         } catch (_: Exception) {}
                     }
                 }
@@ -1159,28 +1163,43 @@ class AudioRouteManager(
         mainHandler.post {
             if (!isAudioConfigured) return@post
             val selected = currentSelectedDevice
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                val activeCommType = try { audioManager.communicationDevice?.type } catch (_: Exception) { null }
-                val alreadyActiveOnHardware = when (selected) {
-                    AudioDeviceType.EARPIECE -> activeCommType == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                    AudioDeviceType.SPEAKERPHONE -> activeCommType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                    AudioDeviceType.WIRED_HEADSET -> activeCommType == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                        activeCommType == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                        activeCommType == AudioDeviceInfo.TYPE_USB_HEADSET
-                    AudioDeviceType.BLUETOOTH -> activeCommType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        activeCommType == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                        activeCommType == AudioDeviceInfo.TYPE_HEARING_AID
-                }
-                if (alreadyActiveOnHardware) {
-                    try {
-                        @Suppress("DEPRECATION")
-                        audioManager.isSpeakerphoneOn = (selected == AudioDeviceType.SPEAKERPHONE)
-                        com.example.util.SamsungVoiceFocusManager.updateRoute(
-                            isSpeaker = (selected == AudioDeviceType.SPEAKERPHONE),
-                            context = context
-                        )
-                    } catch (_: Exception) {}
-                    return@post
+            if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val activeCommType = try { audioManager.communicationDevice?.type } catch (_: Exception) { null }
+                    val alreadyActiveOnHardware = when (selected) {
+                        AudioDeviceType.EARPIECE -> activeCommType == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                        AudioDeviceType.SPEAKERPHONE -> activeCommType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        AudioDeviceType.WIRED_HEADSET -> activeCommType == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            activeCommType == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            activeCommType == AudioDeviceInfo.TYPE_USB_HEADSET
+                        AudioDeviceType.BLUETOOTH -> activeCommType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            activeCommType == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            activeCommType == AudioDeviceInfo.TYPE_HEARING_AID
+                    }
+                    if (alreadyActiveOnHardware) {
+                        try {
+                            @Suppress("DEPRECATION")
+                            audioManager.isSpeakerphoneOn = (selected == AudioDeviceType.SPEAKERPHONE)
+                            com.example.util.SamsungVoiceFocusManager.updateRoute(
+                                isSpeaker = (selected == AudioDeviceType.SPEAKERPHONE),
+                                context = context
+                            )
+                        } catch (_: Exception) {}
+                        return@post
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val alreadyActiveLegacy = try {
+                        when (selected) {
+                            AudioDeviceType.EARPIECE -> !audioManager.isSpeakerphoneOn && !audioManager.isBluetoothScoOn
+                            AudioDeviceType.SPEAKERPHONE -> audioManager.isSpeakerphoneOn && !audioManager.isBluetoothScoOn
+                            AudioDeviceType.BLUETOOTH -> audioManager.isBluetoothScoOn && !audioManager.isSpeakerphoneOn
+                            AudioDeviceType.WIRED_HEADSET -> !audioManager.isSpeakerphoneOn && !audioManager.isBluetoothScoOn
+                        }
+                    } catch (_: Exception) { false }
+                    if (alreadyActiveLegacy) {
+                        return@post
+                    }
                 }
             }
             Log.d(TAG, "🔊 Re-asserting current audio route: $selected")

@@ -191,6 +191,7 @@ class LksCallConnection(
 ) : Connection() {
 
     private val connectionStartTime = System.currentTimeMillis()
+    private var lastTelecomMuted: Boolean? = null
 
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -301,7 +302,11 @@ class LksCallConnection(
         Log.d("LksCallConnection", "Telecom onCallAudioStateChanged: route=$route, isMuted=${state.isMuted}")
 
         val engine = WebRtcEngine.getInstanceIfCreated() ?: return
-        if (engine.state.value.callStatus == com.example.data.model.CallStatus.ANSWERED &&
+        val prevTelecomMuted = lastTelecomMuted
+        lastTelecomMuted = state.isMuted
+        if (prevTelecomMuted != null &&
+            prevTelecomMuted != state.isMuted &&
+            engine.state.value.callStatus == com.example.data.model.CallStatus.ANSWERED &&
             !engine.state.value.isOnHold &&
             this.state != android.telecom.Connection.STATE_HOLDING
         ) {

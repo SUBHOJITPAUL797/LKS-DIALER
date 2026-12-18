@@ -116,6 +116,7 @@ internal class ActiveCallSessionContext(
     @Volatile var lastLocalHoldToggleTime: Long = 0L
     @Volatile var lastLocalOptionToggleAtMs: Long = 0L
     @Volatile var lastVideoUpgradeActionAtMs: Long = 0L
+    @Volatile var hasSeededStatsBaseline: Boolean = false
     @Volatile var lastStatsPacketsReceived: Long = 0L
     @Volatile var lastStatsPacketsLost: Long = 0L
     @Volatile var lastRemotePacketsLost: Long = 0L
@@ -165,6 +166,7 @@ internal class ActiveCallSessionContext(
         lastLocalHoldToggleTime = 0L
         lastLocalOptionToggleAtMs = 0L
         lastVideoUpgradeActionAtMs = 0L
+        hasSeededStatsBaseline = false
         lastStatsPacketsReceived = 0L
         lastStatsPacketsLost = 0L
         lastRemotePacketsLost = 0L

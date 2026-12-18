@@ -196,11 +196,7 @@ class GroupCallEngine(
         try {
             PeerConnectionFactory.initialize(
                 PeerConnectionFactory.InitializationOptions.builder(context)
-                    .setFieldTrials(
-                        "WebRTC-Audio-ABWENoTWCC/Enabled/" +
-                            "WebRTC-Bwe-LossBasedBweV2/Enabled:true/" +
-                            "WebRTC-SendSideBwe-WithOverhead/Enabled/"
-                    )
+                    .setFieldTrials("WebRTC-Audio-Red-For-Opus/Disabled/")
                     .setEnableInternalTracer(false)
                     .createInitializationOptions()
             )

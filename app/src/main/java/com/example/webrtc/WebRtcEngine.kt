@@ -148,6 +148,7 @@ class WebRtcEngine private constructor(private val context: Context) {
     @Volatile private var lastNetworkValidated: Boolean? = null
     private var activeCallListener: ListenerRegistration? = null
     private var currentListeningCallId: String? = null
+    @Volatile private var lastRecordedCalleeCallId: String? = null
     private var iceCandidateListener: ListenerRegistration? = null
 
     private fun refreshIncomingAndActiveAfterNetworkChange(reason: String) {
@@ -547,9 +548,7 @@ class WebRtcEngine private constructor(private val context: Context) {
     suspend fun getFreshIceServers(): List<PeerConnection.IceServer> = withContext(Dispatchers.IO) {
         val hadFreshCloudflareTurnBefore = IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 45L)
         val prevCfUsername = IceTurnConfigManager.getCloudflareTurnUsername(iceServers)
-        val hadAnyTurnBefore = iceServers.any { server ->
-            server.urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
-        }
+        val hadAnyTurnBefore = IceTurnConfigManager.hasRealActiveTurnServer(iceServers)
         val parsed = Companion.fetchFreshIceServersFromWorker(context)
         if (!parsed.isNullOrEmpty()) {
             val parsedHasFreshCloudflareTurn = IceTurnConfigManager.areIceServersFresh(parsed, minRemainingSec = 45L)
@@ -624,18 +623,18 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
     }
 
-    private val voiceIsolationProcessor = StudioVoiceIsolationProcessor()
+    private val voiceIsolationProcessor = StudioVoiceIsolationProcessor().apply {
+        // Leave live mic PCM linear for WebRTC HW/SW AEC3 + NS2 so non-linear noise gating
+        // cannot disturb echo-path convergence or chop quiet Bluetooth/handset syllables.
+        isEnabled = false
+    }
     @Volatile
     private var controlDataChannel: DataChannel? = null
 
     private fun initWebRtc() {
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context)
-                .setFieldTrials(
-                    "WebRTC-Audio-ABWENoTWCC/Enabled/" +
-                        "WebRTC-Bwe-LossBasedBweV2/Enabled:true/" +
-                        "WebRTC-SendSideBwe-WithOverhead/Enabled/"
-                )
+                .setFieldTrials("WebRTC-Audio-Red-For-Opus/Disabled/")
                 .setEnableInternalTracer(false)
                 .createInitializationOptions()
         )
@@ -661,7 +660,7 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         val audioDeviceModule: JavaAudioDeviceModule = JavaAudioDeviceModule.builder(context)
             .setUseHardwareAcousticEchoCanceler(isAecSupported) // Uses HW DSP when supported, falls back to WebRTC software AEC3 cleanly
-            .setUseHardwareNoiseSuppressor(isNsSupported)      // Uses HW DSP when supported, falls back to WebRTC software NS cleanly
+            .setUseHardwareNoiseSuppressor(false)              // Avoid flaky OEM HW NS muffling/blurring (esp. on BT ANC/ENC headsets); use clean WebRTC SW NS
             .setUseLowLatency(false)                           // Standard voice playout buffer avoids FastMixer underruns/crackling on cellular jitter
             .setAudioSource(android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION)
             .setUseStereoInput(false)
@@ -672,11 +671,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                     .build()
             )
             .setAudioRecordDataCallback { _, channelCount, sampleRate, byteBuffer ->
-                // Real-time in-place Studio Voice Isolation & Surrounding Noise Cancellation
-                // Runs right before WebRTC nativeDataIsRecorded & Opus encoding
-                try {
-                    voiceIsolationProcessor.processInPlace(sampleRate, channelCount, byteBuffer)
-                } catch (_: Throwable) {}
+                if (voiceIsolationProcessor.isEnabled) {
+                    try {
+                        voiceIsolationProcessor.processInPlace(sampleRate, channelCount, byteBuffer)
+                    } catch (_: Throwable) {}
+                }
             }
             .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
                 override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
@@ -710,7 +709,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                         try { audioDeviceModule?.setMicrophoneMute(st.isMuted) } catch (_: Exception) {}
                         try { localAudioTrack?.setEnabled(!st.isMuted) } catch (_: Exception) {}
                     }
-                    Log.i("WebRtcEngine", "WebRTC AudioRecord started - attaching hardware DSP NoiseSuppressor/AEC + StudioVoiceIsolation")
+                    Log.i("WebRtcEngine", "WebRTC AudioRecord started - clean single-pipeline audio DSP active")
                     attachHardwareDspAudioEffects()
                 }
                 override fun onWebRtcAudioRecordStop() {
@@ -785,14 +784,10 @@ class WebRtcEngine private constructor(private val context: Context) {
         val audioConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("echoCancellation", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation2", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googDAEchoCancellation", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl2", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression2", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googAudioMirroring", "false"))
             // Note: Do NOT force googJitterBufferFastAccelerate=true or googJitterBufferMinDelayMs=0
             // because on cross-network cellular/TURN links with 20-60ms jitter, a 0ms buffer floor causes
@@ -805,9 +800,8 @@ class WebRtcEngine private constructor(private val context: Context) {
     }
 
     /**
-     * Configures the WebRTC RTP audio sender for crystal-clear 48kHz Opus + RED HD Voice
-     * with HIGH network priority, adaptive packet time, and smooth scaling down to 16 kbps
-     * on weak mobile signal so speech stays clear and never breaks up.
+     * Configures the WebRTC RTP audio sender for crystal-clear 48kHz Opus + in-band FEC HD Voice
+     * with HIGH network priority and cellular-balanced bitrate targets so 4G/5G voice never bloats or breaks.
      */
     private fun configureAudioSenderForHdVoice(pc: PeerConnection?, qualityBars: Int = 5) {
         val activePc = pc ?: peerConnection ?: return
@@ -821,11 +815,11 @@ class WebRtcEngine private constructor(private val context: Context) {
                 // Always keep crisp 20ms packetization (60-120ms coalescing sounds choppy/broken on voice)
                 encoding.adaptiveAudioPacketTime = false
                 encoding.maxBitrateBps = when (qualityBars) {
-                    5 -> 56_000    // Studio-grade 48kHz fullband crystal-clear HD voice + in-band FEC
-                    4 -> 48_000    // Fullband 48kHz HD voice
-                    3 -> 40_000    // Crisp fullband voice + in-band FEC
-                    2 -> 36_000    // Smooth cellular HD voice without bufferbloat
-                    else -> 32_000 // Healthy minimum bitrate floor so speech never starves into broken audio
+                    5 -> 48_000    // Crystal-clear 48kHz fullband HD voice + in-band FEC
+                    4 -> 42_000    // Fullband 48kHz HD voice without 4G congestion
+                    3 -> 36_000    // Crisp fullband voice + in-band FEC
+                    2 -> 30_000    // Smooth cellular HD voice without bufferbloat
+                    else -> 24_000 // Compact resilient voice bitrate on weak cellular links
                 }
                 audioSender.parameters = params
             }
@@ -1818,12 +1812,12 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     Log.i("WebRtcEngine", "ICE DISCONNECTED for 3.5s ── triggering proactive ICE restart")
                                     triggerSeamlessIceRestart(callId, isCaller, isFatalOrHandoff = true)
                                 }
-                                delay(10500)
+                                delay(18000)
                                 if (_state.value.activeCall?.callId == callId &&
                                     _state.value.callStatus == CallStatus.ANSWERED &&
                                     peerConnection?.iceConnectionState() != PeerConnection.IceConnectionState.CONNECTED &&
                                     peerConnection?.iceConnectionState() != PeerConnection.IceConnectionState.COMPLETED) {
-                                    Log.w("WebRtcEngine", "ICE DISCONNECTED 14s timeout — ending call")
+                                    Log.w("WebRtcEngine", "ICE DISCONNECTED 21.5s timeout — ending call")
                                     endCallInternalLocal(CallStatus.ENDED)
                                 }
                             }
@@ -2617,6 +2611,7 @@ class WebRtcEngine private constructor(private val context: Context) {
 
     // ─── Network Handoff Watchdog (Seamless Wi-Fi <-> Cellular auto-reconnect) ───
     private var networkHandoffCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var networkHandoffJob: Job? = null
     @Volatile
     private var lastIceRestartTriggerMs: Long = 0L
 
@@ -2640,6 +2635,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         callSession.iceRestartCountThisCall += 1
         callSession.consecutiveZeroInboundWindows = 0
         callSession.consecutiveSevereLossWindows = 0
+        callSession.hasSeededStatsBaseline = false
         callSession.lastStatsPacketsReceived = 0L
         callSession.smoothedRttMs = -1.0
 
@@ -2713,12 +2709,14 @@ class WebRtcEngine private constructor(private val context: Context) {
                                                 calleeCandidates = emptyList()
                                             )
                                         )
-                                        // Reset stale pre-restart answer & candidates so neither peer reuses dead ufrag/answer
+                                        // Reset stale pre-restart answer & remote candidates while preserving any fresh local candidates
+                                        // gathered immediately after restartIce()
+                                        val freshLocalCandidates = localGatheredCandidates.toList()
                                         patchCallDocViaRest(
                                             callId = callId,
                                             stringFields = mapOf("offerSdp" to tunedSdp, "answerSdp" to ""),
                                             listFields = mapOf(
-                                                "callerCandidates" to emptyList(),
+                                                "callerCandidates" to freshLocalCandidates,
                                                 "calleeCandidates" to emptyList()
                                             )
                                         )
@@ -2727,7 +2725,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                                 mapOf(
                                                     "offerSdp" to tunedSdp,
                                                     "answerSdp" to "",
-                                                    "callerCandidates" to emptyList<String>(),
+                                                    "callerCandidates" to freshLocalCandidates,
                                                     "calleeCandidates" to emptyList<String>()
                                                 ),
                                                 com.google.firebase.firestore.SetOptions.merge()
@@ -2792,16 +2790,35 @@ class WebRtcEngine private constructor(private val context: Context) {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
         try {
             val callback = object : android.net.ConnectivityManager.NetworkCallback() {
-                private var activeNet: android.net.Network? = null
+                @Volatile private var activeNet: android.net.Network? = null
+                @Volatile private var lostNet: android.net.Network? = null
+                override fun onLost(network: android.net.Network) {
+                    if (activeNet == network) {
+                        lostNet = network
+                    }
+                }
                 override fun onAvailable(network: android.net.Network) {
-                    if (activeNet != null && activeNet != network && _state.value.callStatus == CallStatus.ANSWERED) {
-                        val activeId = _state.value.activeCall?.callId
-                        if (activeId != null) {
-                            Log.i("WebRtcEngine", "Default network switch detected ($activeNet -> $network) ── initiating seamless ICE restart")
-                            triggerSeamlessIceRestart(activeId, _state.value.isCaller, isFatalOrHandoff = true)
+                    val prevNet = activeNet
+                    activeNet = network
+                    if (prevNet != null && prevNet != network && _state.value.callStatus == CallStatus.ANSWERED) {
+                        val prevWasLost = (lostNet == prevNet)
+                        if (prevWasLost) lostNet = null
+                        val activeId = _state.value.activeCall?.callId ?: return
+                        networkHandoffJob?.cancel()
+                        networkHandoffJob = scope.launch {
+                            delay(1200L)
+                            if (!isActive || _state.value.activeCall?.callId != activeId ||
+                                _state.value.callStatus != CallStatus.ANSWERED
+                            ) return@launch
+                            val iceHealthy = isPeerOrIceConnected()
+                            if (prevWasLost || !iceHealthy) {
+                                Log.i("WebRtcEngine", "Default network switch confirmed ($prevNet -> $network, prevLost=$prevWasLost, iceHealthy=$iceHealthy) ── initiating seamless ICE restart")
+                                triggerSeamlessIceRestart(activeId, _state.value.isCaller, isFatalOrHandoff = true)
+                            } else {
+                                Log.d("WebRtcEngine", "Ignoring transient default network flap ($prevNet -> $network) — current ICE path is healthy")
+                            }
                         }
                     }
-                    activeNet = network
                 }
             }
             cm.registerDefaultNetworkCallback(callback)
@@ -2813,6 +2830,8 @@ class WebRtcEngine private constructor(private val context: Context) {
     }
 
     private fun unregisterNetworkHandoffCallback() {
+        networkHandoffJob?.cancel()
+        networkHandoffJob = null
         val callback = networkHandoffCallback ?: return
         networkHandoffCallback = null
         try {
@@ -5183,6 +5202,10 @@ class WebRtcEngine private constructor(private val context: Context) {
             .addSnapshotListener { snapshot, e ->
                 if (e != null) {
                     Log.w("WebRtcEngine", "listenToActiveCall error on $callId: ${e.message}")
+                    if (currentListeningCallId == callId) {
+                        activeCallListener = null
+                        currentListeningCallId = null
+                    }
                     return@addSnapshotListener
                 }
                 if (snapshot == null || !snapshot.exists()) {
@@ -5212,8 +5235,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                 }
             }
 
-        // Active server-side polling watchdog (rapid 150-200ms polling):
-        // Runs on BOTH Caller (waiting for RINGING/answerSdp/status) and Callee (waiting for offerSdp/status)
+        // Active server-side polling watchdog:
+        // Rapid 150-200ms polling ONLY while connecting/negotiating.
+        // Once ANSWERED and ICE/DTLS is connected, drop to a single low-bandwidth 6s REST safety heartbeat
+        // alongside the live snapshot listener & P2P DataChannel so signaling never competes with voice packets!
         activeCallPollingJob?.cancel()
         activeCallPollingJob = scope.launch(Dispatchers.IO) {
             delay(60)
@@ -5221,38 +5246,40 @@ class WebRtcEngine private constructor(private val context: Context) {
                 try {
                     val curStatus = _state.value.callStatus
                     val connectedNow = isPeerOrIceConnected()
-                    val (serverCall, serverDoc) = fetchCallDocRaceServerAndRest(
-                        callId = callId,
-                        timeoutMs = if (connectedNow) 2000L else 3200L
-                    ) { dto ->
-                        val isTerminal = dto.status == CallStatus.ENDED ||
-                            dto.status == CallStatus.DECLINED ||
-                            dto.status == CallStatus.MISSED
-                        when {
-                            isTerminal -> true
-                            isCaller && curStatus != CallStatus.ANSWERED ->
-                                !dto.answerSdp.isNullOrBlank() || dto.status == CallStatus.ANSWERED ||
-                                    (!hasProcessedAnswer && !dto.preAnswerSdp.isNullOrBlank()) ||
-                                    (curStatus == CallStatus.CALLING && dto.status == CallStatus.RINGING)
-                            isCaller && !hasProcessedAnswer ->
-                                (!dto.answerSdp.isNullOrBlank() && dto.answerSdp != callSession.lastProcessedAnswerSdp) ||
-                                    (!dto.preAnswerSdp.isNullOrBlank() && dto.preAnswerSdp != lastAppliedPrAnswerSdp) ||
-                                    dto.status == CallStatus.ANSWERED
-                            !isCaller && !hasProcessedOffer ->
-                                !dto.offerSdp.isNullOrBlank() && dto.offerSdp != callSession.lastProcessedOfferSdp
-                            isCaller && !connectedNow ->
-                                dto.calleeCandidates.any { it !in processedCandidateStrings } ||
-                                    dto.calleeCandidates.any { it.contains("typ relay") }
-                            !isCaller && !connectedNow ->
-                                dto.callerCandidates.any { it !in processedCandidateStrings } ||
-                                    dto.callerCandidates.any { it.contains("typ relay") }
-                            connectedNow ->
-                                dto.videoUpgradeStatus != null ||
-                                    dto.callType != _state.value.callType ||
-                                    (isCaller && !dto.answerSdp.isNullOrBlank() && dto.answerSdp != callSession.lastProcessedAnswerSdp) ||
-                                    (!isCaller && !dto.offerSdp.isNullOrBlank() && dto.offerSdp != callSession.lastProcessedOfferSdp) ||
-                                    dto.iceRestartRequested > lastProcessedIceRestartTimestamp
-                            else -> true
+                    val useLightweightHeartbeat = (curStatus == CallStatus.ANSWERED && connectedNow)
+                    val (serverCall, serverDoc) = if (useLightweightHeartbeat) {
+                        val dto = withTimeoutOrNull(2500L) {
+                            restClient.fetchCallDocViaRestSuspend(callId)
+                        }
+                        dto to null
+                    } else {
+                        fetchCallDocRaceServerAndRest(
+                            callId = callId,
+                            timeoutMs = 3200L
+                        ) { dto ->
+                            val isTerminal = dto.status == CallStatus.ENDED ||
+                                dto.status == CallStatus.DECLINED ||
+                                dto.status == CallStatus.MISSED
+                            when {
+                                isTerminal -> true
+                                isCaller && curStatus != CallStatus.ANSWERED ->
+                                    !dto.answerSdp.isNullOrBlank() || dto.status == CallStatus.ANSWERED ||
+                                        (!hasProcessedAnswer && !dto.preAnswerSdp.isNullOrBlank()) ||
+                                        (curStatus == CallStatus.CALLING && dto.status == CallStatus.RINGING)
+                                isCaller && !hasProcessedAnswer ->
+                                    (!dto.answerSdp.isNullOrBlank() && dto.answerSdp != callSession.lastProcessedAnswerSdp) ||
+                                        (!dto.preAnswerSdp.isNullOrBlank() && dto.preAnswerSdp != lastAppliedPrAnswerSdp) ||
+                                        dto.status == CallStatus.ANSWERED
+                                !isCaller && !hasProcessedOffer ->
+                                    !dto.offerSdp.isNullOrBlank() && dto.offerSdp != callSession.lastProcessedOfferSdp
+                                isCaller && !connectedNow ->
+                                    dto.calleeCandidates.any { it !in processedCandidateStrings } ||
+                                        dto.calleeCandidates.any { it.contains("typ relay") }
+                                !isCaller && !connectedNow ->
+                                    dto.callerCandidates.any { it !in processedCandidateStrings } ||
+                                        dto.callerCandidates.any { it.contains("typ relay") }
+                                else -> true
+                            }
                         }
                     }
                     if (serverCall != null) {
@@ -5270,14 +5297,21 @@ class WebRtcEngine private constructor(private val context: Context) {
                             break
                         }
                     }
+                    if (activeCallListener == null && _state.value.activeCall?.callId == callId && !isCallTerminated(callId)) {
+                        withContext(Dispatchers.Main) {
+                            if (activeCallListener == null && _state.value.activeCall?.callId == callId && !isCallTerminated(callId)) {
+                                listenToActiveCall(callId, isCaller)
+                            }
+                        }
+                    }
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
                 } catch (e: Throwable) {
                     Log.d("WebRtcEngine", "Active call polling error: ${e.message}")
                 }
                 val pollDelay = when {
-                    _state.value.callStatus == CallStatus.ANSWERED && isPeerOrIceConnected() -> 650L
-                    _state.value.callStatus == CallStatus.ANSWERED -> 150L
+                    _state.value.callStatus == CallStatus.ANSWERED && isPeerOrIceConnected() -> 6_000L
+                    _state.value.callStatus == CallStatus.ANSWERED -> 250L
                     else -> 200L
                 }
                 delay(pollDelay)
@@ -5342,7 +5376,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                 effectiveCall
             }
             _state.value = _state.value.copy(activeCall = finalEffectiveCall)
-            if (!isCaller && _state.value.callStatus == CallStatus.ANSWERED) {
+            if (!isCaller && _state.value.callStatus == CallStatus.ANSWERED && lastRecordedCalleeCallId != finalEffectiveCall.callId) {
+                lastRecordedCalleeCallId = finalEffectiveCall.callId
                 com.example.data.repository.FirebaseManager.getInstance(context).recordCallStarted(
                     callId = finalEffectiveCall.callId,
                     direction = com.example.data.model.CallDirection.INCOMING,
@@ -6288,7 +6323,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                     if (report == null) return
                     var selectedPairRttMs = -1.0
                     var nominatedPairRttMs = -1.0
+                    var fallbackWritableRttMs = -1.0
                     var fallbackSucceededRttMs = -1.0
+                    var remoteInboundRttMs = -1.0
                     var selectedPairId: String? = null
                     var audioPacketsLost = 0L
                     var audioPacketsReceived = 0L
@@ -6329,6 +6366,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     selectedPairRttMs = ms
                                 } else if (stat.members["nominated"] == true) {
                                     nominatedPairRttMs = ms
+                                } else if (stat.members["writable"] == true && fallbackWritableRttMs < 0.0) {
+                                    fallbackWritableRttMs = ms
                                 } else if (stat.members["state"] == "succeeded" && fallbackSucceededRttMs < 0.0) {
                                     fallbackSucceededRttMs = ms
                                 }
@@ -6356,6 +6395,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 if (fraction != null && fraction in 0.0..1.0) {
                                     remoteAudioLossFraction = maxOf(remoteAudioLossFraction, fraction * 100.0)
                                 }
+                                val rRtt = (stat.members["roundTripTime"] as? Number)?.toDouble()
+                                if (rRtt != null && rRtt > 0.0) {
+                                    remoteInboundRttMs = if (remoteInboundRttMs < 0.0) rRtt * 1000.0 else minOf(remoteInboundRttMs, rRtt * 1000.0)
+                                }
                                 val rLost = ((stat.members["packetsLost"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
                                 remoteAudioPacketsLost += rLost
                                 val rJitterSec = (stat.members["jitter"] as? Number)?.toDouble()
@@ -6376,42 +6419,62 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val rttMs = when {
                         selectedPairRttMs > 0.0 -> selectedPairRttMs
                         nominatedPairRttMs > 0.0 -> nominatedPairRttMs
+                        fallbackWritableRttMs > 0.0 -> fallbackWritableRttMs
+                        remoteInboundRttMs > 0.0 -> remoteInboundRttMs
                         else -> fallbackSucceededRttMs
                     }
                     val measuredRttMs = if (rttMs > 0.0) rttMs else if (callSession.smoothedRttMs > 0.0) callSession.smoothedRttMs else 80.0
 
-                    // Compute real-time window delta packet loss specifically for AUDIO (both downlink & uplink)
+                    // Seed baselines on the first answered stats sample (or after an ICE restart counter reset)
+                    // so cumulative pre-answer handshake packet drops never inflate initial call loss %.
                     val prevReceived = callSession.lastStatsPacketsReceived
                     val prevLost = callSession.lastStatsPacketsLost
-                    callSession.lastStatsPacketsReceived = audioPacketsReceived
-                    callSession.lastStatsPacketsLost = audioPacketsLost
-
-                    val deltaReceived = if (audioPacketsReceived >= prevReceived) audioPacketsReceived - prevReceived else audioPacketsReceived
-                    val deltaLost = if (audioPacketsLost >= prevLost) audioPacketsLost - prevLost else audioPacketsLost
-                    val windowTotal = deltaReceived + deltaLost
-                    val downlinkLossRate = if (windowTotal >= 12L) {
-                        ((deltaLost.toDouble() / windowTotal) * 100.0).coerceIn(0.0, 100.0)
-                    } else {
-                        0.0
-                    }
-
                     val prevRemoteLost = callSession.lastRemotePacketsLost
                     val prevSent = callSession.lastOutboundPacketsSent
+                    val countersReset = !callSession.hasSeededStatsBaseline ||
+                        audioPacketsReceived < prevReceived ||
+                        outboundAudioPacketsSent < prevSent
+
+                    callSession.lastStatsPacketsReceived = audioPacketsReceived
+                    callSession.lastStatsPacketsLost = audioPacketsLost
                     callSession.lastRemotePacketsLost = remoteAudioPacketsLost
                     callSession.lastOutboundPacketsSent = outboundAudioPacketsSent
-                    val deltaRemoteLost = if (remoteAudioPacketsLost >= prevRemoteLost) remoteAudioPacketsLost - prevRemoteLost else 0L
-                    val deltaSent = if (outboundAudioPacketsSent >= prevSent) outboundAudioPacketsSent - prevSent else 0L
-                    val prevFraction = callSession.lastAppliedRemoteFractionLost
-                    val hasFreshFractionReport = remoteAudioLossFraction >= 0.0 && kotlin.math.abs(remoteAudioLossFraction - prevFraction) > 0.01
-                    if (remoteAudioLossFraction >= 0.0) {
-                        callSession.lastAppliedRemoteFractionLost = remoteAudioLossFraction
-                    }
-                    val uplinkLossRate = when {
-                        deltaSent >= 12L && (deltaRemoteLost > 0L || !hasFreshFractionReport) -> {
-                            ((deltaRemoteLost.toDouble() / (deltaSent + deltaRemoteLost)) * 100.0).coerceIn(0.0, 100.0)
+
+                    val deltaReceived: Long
+                    val downlinkLossRate: Double
+                    val uplinkLossRate: Double
+                    if (countersReset) {
+                        callSession.hasSeededStatsBaseline = true
+                        if (remoteAudioLossFraction >= 0.0) {
+                            callSession.lastAppliedRemoteFractionLost = remoteAudioLossFraction
                         }
-                        deltaSent >= 12L && hasFreshFractionReport -> remoteAudioLossFraction
-                        else -> 0.0
+                        deltaReceived = 0L
+                        downlinkLossRate = 0.0
+                        uplinkLossRate = 0.0
+                    } else {
+                        deltaReceived = (audioPacketsReceived - prevReceived).coerceAtLeast(0L)
+                        val deltaLost = (audioPacketsLost - prevLost).coerceAtLeast(0L)
+                        val windowTotal = deltaReceived + deltaLost
+                        downlinkLossRate = if (windowTotal >= 15L) {
+                            ((deltaLost.toDouble() / windowTotal) * 100.0).coerceIn(0.0, 100.0)
+                        } else {
+                            0.0
+                        }
+
+                        val deltaRemoteLost = (remoteAudioPacketsLost - prevRemoteLost).coerceAtLeast(0L)
+                        val deltaSent = (outboundAudioPacketsSent - prevSent).coerceAtLeast(0L)
+                        val prevFraction = callSession.lastAppliedRemoteFractionLost
+                        val hasFreshFractionReport = remoteAudioLossFraction >= 0.0 && kotlin.math.abs(remoteAudioLossFraction - prevFraction) > 0.01
+                        if (remoteAudioLossFraction >= 0.0) {
+                            callSession.lastAppliedRemoteFractionLost = remoteAudioLossFraction
+                        }
+                        uplinkLossRate = when {
+                            deltaSent >= 20L && deltaRemoteLost > 0L -> {
+                                ((deltaRemoteLost.toDouble() / (deltaSent + deltaRemoteLost)) * 100.0).coerceIn(0.0, 100.0)
+                            }
+                            deltaSent >= 20L && hasFreshFractionReport -> remoteAudioLossFraction
+                            else -> 0.0
+                        }
                     }
 
                     val instantLossRate = maxOf(downlinkLossRate, uplinkLossRate)
@@ -6452,7 +6515,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                         !_state.value.isOnHold &&
                         isIceConn &&
                         !callSession.iceRestartInFlight &&
-                        iceConnectedAgeMs >= 6_000L
+                        iceConnectedAgeMs >= 6_000L &&
+                        !countersReset
                     ) {
                         if (deltaReceived == 0L && !_state.value.isRemoteMuted) {
                             callSession.consecutiveZeroInboundWindows += 1
@@ -6560,9 +6624,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val activeBytesDelta = maxOf(deltaBytesSent, deltaBytesRecv)
 
                     val targetOpusKbps = when {
-                        bars >= 4 -> 64.0
-                        bars == 3 -> 48.0
-                        bars == 2 -> 32.0
+                        bars >= 4 -> 48.0
+                        bars == 3 -> 36.0
+                        bars == 2 -> 30.0
                         else -> 24.0
                     }
                     val measuredBitrateKbps = if (elapsedStatsMs in 200L..10_000L && activeBytesDelta > 0L) {
@@ -7177,6 +7241,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         activeCallListener?.remove()
         activeCallListener = null
         currentListeningCallId = null
+        lastRecordedCalleeCallId = null
         iceCandidateListener?.remove()
         iceCandidateListener = null
 

@@ -263,6 +263,16 @@ internal object IceTurnConfigManager {
         }
     }
 
+    internal fun hasRealActiveTurnServer(servers: List<PeerConnection.IceServer>?): Boolean {
+        if (servers.isNullOrEmpty()) return false
+        return servers.any { server ->
+            !server.username.equals("openrelayproject", ignoreCase = true) &&
+                server.urls.any {
+                    it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true)
+                }
+        }
+    }
+
     internal fun getCloudflareTurnUsername(servers: List<PeerConnection.IceServer>?): String? {
         if (servers.isNullOrEmpty()) return null
         return servers.firstOrNull { server ->
@@ -439,17 +449,10 @@ internal object IceTurnConfigManager {
 
         if (opusPayloadType == null) return sdp
 
-        // Verify RED payload actually wraps Opus (e.g., a=fmtp:63 111/111) before prioritizing it
-        val validRedPayloadType = if (redPayloadType != null) {
-            val redFmtp = lines.firstOrNull { it.startsWith("a=fmtp:$redPayloadType ") }
-            if (redFmtp == null || redFmtp.contains("$opusPayloadType/$opusPayloadType")) redPayloadType else null
-        } else {
-            null
-        }
-
-        // 1. Prioritize RFC 2198 Audio RED (wrapping Opus) + Opus on the m=audio line.
-        // Audio RED automatically transmits full-quality redundant audio copies during packet loss bursts,
-        // recovering up to 20-40% burst loss on shaky mobile networks without voice breaking.
+        // 1. Prioritize Opus/48000 FIRST on the m=audio line.
+        // Putting RFC 2198 RED ahead of Opus causes RED packet wrapping/duplication on any loss,
+        // which inflates cellular TURN packet sizes and triggers bufferbloat + broken audio on 4G links.
+        // Opus's native in-band FEC (useinbandfec=1) repairs packet drops cleanly without RED bloat.
         for (i in lines.indices) {
             val line = lines[i]
             if (line.startsWith("m=audio ")) {
@@ -457,23 +460,23 @@ internal object IceTurnConfigManager {
                 if (parts.size > 3 && parts.contains(opusPayloadType)) {
                     val header = parts.subList(0, 3)
                     val payloads = parts.subList(3, parts.size).toMutableList()
+                    if (redPayloadType != null && payloads.contains(redPayloadType)) {
+                        payloads.remove(redPayloadType)
+                        payloads.add(0, redPayloadType)
+                    }
                     payloads.remove(opusPayloadType)
                     payloads.add(0, opusPayloadType)
-                    if (validRedPayloadType != null && payloads.contains(validRedPayloadType)) {
-                        payloads.remove(validRedPayloadType)
-                        payloads.add(0, validRedPayloadType)
-                    }
                     lines[i] = (header + payloads).joinToString(" ")
                 }
                 break
             }
         }
 
-        // 2. Configure Opus fmtp for crystal-clear HD 48kHz voice & ultra-low 20ms latency:
+        // 2. Configure Opus fmtp for crystal-clear HD 48kHz voice & cellular-friendly bitrate:
         // - useinbandfec=1: Enables Opus LBRR Forward Error Correction so isolated packet drops are repaired cleanly
         // - usedtx=0: Keeps comfort/quiet consonant syllables intact so speech never clips or sounds choppy
         // - minptime=10;ptime=20;maxptime=40: Prevents laggy 60ms frame coalescing so P2P voice stays real-time & crisp
-        // - maxaveragebitrate=64000;maxplaybackrate=48000;sprop-maxcapturerate=48000: Studio-grade fullband 48kHz HD voice
+        // - maxaveragebitrate=48000;maxplaybackrate=48000;sprop-maxcapturerate=48000: Fullband HD voice without 4G congestion
         var fmtpFound = false
         for (i in lines.indices) {
             val line = lines[i]
@@ -481,11 +484,11 @@ internal object IceTurnConfigManager {
                 fmtpFound = true
                 var newLine = line
                     .replace("usedtx=1", "usedtx=0")
-                    .replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=64000")
+                    .replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=48000")
                     .replace("maxptime=20", "maxptime=40")
                     .replace("maxptime=60", "maxptime=40")
                 if (!newLine.contains("useinbandfec=")) newLine += ";useinbandfec=1"
-                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=64000"
+                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=48000"
                 if (!newLine.contains("maxplaybackrate=")) newLine += ";maxplaybackrate=48000"
                 if (!newLine.contains("sprop-maxcapturerate=")) newLine += ";sprop-maxcapturerate=48000"
                 if (!newLine.contains("ptime=")) newLine += ";ptime=20"
@@ -504,7 +507,7 @@ internal object IceTurnConfigManager {
                 if (lines[i].startsWith("a=rtpmap:$opusPayloadType")) {
                     lines.add(
                         i + 1,
-                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=40;useinbandfec=1;maxaveragebitrate=64000;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
+                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=40;useinbandfec=1;maxaveragebitrate=48000;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
                     )
                     break
                 }
@@ -586,7 +589,7 @@ internal object IceTurnConfigManager {
         isVideoCall: Boolean,
         previousConsecutiveWeakWindows: Int
     ): QualityAssessment {
-        val isLowLossCellularLatencySpike = smoothedLossPercent < 10.0 && smoothedRttMs < 1400.0
+        val isLowLossCellularLatencySpike = smoothedLossPercent < 16.0 && smoothedRttMs < 1500.0
         val rawBars = when {
             smoothedRttMs < 180.0 && smoothedLossPercent < 3.0 && smoothedJitterMs < 40.0 -> 5
             smoothedRttMs < 320.0 && smoothedLossPercent < 7.0 && smoothedJitterMs < 70.0 -> 4

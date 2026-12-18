@@ -357,7 +357,7 @@ class SignalingResilienceUnitTest {
     }
 
     @Test
-    fun iceTurnConfigManager_prioritizesRedOverOpusAndTunesFecBitrate() {
+    fun iceTurnConfigManager_prioritizesOpusWithInBandFecOverRed() {
         val sampleSdp = """
             v=0
             o=- 12345 2 IN IP4 127.0.0.1
@@ -372,9 +372,9 @@ class SignalingResilienceUnitTest {
         """.trimIndent().replace("\n", "\r\n")
 
         val tuned = com.example.webrtc.IceTurnConfigManager.preferOpusAndEnableFec(sampleSdp)
-        assertTrue(tuned.contains("m=audio 9 UDP/TLS/RTP/SAVPF 63 111 0 8 103"))
+        assertTrue(tuned.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111 63 0 8 103"))
         assertTrue(tuned.contains("useinbandfec=1"))
-        assertTrue(tuned.contains("maxaveragebitrate=64000"))
+        assertTrue(tuned.contains("maxaveragebitrate=48000"))
         assertTrue(tuned.contains("maxptime=40"))
         assertTrue(tuned.contains("maxplaybackrate=48000"))
         assertTrue(tuned.contains("usedtx=0"))
@@ -1201,22 +1201,33 @@ class SignalingResilienceUnitTest {
     }
 
     @Test
-    fun iceTurnConfigManager_assessCallQualityToleratesCellularRttUpTo1300MsWithModerateLoss() {
+    fun iceTurnConfigManager_assessCallQualityToleratesCellularRttUpTo1450MsWithModerateLoss() {
         val first = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
-            smoothedRttMs = 1280.0,
-            smoothedLossPercent = 8.5,
+            smoothedRttMs = 1420.0,
+            smoothedLossPercent = 14.5,
             smoothedJitterMs = 65.0,
             isVideoCall = false,
             previousConsecutiveWeakWindows = 0
         )
         val second = com.example.webrtc.IceTurnConfigManager.assessCallQuality(
-            smoothedRttMs = 1280.0,
-            smoothedLossPercent = 8.5,
+            smoothedRttMs = 1420.0,
+            smoothedLossPercent = 14.5,
             smoothedJitterMs = 65.0,
             isVideoCall = false,
             previousConsecutiveWeakWindows = first.nextConsecutiveWeakWindows
         )
         assertEquals(2, second.bars)
         assertEquals("Fair Connection", second.badge)
+    }
+
+    @Test
+    fun iceTurnConfigManager_hasRealActiveTurnServerIgnoresDeprecatedOpenRelayFallback() {
+        val defaultsOnly = com.example.webrtc.IceTurnConfigManager.buildDefaultGlobalIceServers()
+        org.junit.Assert.assertFalse(com.example.webrtc.IceTurnConfigManager.hasRealActiveTurnServer(defaultsOnly))
+
+        val cfServers = com.example.webrtc.IceTurnConfigManager.parseDirectCloudflareTurnCredsJson(
+            """{"urls":["turn:turn.cloudflare.com:3478?transport=udp"],"username":"g16b1bb92cabc","credential":"secret123"}"""
+        )
+        assertTrue(com.example.webrtc.IceTurnConfigManager.hasRealActiveTurnServer(cfServers))
     }
 }
