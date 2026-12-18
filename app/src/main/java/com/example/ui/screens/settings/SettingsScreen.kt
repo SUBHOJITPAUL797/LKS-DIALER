@@ -124,14 +124,14 @@ fun SettingsScreen(
     val syncedContacts by firebaseManager.syncedContacts.collectAsState()
     val callLogs by firebaseManager.callLogs.collectAsState()
 
+    val dialerPrefs = remember { context.getSharedPreferences("dialer_prefs", android.content.Context.MODE_PRIVATE) }
     var isNoiseSuppressionOn by remember { mutableStateOf(true) }
     var isEchoCancellationOn by remember { mutableStateOf(true) }
-    var isDataSaverOn by remember { mutableStateOf(false) }
+    var isDataSaverOn by remember { mutableStateOf(dialerPrefs.getBoolean("low_data_mode", false)) }
     var isVibrateOn by remember { mutableStateOf(true) }
     val gitHubUpdater = remember { GitHubUpdater(context) }
     var isCheckingForUpdate by remember { mutableStateOf(false) }
     val updateDownloadState by gitHubUpdater.downloadState.collectAsState()
-    val dialerPrefs = remember { context.getSharedPreferences("dialer_prefs", android.content.Context.MODE_PRIVATE) }
     var isShakeEnabled by remember { mutableStateOf(dialerPrefs.getBoolean("shake_to_report_enabled", true)) }
 
     val powerManager = remember { context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager }
@@ -1225,10 +1225,14 @@ fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
                     SettingsSwitchTile(
                         title = "Low Data Mode",
-                        subtitle = "Limits Opus audio to 16kbps & video to 360p",
+                        subtitle = "Caps Opus voice at 16–20 kbps for weak 4G networks",
                         icon = Icons.Default.DataUsage,
                         checked = isDataSaverOn,
-                        onCheckedChange = { isDataSaverOn = it }
+                        onCheckedChange = { enabled ->
+                            isDataSaverOn = enabled
+                            dialerPrefs.edit().putBoolean("low_data_mode", enabled).apply()
+                            com.example.webrtc.WebRtcEngine.getInstanceIfCreated()?.refreshAudioSenderBitrate()
+                        }
                     )
                 }
             }

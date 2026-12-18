@@ -14,6 +14,9 @@ import com.example.BuildConfig
 import com.example.ui.screens.chat.ScheduledMessageManager
 import com.example.util.DeviceUtils
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -44,8 +47,11 @@ object LksLogUploader {
     /** Max log lines stored inline in the main document (safe < 1 MB margin) */
     private const val MAX_INLINE_LOGS = 120
 
-    /** Max log lines per sub-document chunk */
-    private const val LOGS_PER_CHUNK = 200
+    /** Max log lines per sub-document chunk (~50-70 KB, well under 1 MB Firestore limit) */
+    private const val LOGS_PER_CHUNK = 400
+
+    /** Number of log chunks uploaded concurrently */
+    private const val CHUNK_UPLOAD_CONCURRENCY = 3
 
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
@@ -249,7 +255,7 @@ object LksLogUploader {
             docRef.set(payload).await()
             Log.i(TAG, "✅ Main crash doc written: $crashId")
 
-            uploadLogChunks(docRef, logs)
+            uploadLogChunks(docRef, logs, yieldDuringCall = true)
 
             Log.i(TAG, "✅ Critical crash report fully uploaded: $crashId")
             true
@@ -320,8 +326,8 @@ object LksLogUploader {
             docRef.set(payload).await()
             Log.i(TAG, "✅ Main diagnostic report doc written: $reportId")
 
-            // 2. Write full logs as chunked sub-documents (avoids 1MB limit)
-            uploadLogChunks(docRef, logs)
+            // 2. Write full logs as chunked sub-documents in parallel batches (avoids 1MB limit & slow sequential stalls)
+            uploadLogChunks(docRef, logs, yieldDuringCall = false)
 
             // 3. Update app_logs session index for this device with AI-ready summary
             val cleanPhone = userPhone.replace(Regex("[^0-9+]"), "").ifBlank { "anonymous" }
@@ -454,42 +460,49 @@ object LksLogUploader {
      */
     private suspend fun uploadLogChunks(
         parentRef: com.google.firebase.firestore.DocumentReference,
-        logs: List<String>
+        logs: List<String>,
+        yieldDuringCall: Boolean = false
     ) {
         if (logs.isEmpty()) {
             Log.w(TAG, "uploadLogChunks: no logs to upload")
             return
         }
         try {
-            val chunks = logs.chunked(LOGS_PER_CHUNK)
-            chunks.forEachIndexed { index, chunk ->
-                // Yield uplink priority whenever a call is calling, ringing, or active so thin cellular 4G links (BSNL/Jio) never stall signaling
+            if (yieldDuringCall) {
+                // Brief single yield (max 5s) for silent background crash uploads during active calls
                 var callWaitLoops = 0
-                while (callWaitLoops < 30) {
+                while (callWaitLoops < 5) {
                     val activeStatus = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()?.state?.value?.callStatus
                     val isInCall = activeStatus == com.example.data.model.CallStatus.CALLING ||
                         activeStatus == com.example.data.model.CallStatus.RINGING ||
                         activeStatus == com.example.data.model.CallStatus.ANSWERED
                     if (!isInCall) break
-                    kotlinx.coroutines.delay(1500L)
+                    kotlinx.coroutines.delay(1000L)
                     callWaitLoops++
                 }
-                if (index > 0) {
-                    kotlinx.coroutines.delay(180L)
-                }
-                val sanitizedChunk = chunk.map { LksLogger.redactSensitive(it) }
-                val chunkDoc = hashMapOf<String, Any>(
-                    "chunkIndex" to index,
-                    "totalChunks" to chunks.size,
-                    "lineCount" to sanitizedChunk.size,
-                    "lines" to sanitizedChunk
-                )
-                parentRef.collection("log_chunks")
-                    .document("chunk_$index")
-                    .set(chunkDoc)
-                    .await()
             }
-            Log.i(TAG, "✅ Uploaded ${logs.size} log lines in ${chunks.size} chunk(s) to log_chunks sub-collection")
+            val chunks = logs.chunked(LOGS_PER_CHUNK)
+            val totalChunks = chunks.size
+            chunks.withIndex().toList().chunked(CHUNK_UPLOAD_CONCURRENCY).forEach { batch ->
+                coroutineScope {
+                    batch.map { (index, chunk) ->
+                        async {
+                            val sanitizedChunk = chunk.map { LksLogger.redactSensitive(it) }
+                            val chunkDoc = hashMapOf<String, Any>(
+                                "chunkIndex" to index,
+                                "totalChunks" to totalChunks,
+                                "lineCount" to sanitizedChunk.size,
+                                "lines" to sanitizedChunk
+                            )
+                            parentRef.collection("log_chunks")
+                                .document("chunk_$index")
+                                .set(chunkDoc)
+                                .await()
+                        }
+                    }.awaitAll()
+                }
+            }
+            Log.i(TAG, "✅ Uploaded ${logs.size} log lines in $totalChunks chunk(s) to log_chunks sub-collection")
         } catch (e: Exception) {
             Log.w(TAG, "⚠️ Log chunk upload failed (main report doc still saved): ${e.javaClass.simpleName}: ${e.message}")
         }

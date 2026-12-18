@@ -434,7 +434,8 @@ internal object IceTurnConfigManager {
         return workerParsed
     }
 
-    fun preferOpusAndEnableFec(sdp: String): String {
+    fun preferOpusAndEnableFec(sdp: String, maxAverageBitrateBps: Int = 64_000): String {
+        val targetBitrate = maxAverageBitrateBps.coerceIn(16_000, 128_000)
         val lines = sdp.split("\r\n").toMutableList()
         var opusPayloadType: String? = null
         var redPayloadType: String? = null
@@ -476,7 +477,7 @@ internal object IceTurnConfigManager {
         // - useinbandfec=1: Enables Opus LBRR Forward Error Correction so isolated packet drops are repaired cleanly
         // - usedtx=0: Keeps comfort/quiet consonant syllables intact so speech never clips or sounds choppy
         // - minptime=10;ptime=20;maxptime=40: Prevents laggy 60ms frame coalescing so P2P voice stays real-time & crisp
-        // - maxaveragebitrate=48000;maxplaybackrate=48000;sprop-maxcapturerate=48000: Fullband HD voice without 4G congestion
+        // - maxaveragebitrate=64000 (or 20000 in Low Data Mode); fullband 48kHz playback/capture
         var fmtpFound = false
         for (i in lines.indices) {
             val line = lines[i]
@@ -484,11 +485,11 @@ internal object IceTurnConfigManager {
                 fmtpFound = true
                 var newLine = line
                     .replace("usedtx=1", "usedtx=0")
-                    .replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=48000")
+                    .replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=$targetBitrate")
                     .replace("maxptime=20", "maxptime=40")
                     .replace("maxptime=60", "maxptime=40")
                 if (!newLine.contains("useinbandfec=")) newLine += ";useinbandfec=1"
-                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=48000"
+                if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=$targetBitrate"
                 if (!newLine.contains("maxplaybackrate=")) newLine += ";maxplaybackrate=48000"
                 if (!newLine.contains("sprop-maxcapturerate=")) newLine += ";sprop-maxcapturerate=48000"
                 if (!newLine.contains("ptime=")) newLine += ";ptime=20"
@@ -507,7 +508,7 @@ internal object IceTurnConfigManager {
                 if (lines[i].startsWith("a=rtpmap:$opusPayloadType")) {
                     lines.add(
                         i + 1,
-                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=40;useinbandfec=1;maxaveragebitrate=48000;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
+                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=40;useinbandfec=1;maxaveragebitrate=$targetBitrate;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
                     )
                     break
                 }

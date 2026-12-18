@@ -34,6 +34,7 @@ internal object ResilientDns : Dns {
     private const val UNHEALTHY_IP_TTL_MS = 120_000L
     private const val HOST_CIRCUIT_OPEN_MS = 90_000L
     private const val HOST_FAILURE_THRESHOLD = 2
+    private const val MAX_RETURNED_IPS = 3
 
     private val cache = ConcurrentHashMap<String, CachedEntry>()
     private val unhealthyAddresses = ConcurrentHashMap<String, Long>()
@@ -129,7 +130,7 @@ internal object ResilientDns : Dns {
                 }
                 val ordered = sortHealthyFirst(hostname, combined, now)
                 cache[hostname] = CachedEntry(ordered, now)
-                return ordered
+                return ordered.take(MAX_RETURNED_IPS)
             }
             UnknownHostException("System DNS returned empty list for $hostname")
         } catch (uhe: UnknownHostException) {
@@ -142,7 +143,7 @@ internal object ResilientDns : Dns {
             val ordered = sortHealthyFirst(hostname, dohResolved, now)
             cache[hostname] = CachedEntry(ordered, now)
             Log.i(TAG, "Recovered DNS for $hostname via DoH (${ordered.size} addr)")
-            return ordered
+            return ordered.take(MAX_RETURNED_IPS)
         }
 
         // Last-resort fallback: reuse recent known-good IP from this session
@@ -151,7 +152,7 @@ internal object ResilientDns : Dns {
             (now - cached.cachedAtMs) <= CACHE_TTL_MS
         ) {
             Log.w(TAG, "Using cached IP fallback for $hostname after system + DoH failure")
-            return sortHealthyFirst(hostname, cached.addresses, now)
+            return sortHealthyFirst(hostname, cached.addresses, now).take(MAX_RETURNED_IPS)
         }
 
         throw systemError

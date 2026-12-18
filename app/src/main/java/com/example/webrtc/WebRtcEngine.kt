@@ -799,9 +799,24 @@ class WebRtcEngine private constructor(private val context: Context) {
         localAudioTrack?.setEnabled(shouldEnable && !_state.value.isMuted && !_state.value.isOnHold)
     }
 
+    fun isLowDataModeEnabled(): Boolean {
+        return try {
+            context.getSharedPreferences("dialer_prefs", Context.MODE_PRIVATE)
+                .getBoolean("low_data_mode", false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun refreshAudioSenderBitrate() {
+        val pc = peerConnection ?: return
+        configureAudioSenderForHdVoice(pc, _state.value.networkQualityBars)
+    }
+
     /**
      * Configures the WebRTC RTP audio sender for crystal-clear 48kHz Opus + in-band FEC HD Voice
-     * with HIGH network priority and cellular-balanced bitrate targets so 4G/5G voice never bloats or breaks.
+     * (up to 64 kbps on strong networks, stepping down to 16 kbps on weak 1-bar cellular links,
+     * or capped at 16–20 kbps when Low Data Mode is enabled for congested BSNL 4G links).
      */
     private fun configureAudioSenderForHdVoice(pc: PeerConnection?, qualityBars: Int = 5) {
         val activePc = pc ?: peerConnection ?: return
@@ -814,12 +829,16 @@ class WebRtcEngine private constructor(private val context: Context) {
                 encoding.networkPriority = org.webrtc.Priority.HIGH
                 // Always keep crisp 20ms packetization (60-120ms coalescing sounds choppy/broken on voice)
                 encoding.adaptiveAudioPacketTime = false
-                encoding.maxBitrateBps = when (qualityBars) {
-                    5 -> 48_000    // Crystal-clear 48kHz fullband HD voice + in-band FEC
-                    4 -> 42_000    // Fullband 48kHz HD voice without 4G congestion
-                    3 -> 36_000    // Crisp fullband voice + in-band FEC
-                    2 -> 30_000    // Smooth cellular HD voice without bufferbloat
-                    else -> 24_000 // Compact resilient voice bitrate on weak cellular links
+                encoding.maxBitrateBps = if (isLowDataModeEnabled()) {
+                    if (qualityBars >= 4) 20_000 else 16_000
+                } else {
+                    when (qualityBars) {
+                        5 -> 64_000    // Studio-grade 64 kbps 48kHz fullband Opus HD voice + in-band FEC
+                        4 -> 48_000    // Fullband 48kHz HD voice balanced for cellular
+                        3 -> 36_000    // Crisp fullband voice + in-band FEC
+                        2 -> 24_000    // Smooth cellular voice without bufferbloat
+                        else -> 16_000 // Compact resilient voice floor for weak 1-bar 4G links
+                    }
                 }
                 audioSender.parameters = params
             }
@@ -2607,7 +2626,10 @@ class WebRtcEngine private constructor(private val context: Context) {
 
 
     private fun preferOpusAndEnableFec(sdp: String): String =
-        IceTurnConfigManager.preferOpusAndEnableFec(sdp)
+        IceTurnConfigManager.preferOpusAndEnableFec(
+            sdp = sdp,
+            maxAverageBitrateBps = if (isLowDataModeEnabled()) 20_000 else 64_000
+        )
 
     // ─── Network Handoff Watchdog (Seamless Wi-Fi <-> Cellular auto-reconnect) ───
     private var networkHandoffCallback: android.net.ConnectivityManager.NetworkCallback? = null
@@ -2804,6 +2826,29 @@ class WebRtcEngine private constructor(private val context: Context) {
                         val prevWasLost = (lostNet == prevNet)
                         if (prevWasLost) lostNet = null
                         val activeId = _state.value.activeCall?.callId ?: return
+                        // Instant post-drop recovery: immediately pull the latest call doc so a peer coming back
+                        // from a cellular outage (e.g. BSNL 4G reset) applies any waiting restart offer/answer right away
+                        if (prevWasLost) {
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    val freshDto = withTimeoutOrNull(2500L) {
+                                        restClient.fetchCallDocViaRestSuspend(activeId)
+                                    }
+                                    if (freshDto != null && _state.value.activeCall?.callId == activeId && !isCallTerminated(activeId)) {
+                                        withContext(Dispatchers.Main) {
+                                            handleCallDocumentUpdate(freshDto, null, _state.value.isCaller)
+                                        }
+                                    }
+                                    if (activeCallListener == null && _state.value.activeCall?.callId == activeId && !isCallTerminated(activeId)) {
+                                        withContext(Dispatchers.Main) {
+                                            if (activeCallListener == null && _state.value.activeCall?.callId == activeId && !isCallTerminated(activeId)) {
+                                                listenToActiveCall(activeId, _state.value.isCaller)
+                                            }
+                                        }
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                        }
                         networkHandoffJob?.cancel()
                         networkHandoffJob = scope.launch {
                             delay(1200L)

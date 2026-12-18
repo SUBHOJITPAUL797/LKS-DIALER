@@ -374,10 +374,13 @@ class SignalingResilienceUnitTest {
         val tuned = com.example.webrtc.IceTurnConfigManager.preferOpusAndEnableFec(sampleSdp)
         assertTrue(tuned.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111 63 0 8 103"))
         assertTrue(tuned.contains("useinbandfec=1"))
-        assertTrue(tuned.contains("maxaveragebitrate=48000"))
+        assertTrue(tuned.contains("maxaveragebitrate=64000"))
         assertTrue(tuned.contains("maxptime=40"))
         assertTrue(tuned.contains("maxplaybackrate=48000"))
         assertTrue(tuned.contains("usedtx=0"))
+
+        val lowData = com.example.webrtc.IceTurnConfigManager.preferOpusAndEnableFec(sampleSdp, maxAverageBitrateBps = 20_000)
+        assertTrue(lowData.contains("maxaveragebitrate=20000"))
     }
 
     @Test
