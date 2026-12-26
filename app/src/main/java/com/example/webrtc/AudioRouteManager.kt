@@ -16,6 +16,8 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -58,6 +60,12 @@ class AudioRouteManager(
     private var audioFocusRequest: AudioFocusRequest? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var headsetReceiver: BroadcastReceiver? = null
+    private var telephonyCallback: TelephonyCallback? = null
+    @Suppress("DEPRECATION")
+    private var legacyPhoneStateListener: PhoneStateListener? = null
+    @Volatile
+    private var isCellularCallActiveFromTelephony: Boolean = false
+    private var pendingCellularIdleRetryRunnable: Runnable? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val debouncedRefreshRunnable = Runnable { refreshAvailableAudioDevices() }
@@ -107,6 +115,9 @@ class AudioRouteManager(
             return
         }
 
+        val focusAt = System.currentTimeMillis()
+        updateActivePhase { it.copy(focusGrantedAtMs = focusAt) }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (forceRefresh) {
                 audioFocusRequest?.let { prior ->
@@ -135,8 +146,6 @@ class AudioRouteManager(
                 AudioManager.AUDIOFOCUS_GAIN
             )
         }
-        val focusAt = System.currentTimeMillis()
-        updateActivePhase { it.copy(focusGrantedAtMs = focusAt) }
     }
 
     private fun triggerHardwareDeviceRefresh() {
@@ -186,6 +195,129 @@ class AudioRouteManager(
         }
     }
 
+    fun isCellularCallActiveNow(): Boolean =
+        isCellularCallActiveFromTelephony || queryCellularCallState().second
+
+    private fun cancelPendingCellularIdleRetry() {
+        pendingCellularIdleRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingCellularIdleRetryRunnable = null
+    }
+
+    private fun handleTelephonyCallStateChanged(state: Int) {
+        val isCellularActive = (state == TelephonyManager.CALL_STATE_RINGING || state == TelephonyManager.CALL_STATE_OFFHOOK)
+        isCellularCallActiveFromTelephony = isCellularActive
+        if (!isAudioConfigured) return
+        Log.i(TAG, "Telephony call state changed: state=$state (cellularActive=$isCellularActive, phase=${phase::class.simpleName})")
+        com.example.util.logging.LksLogger.event(
+            "AUDIO_HOLD",
+            "CELLULAR_TELEPHONY_STATE",
+            mapOf(
+                "state" to state,
+                "cellularActive" to isCellularActive,
+                "phase" to (phase::class.simpleName ?: "Unknown"),
+                "audioMode" to (try { audioManager.mode } catch (_: Exception) { -99 })
+            )
+        )
+        if (isCellularActive) {
+            cancelPendingCellularIdleRetry()
+            when (val p = phase) {
+                is AudioRoutePhase.Active -> {
+                    phase = AudioRoutePhase.InterruptedByCellular(p)
+                    onCellularInterruption(true)
+                }
+                is AudioRoutePhase.InterruptedByCellular -> {
+                    // Second/back-to-back SIM call arrived while already on cellular hold — ensure VoIP stays held
+                    onCellularInterruption(true)
+                }
+                is AudioRoutePhase.Unconfigured -> Unit
+            }
+        } else {
+            val interrupted = phase as? AudioRoutePhase.InterruptedByCellular
+            if (interrupted != null) {
+                cancelPendingCellularIdleRetry()
+                // Only resume once audio mode is no longer stuck in a GSM call
+                val mode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
+                if (mode != AudioManager.MODE_IN_CALL) {
+                    Log.i(TAG, "GSM call returned to IDLE — restoring VoIP audio mode, focus, and route")
+                    phase = interrupted.resumeState
+                    onCellularInterruption(false)
+                } else {
+                    val retry = object : Runnable {
+                        override fun run() {
+                            if (pendingCellularIdleRetryRunnable === this) {
+                                pendingCellularIdleRetryRunnable = null
+                            }
+                            if (isAudioConfigured &&
+                                !isCellularCallActiveFromTelephony &&
+                                !queryCellularCallState().second &&
+                                phase is AudioRoutePhase.InterruptedByCellular
+                            ) {
+                                val retryInterrupted = phase as? AudioRoutePhase.InterruptedByCellular ?: return
+                                phase = retryInterrupted.resumeState
+                                onCellularInterruption(false)
+                            }
+                        }
+                    }
+                    pendingCellularIdleRetryRunnable = retry
+                    mainHandler.postDelayed(retry, 400L)
+                }
+            }
+        }
+    }
+
+    private fun registerTelephonyListener() {
+        val hasPhonePerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPhonePerm) return
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (telephonyCallback == null) {
+                    val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                        override fun onCallStateChanged(state: Int) {
+                            mainHandler.post { handleTelephonyCallStateChanged(state) }
+                        }
+                    }
+                    tm.registerTelephonyCallback(context.mainExecutor, cb)
+                    telephonyCallback = cb
+                }
+            } else {
+                if (legacyPhoneStateListener == null) {
+                    @Suppress("DEPRECATION")
+                    val listener = object : PhoneStateListener() {
+                        @Deprecated("Deprecated in Java")
+                        override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                            mainHandler.post { handleTelephonyCallStateChanged(state) }
+                        }
+                    }
+                    @Suppress("DEPRECATION")
+                    tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+                    legacyPhoneStateListener = listener
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Non-fatal telephony call state listener registration error: ${t.message}")
+        }
+    }
+
+    private fun unregisterTelephonyListener() {
+        cancelPendingCellularIdleRetry()
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                telephonyCallback?.let { tm?.unregisterTelephonyCallback(it) }
+                telephonyCallback = null
+            } else {
+                @Suppress("DEPRECATION")
+                legacyPhoneStateListener?.let { tm?.listen(it, PhoneStateListener.LISTEN_NONE) }
+                legacyPhoneStateListener = null
+            }
+        } catch (_: Throwable) {}
+        isCellularCallActiveFromTelephony = false
+    }
+
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         Log.d(TAG, "AudioFocus changed: $focusChange")
         when (focusChange) {
@@ -196,9 +328,18 @@ class AudioRouteManager(
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS -> {
-                val active = phase as? AudioRoutePhase.Active ?: return@OnAudioFocusChangeListener
+                val (telephonyCheckAvailable, isCellularActiveRaw) = queryCellularCallState()
+                val isCellularActive = isCellularActiveRaw || isCellularCallActiveFromTelephony
+                val currentPhase = phase
+                if (currentPhase is AudioRoutePhase.InterruptedByCellular) {
+                    if (isCellularActive) {
+                        Log.d(TAG, "Additional cellular call / focus loss ($focusChange) while already interrupted — keeping VoIP on hold")
+                        onCellularInterruption(true)
+                    }
+                    return@OnAudioFocusChangeListener
+                }
+                val active = currentPhase as? AudioRoutePhase.Active ?: return@OnAudioFocusChangeListener
                 val timeSinceFocusGrant = System.currentTimeMillis() - active.focusGrantedAtMs
-                val (telephonyCheckAvailable, isCellularActive) = queryCellularCallState()
                 val shouldHold = IceTurnConfigManager.shouldTriggerAudioFocusHold(
                     focusChange = focusChange,
                     msSinceFocusGrant = timeSinceFocusGrant,
@@ -210,16 +351,51 @@ class AudioRouteManager(
                         TAG,
                         "Suppressing false auto-hold (focus=$focusChange, msSinceGrant=$timeSinceFocusGrant, telephonyAvail=$telephonyCheckAvailable, cellularActive=$isCellularActive)"
                     )
+                    com.example.util.logging.LksLogger.event(
+                        "AUDIO_HOLD",
+                        "AUDIO_FOCUS_EVENT",
+                        mapOf(
+                            "focus" to focusChange,
+                            "decision" to "SUPPRESSED",
+                            "cellularActive" to isCellularActive,
+                            "msSinceGrant" to timeSinceFocusGrant
+                        )
+                    )
                     return@OnAudioFocusChangeListener
                 }
                 Log.i(TAG, "Cellular call interruption detected (focus=$focusChange) ── placing VoIP call on hold")
+                com.example.util.logging.LksLogger.event(
+                    "AUDIO_HOLD",
+                    "AUDIO_FOCUS_EVENT",
+                    mapOf(
+                        "focus" to focusChange,
+                        "decision" to "HOLD",
+                        "cellularActive" to isCellularActive,
+                        "msSinceGrant" to timeSinceFocusGrant
+                    )
+                )
                 phase = AudioRoutePhase.InterruptedByCellular(active)
                 onCellularInterruption(true)
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 val interrupted = phase as? AudioRoutePhase.InterruptedByCellular
                 if (interrupted != null) {
+                    val (_, isCellularStillActive) = queryCellularCallState()
+                    if (isCellularCallActiveFromTelephony || isCellularStillActive) {
+                        Log.d(TAG, "Ignoring premature AUDIOFOCUS_GAIN while GSM call is still active")
+                        com.example.util.logging.LksLogger.event(
+                            "AUDIO_HOLD",
+                            "AUDIO_FOCUS_EVENT",
+                            mapOf("focus" to focusChange, "decision" to "IGNORED_CELLULAR_STILL_ACTIVE")
+                        )
+                        return@OnAudioFocusChangeListener
+                    }
                     Log.i(TAG, "Regained audio focus after cellular call ── resuming VoIP call")
+                    com.example.util.logging.LksLogger.event(
+                        "AUDIO_HOLD",
+                        "AUDIO_FOCUS_EVENT",
+                        mapOf("focus" to focusChange, "decision" to "RESUME")
+                    )
                     phase = interrupted.resumeState
                     onCellularInterruption(false)
                 }
@@ -257,6 +433,7 @@ class AudioRouteManager(
         com.example.util.SamsungVoiceFocusManager.start(isSpeaker = isSpeaker, context = context)
 
         registerAudioDeviceListeners()
+        registerTelephonyListener()
 
         requestVoipAudioFocus(forceRefresh = true)
 
@@ -331,6 +508,7 @@ class AudioRouteManager(
     }
 
     private fun unregisterAudioDeviceListeners() {
+        unregisterTelephonyListener()
         mainHandler.removeCallbacks(delayedRefreshRunnable400)
         mainHandler.removeCallbacks(delayedRefreshRunnable1000)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && audioDeviceCallback != null) {
@@ -1210,5 +1388,40 @@ class AudioRouteManager(
                 selectAudioDeviceType(selected, isUserSelection = false)
             }
         }
+    }
+
+    /**
+     * Restores VoIP communication mode, audio focus, and active hardware route after a cellular
+     * interruption or manual Unhold (even when Android One UI dropped AUDIOFOCUS_GAIN).
+     */
+    fun restoreActiveCallAudio(clearCellularInterruption: Boolean = false) {
+        if (!isAudioConfigured) return
+        val current = phase
+        val modeBefore = try { audioManager.mode } catch (_: Exception) { -99 }
+        val cleared = clearCellularInterruption && current is AudioRoutePhase.InterruptedByCellular
+        if (cleared) {
+            phase = (current as AudioRoutePhase.InterruptedByCellular).resumeState
+        }
+        com.example.util.logging.LksLogger.event(
+            "AUDIO_HOLD",
+            "AUDIO_RESTORE_EXECUTED",
+            mapOf(
+                "clearedInterrupted" to cleared,
+                "modeBefore" to modeBefore,
+                "selectedDevice" to currentSelectedDevice.name
+            )
+        )
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        } catch (_: Throwable) {}
+        try {
+            requestVoipAudioFocus(forceRefresh = true)
+        } catch (_: Throwable) {}
+        reassertCurrentRoute()
+        mainHandler.postDelayed({
+            if (isAudioConfigured && phase !is AudioRoutePhase.InterruptedByCellular) {
+                reassertCurrentRoute()
+            }
+        }, 500L)
     }
 }

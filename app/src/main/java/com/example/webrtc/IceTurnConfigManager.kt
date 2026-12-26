@@ -556,7 +556,7 @@ internal object IceTurnConfigManager {
         if (iceConnectedAgeMs < 6_000L) {
             return QualityIceRestartReason.NONE
         }
-        if (iceRestartCountThisCall >= 4) {
+        if (iceRestartCountThisCall >= 8) {
             return QualityIceRestartReason.NONE
         }
         if (msSinceLastIceRestart in 0L until 22_000L) {
@@ -703,5 +703,78 @@ internal object IceTurnConfigManager {
         if (telephonyCheckAvailable) return false
         // Fallback when READ_PHONE_STATE is unavailable: only hold on permanent LOSS outside grace
         return focusChange == -1
+    }
+
+    /**
+     * Returns true when a fresh incoming call from the SAME peer with a different [incomingCallId]
+     * should cleanly supersede the current local call (e.g., immediate redial after a technical drop
+     * where the old call is still stuck in RINGING/DISCONNECTED/half-open ANSWERED).
+     * Never returns true for a DIFFERENT peer (Call Waiting busy guard remains active).
+     */
+    internal fun shouldSupersedeActiveCallForRedial(
+        activeCallId: String?,
+        incomingCallId: String,
+        isSamePeer: Boolean,
+        isSimultaneousGlare: Boolean,
+        isActiveStatusBusy: Boolean,
+        activeCreatedAtMs: Long,
+        incomingCreatedAtMs: Long,
+        isTransportConnected: Boolean
+    ): Boolean {
+        if (activeCallId.isNullOrBlank() || incomingCallId.isBlank() || activeCallId == incomingCallId) {
+            return false
+        }
+        if (!isSamePeer || isSimultaneousGlare || !isActiveStatusBusy) {
+            return false
+        }
+        // Always allow superseding a stale/ringing/disconnected call from the same peer
+        if (!isTransportConnected) return true
+        // If transport still appears connected locally (e.g. half-open CGNAT socket after peer dropped & redialed 2s later),
+        // allow a strictly newer call invite from the exact same peer (same number cannot legitimately speak + redial simultaneously).
+        if (incomingCreatedAtMs > 0L && activeCreatedAtMs > 0L) {
+            return incomingCreatedAtMs > activeCreatedAtMs
+        }
+        return incomingCreatedAtMs > 0L
+    }
+
+    /**
+     * Returns true when the live PeerConnection should be updated with `pc.setConfiguration(...)`
+     * before an ICE restart because its applied TURN credential username does not match the
+     * currently cached fresh Cloudflare TURN credential username (critical for 15–60 min calls
+     * where background pre-refresh updated `iceServers` before the restart fired).
+     */
+    internal fun shouldApplyTurnCredentialsOnRestart(
+        appliedTurnUsername: String?,
+        currentServers: List<PeerConnection.IceServer>?,
+        minRemainingSec: Long = 60L,
+        nowSec: Long = System.currentTimeMillis() / 1000L
+    ): Boolean {
+        if (!areIceServersFresh(currentServers, minRemainingSec = minRemainingSec, nowSec = nowSec)) {
+            return false
+        }
+        val freshUsername = getCloudflareTurnUsername(currentServers)
+        return appliedTurnUsername.isNullOrBlank() || freshUsername != appliedTurnUsername
+    }
+
+    /**
+     * Resolves the resulting [CallHoldPhase] when a remote hold signal arrives via DataChannel
+     * or Firestore/REST snapshot.
+     * Local device states (`LOCAL_HOLD`, `CELLULAR_HOLD`) are ALWAYS authoritative on this device
+     * and must NEVER be cleared or overwritten by a stale remote snapshot (e.g., when mobile data
+     * stalls during a SIM call) or by a remote peer's hold toggle.
+     */
+    internal fun resolveRemoteHoldPhase(
+        currentPhase: CallHoldPhase,
+        remoteHold: Boolean,
+        isHeldByMe: Boolean
+    ): CallHoldPhase {
+        if (currentPhase == CallHoldPhase.LOCAL_HOLD || currentPhase == CallHoldPhase.CELLULAR_HOLD) {
+            return currentPhase
+        }
+        return when {
+            !remoteHold -> CallHoldPhase.ACTIVE
+            isHeldByMe -> CallHoldPhase.ACTIVE // Ignore stale self-authored hold echo if local state already resumed
+            else -> CallHoldPhase.REMOTE_HOLD
+        }
     }
 }

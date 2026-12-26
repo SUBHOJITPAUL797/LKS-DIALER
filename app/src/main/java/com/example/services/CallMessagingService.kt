@@ -541,12 +541,47 @@ class CallMessagingService : FirebaseMessagingService() {
                 }
 
                 // 2. Third-Party Call Collision / Call Waiting Guard:
-                // If user is already on an active or ringing/calling call with SOMEONE ELSE, auto-reject with 'busy'
-                val isUserBusy = activeCall != null && activeCall.callId != callId &&
+                // If user is already on an active or ringing/calling call with SOMEONE ELSE, auto-reject with 'busy'.
+                // If the incoming call is a fresh redial from the SAME peer (e.g. after a technical drop 2s ago),
+                // cleanly supersede the stale previous call instead of silently rejecting the redial as 'busy'!
+                val isActiveStatusBusy = activeStatus == com.example.data.model.CallStatus.ANSWERED ||
+                    activeStatus == com.example.data.model.CallStatus.CALLING ||
+                    activeStatus == com.example.data.model.CallStatus.RINGING
+                val isSamePeerAsActive = activeCall != null && rawCallerNumber.isNotBlank() && (
+                    com.example.util.ContactsHelper.numbersMatch(activeCall.callerNumber, rawCallerNumber) ||
+                        com.example.util.ContactsHelper.numbersMatch(activeCall.calleeNumber, rawCallerNumber)
+                    )
+                val shouldSupersedeForRedial = com.example.webrtc.IceTurnConfigManager.shouldSupersedeActiveCallForRedial(
+                    activeCallId = activeCall?.callId,
+                    incomingCallId = callId,
+                    isSamePeer = isSamePeerAsActive,
+                    isSimultaneousGlare = isSimultaneousGlareWithSamePeer,
+                    isActiveStatusBusy = isActiveStatusBusy,
+                    activeCreatedAtMs = activeCall?.createdAt ?: 0L,
+                    incomingCreatedAtMs = pushCreatedAt,
+                    isTransportConnected = engine.isTransportConnected()
+                )
+                if (shouldSupersedeForRedial && activeCall != null) {
+                    val wasConnected = engine.isTransportConnected()
+                    Log.i("FCM", "🔄 Same-peer redial $callId superseding stale/dropped call ${activeCall.callId} (status=$activeStatus, connected=$wasConnected)")
+                    com.example.util.logging.LksLogger.event(
+                        "CALL_REDIAL",
+                        "REDIAL_SUPERSEDED_ACTIVE",
+                        mapOf(
+                            "oldCallId" to activeCall.callId,
+                            "newCallId" to callId,
+                            "oldStatus" to activeStatus.name,
+                            "oldTransportConnected" to wasConnected,
+                            "caller" to rawCallerNumber
+                        )
+                    )
+                    engine.replaceStaleSamePeerCallForRedial(activeCall.callId)
+                }
+
+                val isUserBusy = !shouldSupersedeForRedial &&
+                    activeCall != null && activeCall.callId != callId &&
                     !isSimultaneousGlareWithSamePeer &&
-                    (activeStatus == com.example.data.model.CallStatus.ANSWERED ||
-                     activeStatus == com.example.data.model.CallStatus.CALLING ||
-                     activeStatus == com.example.data.model.CallStatus.RINGING)
+                    isActiveStatusBusy
 
                 if (!isUserBusy) {
                     // Attach WebRtcEngine immediately at incoming_call entry BEFORE tune resolution,
@@ -598,6 +633,18 @@ class CallMessagingService : FirebaseMessagingService() {
                 if (isUserBusy) {
                     val callTypeEnum = try { com.example.data.model.CallType.valueOf(callType) } catch (_: Exception) { com.example.data.model.CallType.AUDIO }
                     Log.i("FCM", "🛡️ User is BUSY on call ${activeCall?.callId} ($activeStatus). Auto-rejecting incoming call $callId from $rawCallerNumber with reason 'busy'.")
+                    com.example.util.logging.LksLogger.event(
+                        "CALL_REDIAL",
+                        "INCOMING_AUTO_REJECTED_BUSY",
+                        mapOf(
+                            "callId" to callId,
+                            "activeCallId" to (activeCall?.callId ?: ""),
+                            "activeStatus" to activeStatus.name,
+                            "isSamePeer" to isSamePeerAsActive,
+                            "isTransportConnected" to engine.isTransportConnected(),
+                            "caller" to rawCallerNumber
+                        )
+                    )
 
                     // 1. Mark call terminated locally
                     com.example.webrtc.WebRtcEngine.markCallTerminated(callId)

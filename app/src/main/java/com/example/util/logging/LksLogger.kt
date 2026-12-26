@@ -34,8 +34,8 @@ object LksLogger {
 
     private const val TAG = "LksLogger"
     private const val MAX_BUFFER_LINES = 2500
-    private const val MAX_ERROR_DIGEST_LINES = 300
-    private const val MAX_BREADCRUMB_LINES = 150
+    private const val MAX_ERROR_DIGEST_LINES = 400
+    private const val MAX_BREADCRUMB_LINES = 300
     private const val MAX_PERSISTENT_FILE_BYTES = 512 * 1024L // 512 KB rolling cap
 
     private val ringBuffer = ArrayDeque<String>(MAX_BUFFER_LINES)
@@ -80,7 +80,15 @@ object LksLogger {
         var restTimeoutCount: Int = 0,
         var iceFailureCount: Int = 0,
         var iceRestartCount: Int = 0,
-        var duplicateOfferSkippedCount: Int = 0
+        var duplicateOfferSkippedCount: Int = 0,
+        var cellularHoldCount: Int = 0,
+        var manualHoldCount: Int = 0,
+        var unholdCount: Int = 0,
+        var supersededByCallId: String = "",
+        var turnRefreshCount: Int = 0,
+        var minQualityBars: Int = 5,
+        var lastAudioBitrateKbps: Int = 0,
+        var lastRttMs: Int = 0
     ) {
         fun toSummaryMap(): Map<String, Any?> = mapOf(
             "callId" to callId,
@@ -106,7 +114,11 @@ object LksLogger {
             "restTimeouts" to restTimeoutCount,
             "iceFailures" to iceFailureCount,
             "iceRestarts" to iceRestartCount,
-            "dupOffersSkipped" to duplicateOfferSkippedCount
+            "dupOffersSkipped" to duplicateOfferSkippedCount,
+            "holds" to "cell=$cellularHoldCount manual=$manualHoldCount unhold=$unholdCount",
+            "supersededBy" to supersededByCallId,
+            "turnRefreshes" to turnRefreshCount,
+            "quality" to "minBars=$minQualityBars lastBitrate=${lastAudioBitrateKbps}kbps lastRtt=${lastRttMs}ms"
         )
     }
 

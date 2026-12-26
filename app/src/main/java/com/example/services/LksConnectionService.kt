@@ -71,10 +71,14 @@ class LksConnectionService : ConnectionService() {
             activeConnection = null
         }
 
-        fun disconnectCall() {
-            activeConnection?.let {
-                it.setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
-                it.destroy()
+        fun disconnectCall(expectedCallId: String? = null) {
+            activeConnection?.let { conn ->
+                if (!expectedCallId.isNullOrBlank() && conn.callId.isNotBlank() && conn.callId != expectedCallId) {
+                    Log.d(TAG, "Skipping disconnectCall for stale callId=$expectedCallId (active=${conn.callId})")
+                    return
+                }
+                conn.setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
+                conn.destroy()
                 activeConnection = null
                 Log.d(TAG, "Telecom Connection set to DISCONNECTED and destroyed")
             }
@@ -277,12 +281,24 @@ class LksCallConnection(
     override fun onHold() {
         Log.i("LksCallConnection", "🎯 System / Bluetooth Headset requested Hold via Telecom! callId=$callId")
         setOnHold()
-        WebRtcEngine.getInstanceIfCreated()?.putCallOnHold(true)
+        val engine = WebRtcEngine.getInstanceIfCreated() ?: return
+        val isCellular = try { engine.audioRouteManager.isCellularCallActiveNow() } catch (_: Throwable) { false }
+        com.example.util.logging.LksLogger.event(
+            "AUDIO_HOLD",
+            "TELECOM_ON_HOLD",
+            mapOf("callId" to callId, "classifiedAsCellular" to isCellular)
+        )
+        engine.putCallOnHold(onHold = true, isCellularInterruption = isCellular)
     }
 
     override fun onUnhold() {
         Log.i("LksCallConnection", "🎯 System / Bluetooth Headset requested Unhold via Telecom! callId=$callId")
         setActive()
+        com.example.util.logging.LksLogger.event(
+            "AUDIO_HOLD",
+            "TELECOM_ON_UNHOLD",
+            mapOf("callId" to callId)
+        )
         WebRtcEngine.getInstanceIfCreated()?.putCallOnHold(false)
     }
 

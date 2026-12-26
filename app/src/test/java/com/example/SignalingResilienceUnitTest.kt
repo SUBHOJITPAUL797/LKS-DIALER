@@ -1032,7 +1032,24 @@ class SignalingResilienceUnitTest {
             )
         )
 
-        // 6. Cap at 4 auto quality restarts per call
+        // 6. Long calls (15-60 min) still allow recovery after 4 restarts, capped at 8
+        assertEquals(
+            com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.ZERO_INBOUND_RTP,
+            com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
+                isAnswered = true,
+                isOnHold = false,
+                isRemoteMuted = false,
+                isIceConnected = true,
+                iceConnectedAgeMs = 60_000L,
+                iceRestartInFlight = false,
+                msSinceLastIceRestart = 40_000L,
+                iceRestartCountThisCall = 4,
+                consecutiveZeroInboundWindows = 10,
+                consecutiveSevereLossWindows = 12,
+                smoothedRttMs = 2000.0,
+                smoothedLossPercent = 35.0
+            )
+        )
         assertEquals(
             com.example.webrtc.IceTurnConfigManager.QualityIceRestartReason.NONE,
             com.example.webrtc.IceTurnConfigManager.evaluateQualityIceRestart(
@@ -1043,7 +1060,7 @@ class SignalingResilienceUnitTest {
                 iceConnectedAgeMs = 60_000L,
                 iceRestartInFlight = false,
                 msSinceLastIceRestart = 40_000L,
-                iceRestartCountThisCall = 4,
+                iceRestartCountThisCall = 8,
                 consecutiveZeroInboundWindows = 10,
                 consecutiveSevereLossWindows = 12,
                 smoothedRttMs = 2000.0,
@@ -1233,4 +1250,176 @@ class SignalingResilienceUnitTest {
         )
         assertTrue(com.example.webrtc.IceTurnConfigManager.hasRealActiveTurnServer(cfServers))
     }
+
+    @Test
+    fun iceTurnConfigManager_shouldSupersedeActiveCallForSamePeerRedialAndRejectThirdParty() {
+        // Same peer redialing while old call transport is disconnected -> supersede!
+        assertTrue(
+            com.example.webrtc.IceTurnConfigManager.shouldSupersedeActiveCallForRedial(
+                activeCallId = "old-call",
+                incomingCallId = "new-redial",
+                isSamePeer = true,
+                isSimultaneousGlare = false,
+                isActiveStatusBusy = true,
+                activeCreatedAtMs = 1_000L,
+                incomingCreatedAtMs = 10_000L,
+                isTransportConnected = false
+            )
+        )
+        // Same peer redialing while old call appears connected (half-open CGNAT drop) with newer invite -> supersede!
+        assertTrue(
+            com.example.webrtc.IceTurnConfigManager.shouldSupersedeActiveCallForRedial(
+                activeCallId = "old-call",
+                incomingCallId = "new-redial",
+                isSamePeer = true,
+                isSimultaneousGlare = false,
+                isActiveStatusBusy = true,
+                activeCreatedAtMs = 1_000L,
+                incomingCreatedAtMs = 1_800_000L,
+                isTransportConnected = true
+            )
+        )
+        // Different peer -> NEVER supersede (preserve normal busy guard)
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldSupersedeActiveCallForRedial(
+                activeCallId = "old-call",
+                incomingCallId = "third-party-call",
+                isSamePeer = false,
+                isSimultaneousGlare = false,
+                isActiveStatusBusy = true,
+                activeCreatedAtMs = 1_000L,
+                incomingCreatedAtMs = 10_000L,
+                isTransportConnected = true
+            )
+        )
+        // Simultaneous glare is handled by RFC 3261 tie-breaker -> false here
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldSupersedeActiveCallForRedial(
+                activeCallId = "old-call",
+                incomingCallId = "glare-call",
+                isSamePeer = true,
+                isSimultaneousGlare = true,
+                isActiveStatusBusy = true,
+                activeCreatedAtMs = 1_000L,
+                incomingCreatedAtMs = 2_000L,
+                isTransportConnected = false
+            )
+        )
+        // Duplicate push for the same callId -> false
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldSupersedeActiveCallForRedial(
+                activeCallId = "same-call",
+                incomingCallId = "same-call",
+                isSamePeer = true,
+                isSimultaneousGlare = false,
+                isActiveStatusBusy = true,
+                activeCreatedAtMs = 1_000L,
+                incomingCreatedAtMs = 2_000L,
+                isTransportConnected = false
+            )
+        )
+    }
+
+    @Test
+    fun iceTurnConfigManager_shouldApplyTurnCredentialsOnRestartWhenBackgroundRefreshed() {
+        val nowSec = 1_797_000_000L
+        val freshExpiryHex = (nowSec + 280L).toString(16)
+        val freshUsername = "g1${freshExpiryHex}fresh"
+        val oldUsername = "g1${(nowSec - 1200L).toString(16)}expired"
+        val freshServers = com.example.webrtc.IceTurnConfigManager.parseDirectCloudflareTurnCredsJson(
+            """{"urls":["turn:turn.cloudflare.com:3478?transport=udp"],"username":"$freshUsername","credential":"secret"}"""
+        )
+
+        // Live PeerConnection still holds old expired username while cache was pre-refreshed -> MUST apply!
+        assertTrue(
+            com.example.webrtc.IceTurnConfigManager.shouldApplyTurnCredentialsOnRestart(
+                appliedTurnUsername = oldUsername,
+                currentServers = freshServers,
+                minRemainingSec = 45L,
+                nowSec = nowSec
+            )
+        )
+        // Already applied the exact same fresh username -> skip redundant setConfiguration
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldApplyTurnCredentialsOnRestart(
+                appliedTurnUsername = freshUsername,
+                currentServers = freshServers,
+                minRemainingSec = 45L,
+                nowSec = nowSec
+            )
+        )
+        // Expired candidate list -> never apply
+        val expiredServers = com.example.webrtc.IceTurnConfigManager.parseDirectCloudflareTurnCredsJson(
+            """{"urls":["turn:turn.cloudflare.com:3478?transport=udp"],"username":"$oldUsername","credential":"secret"}"""
+        )
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.IceTurnConfigManager.shouldApplyTurnCredentialsOnRestart(
+                appliedTurnUsername = "g100000000other",
+                currentServers = expiredServers,
+                minRemainingSec = 45L,
+                nowSec = nowSec
+            )
+        )
+    }
+
+    @Test
+    fun iceTurnConfigManager_resolveRemoteHoldPhaseProtectsLocalAndCellularHold() {
+        val localHold = com.example.webrtc.CallHoldPhase.LOCAL_HOLD
+        val cellularHold = com.example.webrtc.CallHoldPhase.CELLULAR_HOLD
+        val remoteHold = com.example.webrtc.CallHoldPhase.REMOTE_HOLD
+        val active = com.example.webrtc.CallHoldPhase.ACTIVE
+
+        // LOCAL_HOLD must never be cleared or replaced by remote signals
+        assertEquals(
+            localHold,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(localHold, remoteHold = false, isHeldByMe = false)
+        )
+        assertEquals(
+            localHold,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(localHold, remoteHold = true, isHeldByMe = false)
+        )
+        assertEquals(
+            localHold,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(localHold, remoteHold = true, isHeldByMe = true)
+        )
+
+        // CELLULAR_HOLD must never be cleared or replaced by remote signals
+        assertEquals(
+            cellularHold,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(cellularHold, remoteHold = false, isHeldByMe = false)
+        )
+        assertEquals(
+            cellularHold,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(cellularHold, remoteHold = true, isHeldByMe = false)
+        )
+        assertEquals(
+            cellularHold,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(cellularHold, remoteHold = true, isHeldByMe = true)
+        )
+
+        // ACTIVE transitions properly based on peer hold vs stale self-echo
+        assertEquals(
+            remoteHold,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(active, remoteHold = true, isHeldByMe = false)
+        )
+        assertEquals(
+            active,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(active, remoteHold = true, isHeldByMe = true)
+        )
+        assertEquals(
+            active,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(active, remoteHold = false, isHeldByMe = false)
+        )
+
+        // REMOTE_HOLD clears cleanly when remote unholds
+        assertEquals(
+            active,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(remoteHold, remoteHold = false, isHeldByMe = false)
+        )
+        assertEquals(
+            remoteHold,
+            com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(remoteHold, remoteHold = true, isHeldByMe = false)
+        )
+    }
 }
+

@@ -198,7 +198,8 @@ class ActiveCallService : Service() {
                             s.callStatus == com.example.data.model.CallStatus.CALLING ||
                             s.callStatus == com.example.data.model.CallStatus.RINGING) &&
                             s.callType == com.example.data.model.CallType.AUDIO &&
-                            s.selectedAudioDevice == com.example.webrtc.AudioDeviceType.EARPIECE
+                            s.selectedAudioDevice == com.example.webrtc.AudioDeviceType.EARPIECE &&
+                            !s.isOnHold
                         if (shouldLock) {
                             try { proximityWakeLock?.acquire() } catch (_: Exception) {}
                         } else {
@@ -227,8 +228,10 @@ class ActiveCallService : Service() {
         }
 
         // Watchdog: heartbeat check every 10 seconds to eliminate zombie notifications
+        // and renew CPU wake lock on very long (60+ min) calls so Doze never throttles audio.
         watchdogJob?.cancel()
         watchdogJob = serviceScope.launch {
+            var lastWakeLockRefreshMs = System.currentTimeMillis()
             while (isActive) {
                 delay(10_000L)
                 val eng = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()
@@ -244,6 +247,13 @@ class ActiveCallService : Service() {
                     android.util.Log.i("ActiveCallService", "Watchdog: call no longer active (status=$status) -> stopping service")
                     stopSelf(startId)
                     break
+                }
+                val nowMs = System.currentTimeMillis()
+                if (status == com.example.data.model.CallStatus.ANSWERED && (nowMs - lastWakeLockRefreshMs) >= 30 * 60 * 1000L) {
+                    lastWakeLockRefreshMs = nowMs
+                    try {
+                        cpuWakeLock?.acquire(60 * 60 * 1000L)
+                    } catch (_: Exception) {}
                 }
             }
         }

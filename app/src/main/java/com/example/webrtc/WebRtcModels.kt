@@ -137,6 +137,8 @@ internal class ActiveCallSessionContext(
     @Volatile var iceRestartStartedAtMs: Long = 0L
     @Volatile var iceConnectedAtMs: Long = 0L
     @Volatile var iceRestartCountThisCall: Int = 0
+    @Volatile var wasLocallyHeldBeforeCellular: Boolean = false
+    @Volatile var lastAppliedTurnUsername: String? = null
     val sentIceCandidateHashes = ConcurrentHashMap.newKeySet<String>()
     val processedCandidateStrings = ConcurrentHashMap.newKeySet<String>()
     val localGatheredCandidates = CopyOnWriteArrayList<String>()
@@ -187,6 +189,8 @@ internal class ActiveCallSessionContext(
         iceRestartStartedAtMs = 0L
         iceConnectedAtMs = 0L
         iceRestartCountThisCall = 0
+        wasLocallyHeldBeforeCellular = false
+        lastAppliedTurnUsername = null
         sentIceCandidateHashes.clear()
         processedCandidateStrings.clear()
         localGatheredCandidates.clear()

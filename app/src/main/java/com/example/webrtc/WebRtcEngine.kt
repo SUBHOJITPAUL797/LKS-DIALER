@@ -114,7 +114,20 @@ class WebRtcEngine private constructor(private val context: Context) {
             onCellularInterruption = { isInterrupted ->
                 val currentStatus = _state.value.callStatus
                 if (currentStatus == CallStatus.ANSWERED) {
-                    putCallOnHold(isInterrupted, isCellularInterruption = isInterrupted)
+                    if (isInterrupted) {
+                        if (_state.value.holdPhase == CallHoldPhase.LOCAL_HOLD) {
+                            callSession.wasLocallyHeldBeforeCellular = true
+                        } else if (_state.value.holdPhase != CallHoldPhase.CELLULAR_HOLD) {
+                            callSession.wasLocallyHeldBeforeCellular = false
+                            putCallOnHold(true, isCellularInterruption = true)
+                        }
+                    } else {
+                        val restoreLocalHold = callSession.wasLocallyHeldBeforeCellular
+                        callSession.wasLocallyHeldBeforeCellular = false
+                        if (!restoreLocalHold && _state.value.holdPhase == CallHoldPhase.CELLULAR_HOLD) {
+                            putCallOnHold(false, isCellularInterruption = false)
+                        }
+                    }
                 }
             }
         )
@@ -557,6 +570,9 @@ class WebRtcEngine private constructor(private val context: Context) {
             lastTurnWorkerRefreshTimeMs = System.currentTimeMillis()
             val expSec = IceTurnConfigManager.extractCloudflareTurnExpiryEpochSec(parsed)
             val remSec = if (expSec != null) (expSec - (System.currentTimeMillis() / 1000L)) else -1L
+            _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }?.let { activeId ->
+                com.example.util.logging.LksLogger.mutateCallDiagnostic(activeId) { it.turnRefreshCount += 1 }
+            }
             com.example.util.logging.LksLogger.event(
                 "WEBRTC_ICE",
                 "TURN_SERVERS_REFRESHED",
@@ -575,6 +591,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val shouldApplyToActivePc = !isActiveCall || ((!hadAnyTurnBefore || upgradedOrRotatedCloudflareTurn) && !hasActiveRelayAllocations)
                     if (pc != null && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED && shouldApplyToActivePc) {
                         val updated = pc.setConfiguration(buildRtcConfiguration(parsed))
+                        if (updated) {
+                            callSession.lastAppliedTurnUsername = IceTurnConfigManager.getCloudflareTurnUsername(parsed)
+                        }
                         Log.i("WebRtcEngine", "⚡ Applied refreshed ICE servers (${parsed.size}, ttl=${remSec}s) to PeerConnection: $updated")
                     } else if (isActiveCall) {
                         Log.d("WebRtcEngine", "🛡️ Cached refreshed ICE servers (${parsed.size}) for next call; preserved active mid-call TURN port allocations")
@@ -1552,6 +1571,8 @@ class WebRtcEngine private constructor(private val context: Context) {
             pc.iceConnectionState() == PeerConnection.IceConnectionState.COMPLETED
     }
 
+    fun isTransportConnected(): Boolean = isPeerOrIceConnected()
+
     private var coalescedCandidateSyncJob: Job? = null
     private val coalescedSyncHasRelay = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val sentPushCandidatesByCall = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
@@ -1726,6 +1747,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         callSession.lastProcessedAnswerHasVideo = false
 
         val rtcConfig = buildRtcConfiguration(iceServers)
+        callSession.lastAppliedTurnUsername = IceTurnConfigManager.getCloudflareTurnUsername(iceServers)
         
         peerConnection = peerConnectionFactory?.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
@@ -1801,6 +1823,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 connectionStatusText = "Connected"
                             )
                             scheduleZeroDelayPostAnswerAudioVerification(callId)
+                            configureAudioSenderForHdVoice(peerConnection, _state.value.networkQualityBars)
                             com.example.util.CallSoundEffectsManager.stopRingbackTone()
                             if (timerJob == null || _state.value.callStartedAtMillis == 0L) {
                                 startCallTimer()
@@ -2201,8 +2224,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                 "PEER_HOLD" -> {
                     val parts = payload.split("|", limit = 2)
                     val isPeerHold = parts.firstOrNull() == "1" || parts.firstOrNull().equals("true", ignoreCase = true)
-                    val targetPhase = if (isPeerHold) CallHoldPhase.REMOTE_HOLD else CallHoldPhase.ACTIVE
-                    if (_state.value.holdPhase != targetPhase) {
+                    val currentPhase = _state.value.holdPhase
+                    val targetPhase = IceTurnConfigManager.resolveRemoteHoldPhase(
+                        currentPhase = currentPhase,
+                        remoteHold = isPeerHold,
+                        isHeldByMe = false
+                    )
+                    if (currentPhase != targetPhase) {
                         val statusMsg = when (targetPhase) {
                             CallHoldPhase.ACTIVE -> if (isPeerOrIceConnected()) "Connected" else "Connecting audio..."
                             CallHoldPhase.REMOTE_HOLD -> "Call On Hold (Other Party)"
@@ -2213,7 +2241,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                             holdPhase = targetPhase,
                             connectionStatusText = statusMsg
                         )
-                        if (isPeerHold) {
+                        if (targetPhase != CallHoldPhase.ACTIVE) {
                             com.example.util.CallSoundEffectsManager.playHoldTone(context)
                             localAudioTrack?.setEnabled(false)
                             _state.value.localVideoTrack?.setEnabled(false)
@@ -2224,10 +2252,16 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 }
                             } catch (_: Exception) {}
                         } else {
+                            callSession.consecutiveZeroInboundWindows = 0
+                            callSession.consecutiveSevereLossWindows = 0
+                            callSession.hasSeededStatsBaseline = false
                             com.example.util.CallSoundEffectsManager.playUnholdTone(context)
                             _state.value.localVideoTrack?.setEnabled(_state.value.isCameraOn)
                             unmuteAllAudioTracks()
+                            configureAudioSenderForHdVoice(peerConnection, _state.value.networkQualityBars)
                         }
+                    } else if (currentPhase == CallHoldPhase.LOCAL_HOLD || currentPhase == CallHoldPhase.CELLULAR_HOLD) {
+                        Log.d("WebRtcEngine", "🛡️ Ignoring PEER_HOLD=$isPeerHold while locally held ($currentPhase)")
                     }
                 }
             }
@@ -2673,20 +2707,43 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         scope.launch {
             com.example.util.logging.LksLogger.mutateCallDiagnostic(callId) { it.iceRestartCount += 1 }
-            // Guarantee fresh non-expired TURN credentials BEFORE restarting ICE (critical for Wi-Fi -> Cellular handoffs
-            // and calls lasting longer than 5 minutes when speed.cloudflare TURN tokens rotate)
-            if (!IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)) {
+            // Guarantee fresh non-expired TURN credentials are BOTH fetched AND applied to the live
+            // PeerConnection BEFORE restarting ICE (critical for 15–60 min calls where background pre-refresh
+            // updated `iceServers` while the PeerConnection still holds an older expired TURN token).
+            val targetServersForRestart = if (!IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)) {
                 try {
-                    val fresh = withTimeoutOrNull(1400L) { getFreshIceServers() }
-                    if (!fresh.isNullOrEmpty()) {
-                        try {
-                            val pc = peerConnection
-                            if (pc != null && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED) {
-                                pc.setConfiguration(buildRtcConfiguration(fresh))
-                            }
-                        } catch (_: Exception) {}
+                    withTimeoutOrNull(1800L) { getFreshIceServers() } ?: iceServers
+                } catch (_: Exception) {
+                    iceServers
+                }
+            } else {
+                iceServers
+            }
+            if (IceTurnConfigManager.shouldApplyTurnCredentialsOnRestart(
+                    appliedTurnUsername = callSession.lastAppliedTurnUsername,
+                    currentServers = targetServersForRestart,
+                    minRemainingSec = 45L
+                )
+            ) {
+                try {
+                    val pc = peerConnection
+                    if (pc != null && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED) {
+                        val applied = pc.setConfiguration(buildRtcConfiguration(targetServersForRestart))
+                        if (applied) {
+                            callSession.lastAppliedTurnUsername = IceTurnConfigManager.getCloudflareTurnUsername(targetServersForRestart)
+                            Log.i("WebRtcEngine", "🔄 Applied fresh TURN credentials to Caller PeerConnection before ICE restart ($callId)")
+                        }
+                        com.example.util.logging.LksLogger.event(
+                            "WEBRTC_ICE",
+                            "TURN_APPLIED_BEFORE_RESTART",
+                            mapOf("callId" to callId, "role" to "CALLER", "appliedOk" to applied)
+                        )
                     }
                 } catch (_: Exception) {}
+            }
+            if (_state.value.activeCall?.callId != callId || isCallTerminated(callId) || _state.value.callStatus != CallStatus.ANSWERED) {
+                callSession.iceRestartInFlight = false
+                return@launch
             }
             if (isCaller) {
                 try {
@@ -2724,6 +2781,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                 val tunedDesc = SessionDescription(desc.type, tunedSdp)
                                 peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
                                     override fun onSetSuccess() {
+                                        configureAudioSenderForHdVoice(peerConnection, _state.value.networkQualityBars)
                                         _state.value = _state.value.copy(
                                             activeCall = _state.value.activeCall?.copy(
                                                 offerSdp = tunedSdp,
@@ -3443,7 +3501,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                 val st = _state.value.callStatus
                 val withinPostCallGrace = (System.currentTimeMillis() - lastCallEndedAtMs) < 60_000L
                 val isAppActiveOrRecentCall = com.example.MainActivity.isForeground || withinPostCallGrace
-                if (targetPhone.isNotBlank() && st == CallStatus.IDLE && isAppActiveOrRecentCall) {
+                val isReconnectingAfterDrop = st == CallStatus.ANSWERED && !isPeerOrIceConnected()
+                if (targetPhone.isNotBlank() && (st == CallStatus.IDLE || isReconnectingAfterDrop) && (isAppActiveOrRecentCall || isReconnectingAfterDrop)) {
                     pollPendingIncomingCallsViaRest(targetPhone)
                 }
             }
@@ -3454,7 +3513,9 @@ class WebRtcEngine private constructor(private val context: Context) {
         lastCallEndedAtMs = System.currentTimeMillis()
         val targetPhone = getEffectivePhoneNumber()
         if (targetPhone.isBlank()) return
-        ensureIdleIncomingCallRestWatchdog(targetPhone)
+        // Re-attach the Firestore incoming listener after every call so a stream that went stale
+        // during a 15–60 minute conversation immediately receives rapid redials.
+        listenForIncomingCalls(targetPhone)
         postCallIncomingWatchdogJob?.cancel()
         postCallIncomingWatchdogJob = scope.launch(Dispatchers.IO) {
             for (waitMs in longArrayOf(800L, 1700L, 2800L)) {
@@ -3718,15 +3779,36 @@ class WebRtcEngine private constructor(private val context: Context) {
                     return
                 }
 
-                // CRITICAL FIX: Guard on callStatus being IDLE/ENDED/DECLINED/MISSED or new incoming callId
-                val isReadyForNewCall = _state.value.callStatus == CallStatus.IDLE ||
-                    _state.value.callStatus == CallStatus.ENDED ||
-                    _state.value.callStatus == CallStatus.DECLINED ||
-                    _state.value.callStatus == CallStatus.MISSED ||
-                    _state.value.activeCall == null ||
-                    (incomingCall != null && _state.value.activeCall?.callId != incomingCall.callId)
+                // Guard against clobbering an active call with a different person, while allowing
+                // a fresh redial from the SAME peer to cleanly supersede a stale/dropped call.
+                val curStatusForIncoming = _state.value.callStatus
+                val isCurStatusIdle = curStatusForIncoming == CallStatus.IDLE ||
+                    curStatusForIncoming == CallStatus.ENDED ||
+                    curStatusForIncoming == CallStatus.DECLINED ||
+                    curStatusForIncoming == CallStatus.MISSED ||
+                    currentActive == null
+                val isSamePeerIncoming = incomingCall != null && currentActive != null && (
+                    com.example.util.ContactsHelper.numbersMatch(currentActive.callerNumber, incomingCall.callerNumber) ||
+                        com.example.util.ContactsHelper.numbersMatch(currentActive.calleeNumber, incomingCall.callerNumber)
+                    )
+                val shouldSupersedeInSnapshot = incomingCall != null && currentActive != null &&
+                    IceTurnConfigManager.shouldSupersedeActiveCallForRedial(
+                        activeCallId = currentActive.callId,
+                        incomingCallId = incomingCall.callId,
+                        isSamePeer = isSamePeerIncoming,
+                        isSimultaneousGlare = false,
+                        isActiveStatusBusy = !isCurStatusIdle,
+                        activeCreatedAtMs = currentActive.createdAt,
+                        incomingCreatedAtMs = incomingCall.createdAt,
+                        isTransportConnected = isPeerOrIceConnected()
+                    )
+                val isReadyForNewCall = isCurStatusIdle || shouldSupersedeInSnapshot
 
                 if (incomingCall != null && isReadyForNewCall && incomingCall.callId !in seenCallIds && !isCallAnsweredOrFinished(incomingCall.callId)) {
+                    if (shouldSupersedeInSnapshot && currentActive != null) {
+                        Log.i("WebRtcEngine", "🔄 Snapshot incoming redial ${incomingCall.callId} superseding stale/dropped call ${currentActive.callId}")
+                        replaceStaleSamePeerCallForRedial(currentActive.callId)
+                    }
                     recordSeenCall(incomingCall.callId)
                     cacheIncomingCallMeta(
                         callId = incomingCall.callId,
@@ -4945,7 +5027,14 @@ class WebRtcEngine private constructor(private val context: Context) {
             if (it.offerTransport.isBlank()) it.offerTransport = "SDP_APPLIED"
         }
         Log.i("WebRtcEngine", "⚡ processOfferSdpIfAvailable: setting remote offer description (ufrag=${callSession.lastProcessedOfferIceUfrag}, hasVideo=$offerHasVideo, isIceRestart=$isIceRestart)")
-        val needsTurnRefreshForRestart = isIceRestart && !IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)
+        val needsTurnRefreshForRestart = isIceRestart && (
+            !IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L) ||
+                IceTurnConfigManager.shouldApplyTurnCredentialsOnRestart(
+                    appliedTurnUsername = callSession.lastAppliedTurnUsername,
+                    currentServers = iceServers,
+                    minRemainingSec = 45L
+                )
+            )
         val applyRemoteOffer = {
         val sessionDescription = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
         pc.setRemoteDescription(object : SimpleSdpObserver() {
@@ -5195,6 +5284,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                                     }
                                     drainQueuedRemoteIceCandidates()
                                     unmuteAllAudioTracks()
+                                    configureAudioSenderForHdVoice(peerConnection, _state.value.networkQualityBars)
                                 }
                                 override fun onSetFailure(error: String?) {
                                     Log.e("WebRtcEngine", "Failed to set local answer: $error")
@@ -5218,11 +5308,34 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
         if (needsTurnRefreshForRestart) {
             scope.launch {
+                val targetServers = if (!IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)) {
+                    try {
+                        withTimeoutOrNull(1800L) { getFreshIceServers() } ?: iceServers
+                    } catch (_: Exception) {
+                        iceServers
+                    }
+                } else {
+                    iceServers
+                }
                 try {
-                    val fresh = withTimeoutOrNull(1400L) { getFreshIceServers() }
-                    if (!fresh.isNullOrEmpty() && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED) {
-                        pc.setConfiguration(buildRtcConfiguration(fresh))
-                        Log.i("WebRtcEngine", "🔄 Refreshed expired TURN credentials on Callee before ICE restart answer for ${call.callId}")
+                    if (targetServers.isNotEmpty() &&
+                        pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED &&
+                        IceTurnConfigManager.shouldApplyTurnCredentialsOnRestart(
+                            appliedTurnUsername = callSession.lastAppliedTurnUsername,
+                            currentServers = targetServers,
+                            minRemainingSec = 45L
+                        )
+                    ) {
+                        val applied = pc.setConfiguration(buildRtcConfiguration(targetServers))
+                        if (applied) {
+                            callSession.lastAppliedTurnUsername = IceTurnConfigManager.getCloudflareTurnUsername(targetServers)
+                            Log.i("WebRtcEngine", "🔄 Applied fresh TURN credentials on Callee before ICE restart answer for ${call.callId}")
+                        }
+                        com.example.util.logging.LksLogger.event(
+                            "WEBRTC_ICE",
+                            "TURN_APPLIED_BEFORE_RESTART",
+                            mapOf("callId" to call.callId, "role" to "CALLEE", "appliedOk" to applied)
+                        )
                     }
                 } catch (_: Exception) {}
                 applyRemoteOffer()
@@ -5383,8 +5496,15 @@ class WebRtcEngine private constructor(private val context: Context) {
             activeCallSessionId = effectiveCallId
         }
         val safeCall = if (call.callId.isBlank() && effectiveCallId.isNotBlank()) call.copy(callId = effectiveCallId) else call
-        // ⚡ Priority Terminal Status Check: If call was ended remotely, hang up immediately!
+        // ⚡ Priority Terminal Status Check: If the ACTIVE call was ended remotely, hang up immediately!
+        // Never allow a delayed ENDED/DECLINED/MISSED update from a superseded old callId to kill a brand-new redial.
         if (safeCall.status == CallStatus.ENDED || safeCall.status == CallStatus.DECLINED || safeCall.status == CallStatus.MISSED) {
+            val activeIdNow = _state.value.activeCall?.callId
+            if (!activeIdNow.isNullOrBlank() && safeCall.callId.isNotBlank() && activeIdNow != safeCall.callId) {
+                Log.d("WebRtcEngine", "🛡️ Ignoring stale terminal update (${safeCall.status}) for old call ${safeCall.callId} (active=$activeIdNow)")
+                markCallTerminated(safeCall.callId)
+                return
+            }
             activeCallPollingJob?.cancel()
             activeCallPollingJob = null
             Log.i("WebRtcEngine", "⚡ handleCallDocumentUpdate: call ${safeCall.callId} remote status is ${safeCall.status} (reason=${safeCall.reason}) ── hanging up immediately!")
@@ -5770,18 +5890,18 @@ class WebRtcEngine private constructor(private val context: Context) {
                 addCandidateDirect(candStr)
             }
 
-            // Hold State synchronization (guarded by 2.5s cooldown after local hold/resume tap to prevent stale polling snapshots from reverting local resume)
+            // Hold State synchronization: never allow remote Firestore/REST snapshots to overwrite
+            // locally-owned LOCAL_HOLD or CELLULAR_HOLD (e.g. when mobile data stalls during a SIM call).
             val remoteHold = snapshot?.getBoolean("isOnHold") == true || snapshot?.getBoolean("onHold") == true || call.isOnHold || call.onHold == true
             val heldBy = snapshot?.getString("heldBy") ?: call.heldBy ?: ""
             val myPhone = getEffectivePhoneNumber()
             val isHeldByMe = heldBy.isNotBlank() && (heldBy == myPhone || com.example.util.ContactsHelper.numbersMatch(heldBy, myPhone))
             val isWithinLocalHoldCooldown = (System.currentTimeMillis() - lastLocalHoldToggleTime) < 2500L
-            val resolvedHoldPhase = when {
-                !remoteHold -> CallHoldPhase.ACTIVE
-                isHeldByMe && _state.value.holdPhase == CallHoldPhase.CELLULAR_HOLD -> CallHoldPhase.CELLULAR_HOLD
-                isHeldByMe -> CallHoldPhase.LOCAL_HOLD
-                else -> CallHoldPhase.REMOTE_HOLD
-            }
+            val resolvedHoldPhase = IceTurnConfigManager.resolveRemoteHoldPhase(
+                currentPhase = _state.value.holdPhase,
+                remoteHold = remoteHold,
+                isHeldByMe = isHeldByMe
+            )
 
             if (!isWithinLocalHoldCooldown && resolvedHoldPhase != _state.value.holdPhase) {
                 val statusMsg = when (resolvedHoldPhase) {
@@ -5806,9 +5926,13 @@ class WebRtcEngine private constructor(private val context: Context) {
                         }
                     } catch (_: Exception) {}
                 } else {
+                    callSession.consecutiveZeroInboundWindows = 0
+                    callSession.consecutiveSevereLossWindows = 0
+                    callSession.hasSeededStatsBaseline = false
                     com.example.util.CallSoundEffectsManager.playUnholdTone(context)
                     _state.value.localVideoTrack?.setEnabled(_state.value.isCameraOn)
                     unmuteAllAudioTracks()
+                    configureAudioSenderForHdVoice(peerConnection, _state.value.networkQualityBars)
                 }
             }
 
@@ -6305,6 +6429,17 @@ class WebRtcEngine private constructor(private val context: Context) {
                     _state.value = _state.value.copy(callDurationSeconds = elapsed)
                     monitorCallQuality()
                 }
+                // Proactively keep TURN credentials fresh in memory during long 15–60 min calls
+                // (without disturbing active relay allocations) so any fluctuation reconnects instantly.
+                val nowTurnCheck = System.currentTimeMillis()
+                if ((nowTurnCheck - lastTurnWorkerRefreshTimeMs) >= 45_000L &&
+                    !IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 120L)
+                ) {
+                    lastTurnWorkerRefreshTimeMs = nowTurnCheck
+                    scope.launch(Dispatchers.IO) {
+                        try { getFreshIceServers() } catch (_: Exception) {}
+                    }
+                }
                 delay(1000)
             }
         }
@@ -6668,11 +6803,16 @@ class WebRtcEngine private constructor(private val context: Context) {
                     val deltaBytesRecv = if (prevBytesRecv > 0L && inboundAudioBytesReceived >= prevBytesRecv) inboundAudioBytesReceived - prevBytesRecv else 0L
                     val activeBytesDelta = maxOf(deltaBytesSent, deltaBytesRecv)
 
-                    val targetOpusKbps = when {
-                        bars >= 4 -> 48.0
-                        bars == 3 -> 36.0
-                        bars == 2 -> 30.0
-                        else -> 24.0
+                    val targetOpusKbps = if (isLowDataModeEnabled()) {
+                        if (bars >= 4) 20.0 else 16.0
+                    } else {
+                        when {
+                            bars >= 5 -> 64.0
+                            bars == 4 -> 48.0
+                            bars == 3 -> 36.0
+                            bars == 2 -> 24.0
+                            else -> 16.0
+                        }
                     }
                     val measuredBitrateKbps = if (elapsedStatsMs in 200L..10_000L && activeBytesDelta > 0L) {
                         ((activeBytesDelta * 8.0) / elapsedStatsMs.toDouble()).coerceIn(8.0, 256.0)
@@ -6702,8 +6842,37 @@ class WebRtcEngine private constructor(private val context: Context) {
                             )
                             if (oldBars != bars) {
                                 configureAudioSenderForHdVoice(peerConnection, bars)
+                                _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }?.let { activeId ->
+                                    com.example.util.logging.LksLogger.mutateCallDiagnostic(activeId) { rec ->
+                                        if (bars < rec.minQualityBars) rec.minQualityBars = bars
+                                        rec.lastAudioBitrateKbps = smoothedBitrateKbps.toInt().coerceAtLeast(8)
+                                        rec.lastRttMs = smoothedRtt.toInt().coerceAtLeast(1)
+                                    }
+                                    com.example.util.logging.LksLogger.event(
+                                        "CALL_QUALITY",
+                                        "QUALITY_BAR_CHANGED",
+                                        mapOf(
+                                            "callId" to activeId,
+                                            "fromBars" to oldBars,
+                                            "toBars" to bars,
+                                            "rttMs" to smoothedRtt.toInt(),
+                                            "lossPct" to smoothedLoss.toInt(),
+                                            "jitterMs" to smoothedJitter.toInt(),
+                                            "bitrateKbps" to smoothedBitrateKbps.toInt(),
+                                            "codec" to detectedAudioCodec,
+                                            "lowDataMode" to isLowDataModeEnabled()
+                                        )
+                                    )
+                                }
                                 if (_state.value.callType == CallType.VIDEO) {
                                     adaptVideoQuality(bars)
+                                }
+                            } else {
+                                _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }?.let { activeId ->
+                                    com.example.util.logging.LksLogger.mutateCallDiagnostic(activeId) { rec ->
+                                        rec.lastAudioBitrateKbps = smoothedBitrateKbps.toInt().coerceAtLeast(8)
+                                        rec.lastRttMs = smoothedRtt.toInt().coerceAtLeast(1)
+                                    }
                                 }
                             }
                         }
@@ -6840,11 +7009,32 @@ class WebRtcEngine private constructor(private val context: Context) {
         val myNumber = getEffectivePhoneNumber()
         lastLocalHoldToggleTime = System.currentTimeMillis()
 
+        val prevPhase = _state.value.holdPhase
         val targetPhase = when {
             !onHold -> CallHoldPhase.ACTIVE
             isCellularInterruption -> CallHoldPhase.CELLULAR_HOLD
             else -> CallHoldPhase.LOCAL_HOLD
         }
+        com.example.util.logging.LksLogger.mutateCallDiagnostic(currentCall.callId) { rec ->
+            when {
+                !onHold -> rec.unholdCount += 1
+                isCellularInterruption -> rec.cellularHoldCount += 1
+                else -> rec.manualHoldCount += 1
+            }
+        }
+        com.example.util.logging.LksLogger.event(
+            "AUDIO_HOLD",
+            "HOLD_PHASE_CHANGED",
+            mapOf(
+                "callId" to currentCall.callId,
+                "fromPhase" to prevPhase.name,
+                "toPhase" to targetPhase.name,
+                "isCellular" to isCellularInterruption,
+                "wasLocallyHeldBefore" to callSession.wasLocallyHeldBeforeCellular,
+                "selectedDevice" to audioRouteManager.currentSelectedDevice.name,
+                "qualityBars" to _state.value.networkQualityBars
+            )
+        )
 
         // 1. Update local UI & state FIRST so unmuteAllAudioTracks() sees the updated holdPhase!
         val statusText = when (targetPhase) {
@@ -6858,8 +7048,11 @@ class WebRtcEngine private constructor(private val context: Context) {
             connectionStatusText = statusText
         )
 
-        // 2. Mute or restore local and remote audio/video tracks
+        // 2. Mute or restore local and remote audio/video tracks + AudioManager mode/focus
         if (onHold) {
+            if (!isCellularInterruption) {
+                callSession.wasLocallyHeldBeforeCellular = false
+            }
             localAudioTrack?.setEnabled(false)
             try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
             _state.value.localVideoTrack?.setEnabled(false)
@@ -6871,9 +7064,15 @@ class WebRtcEngine private constructor(private val context: Context) {
             } catch (_: Exception) {}
             com.example.util.CallSoundEffectsManager.playHoldTone(context)
         } else {
+            callSession.wasLocallyHeldBeforeCellular = false
+            callSession.consecutiveZeroInboundWindows = 0
+            callSession.consecutiveSevereLossWindows = 0
+            callSession.hasSeededStatsBaseline = false
             _state.value.localVideoTrack?.setEnabled(_state.value.isCameraOn)
             com.example.util.CallSoundEffectsManager.playUnholdTone(context)
+            audioRouteManager.restoreActiveCallAudio(clearCellularInterruption = !isCellularInterruption)
             unmuteAllAudioTracks()
+            configureAudioSenderForHdVoice(peerConnection, _state.value.networkQualityBars)
         }
 
         // 3. Sync hold state with Telecom Connection (Bluetooth Headsets, Smartwatches, Android Auto)
@@ -6891,6 +7090,69 @@ class WebRtcEngine private constructor(private val context: Context) {
             boolFields = mapOf("isOnHold" to onHold, "onHold" to onHold)
         )
         signalingManager.updateHoldState(currentCall.callId, onHold, if (onHold) myNumber else null)
+    }
+
+    /**
+     * Cleanly tears down a stale/dropped call from the SAME peer so an immediate redial
+     * rings and connects right away without delayed background teardown clobbering the new call.
+     */
+    fun replaceStaleSamePeerCallForRedial(oldCallId: String) {
+        if (oldCallId.isBlank()) return
+        com.example.util.logging.LksLogger.mutateCallDiagnostic(oldCallId) { rec ->
+            rec.finalStatus = "SUPERSEDED"
+            rec.endReason = "same_peer_redial"
+            rec.endedAtMs = System.currentTimeMillis()
+            rec.supersededByCallId = "redial"
+        }
+        com.example.util.logging.LksLogger.event(
+            "CALL_REDIAL",
+            "CALL_SUPERSEDED_BY_REDIAL",
+            mapOf("oldCallId" to oldCallId)
+        )
+        markCallTerminated(oldCallId)
+        callEpoch.incrementAndGet()
+        if (activeCallSessionId == oldCallId) activeCallSessionId = null
+        timerJob?.cancel()
+        timerJob = null
+        activeCallPollingJob?.cancel()
+        activeCallPollingJob = null
+        postAnswerSyncJob?.cancel()
+        postAnswerSyncJob = null
+        callerRingWatchdogJob?.cancel()
+        callerRingWatchdogJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        videoUpgradeWatchdogJob?.cancel()
+        videoUpgradeWatchdogJob = null
+        incomingOfferFetchJob?.cancel()
+        incomingOfferFetchJob = null
+        coalescedCandidateSyncJob?.cancel()
+        coalescedCandidateSyncJob = null
+        coalescedSyncHasRelay.remove(oldCallId)
+        activeCallListener?.remove()
+        activeCallListener = null
+        currentListeningCallId = null
+        lastRecordedCalleeCallId = null
+        iceCandidateListener?.remove()
+        iceCandidateListener = null
+        resetIdleJob?.cancel()
+        resetIdleJob = null
+        lastInitiateCallTimestamp = 0L
+        cameraSwitchPhase.set(CameraSwitchPhase.IDLE)
+        callSession.reset()
+        releaseHardwareDspAudioEffects()
+        cleanupMediaAndPeerConnection()
+        signalingManager.cleanup()
+        try { com.example.util.CallSoundEffectsManager.resetAll() } catch (_: Throwable) {}
+        try { audioRouteManager.resetAudioRouting() } catch (_: Throwable) {}
+        try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Throwable) {}
+        try { audioDeviceModule?.setMicrophoneMute(false) } catch (_: Throwable) {}
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            try { com.example.services.LksConnectionService.disconnectCall(oldCallId) } catch (_: Throwable) {}
+        }
+        try { com.example.services.ActiveCallService.stop(context, oldCallId) } catch (_: Throwable) {}
+        try { com.example.services.FloatingCallBubbleService.hide(context, oldCallId) } catch (_: Throwable) {}
+        _state.value = WebRtcState(callStatus = CallStatus.IDLE)
     }
 
     fun toggleHold() {
@@ -7417,8 +7679,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                 notificationManager.cancel(2002)
             } catch (_: Throwable) {}
 
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                try { com.example.services.LksConnectionService.disconnectCall() } catch (_: Throwable) {}
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && callEpoch.get() == teardownEpoch) {
+                try { com.example.services.LksConnectionService.disconnectCall(prevCall?.callId) } catch (_: Throwable) {}
             }
             try { com.example.services.ActiveCallService.stop(context, prevCall?.callId) } catch (_: Throwable) {}
             try { com.example.services.FloatingCallBubbleService.hide(context, prevCall?.callId) } catch (_: Throwable) {}
