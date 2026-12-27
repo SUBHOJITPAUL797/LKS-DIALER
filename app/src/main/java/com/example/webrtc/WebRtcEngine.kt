@@ -4279,7 +4279,14 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
         try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
         try { audioDeviceModule?.setMicrophoneMute(_state.value.isMuted) } catch (_: Exception) {}
-        configureAudio(type)
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if (!isCallTerminated(callId) &&
+                _state.value.activeCall?.callId == callId &&
+                _state.value.callStatus == CallStatus.ANSWERED
+            ) {
+                configureAudio(type)
+            }
+        }
 
         val needFreshTurnForNewPc = peerConnection == null &&
             !IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 60L)
@@ -4802,17 +4809,9 @@ class WebRtcEngine private constructor(private val context: Context) {
         com.example.util.LksIncomingRingtonePlayer.stop(call.callId)
         com.example.util.CallSoundEffectsManager.stopRingbackTone()
 
-        com.example.services.ActiveCallService.start(context, call.callId, call.callType.name)
-        headsetButtonManager.startListening()
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            try {
-                com.example.services.LksConnectionService.setCallActive()
-            } catch (_: Exception) {}
-        }
-        try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
-        try { audioDeviceModule?.setMicrophoneMute(_state.value.isMuted) } catch (_: Exception) {}
-        configureAudio(call.callType)
-
+        // Dispatch answer SDP signaling (P2P DataChannel, REST PATCH, Firestore, FCM push) BEFORE
+        // Telecom/AudioManager binder calls so AudioFlinger stalls (2.1-2.85s observed on POCO F1 &
+        // Samsung One UI right after stopping ringtone) never delay the caller receiving answerSdp.
         // ⚡ INSTANT PATH: Pre-warm completed during ringing — just write the answer SDP to Firestore.
         // This is a single Firestore write (~100ms) vs. the normal 5-8s SDP negotiation chain.
         val cachedAnswer = (if (prebuiltCallId == call.callId) prebuiltAnswerSdp else null)
@@ -5009,6 +5008,26 @@ class WebRtcEngine private constructor(private val context: Context) {
             } else {
                 fetchIceServersAsync {}
                 finishDirectAnswer()
+            }
+        }
+
+        // Bring up foreground call service, Telecom active state, unmute ADM, and configure AudioManager
+        // AFTER signaling has already been dispatched so the caller hears audio ASAP.
+        com.example.services.ActiveCallService.start(context, call.callId, call.callType.name)
+        headsetButtonManager.startListening()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            try {
+                com.example.services.LksConnectionService.setCallActive()
+            } catch (_: Exception) {}
+        }
+        try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
+        try { audioDeviceModule?.setMicrophoneMute(_state.value.isMuted) } catch (_: Exception) {}
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if (!isCallTerminated(call.callId) &&
+                _state.value.activeCall?.callId == call.callId &&
+                _state.value.callStatus == CallStatus.ANSWERED
+            ) {
+                configureAudio(call.callType)
             }
         }
 
