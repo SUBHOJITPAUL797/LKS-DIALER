@@ -194,6 +194,13 @@ class SignalingResilienceUnitTest {
             it.remoteAnswerSetAtMs = 3250L
             it.iceConnectedAtMs = 3480L
             it.duplicateOfferSkippedCount = 2
+            it.icePath = "relay/relay(udp)"
+            it.lastAudioRoute = "EARPIECE"
+            it.lastAudioMode = 3
+            it.maxRttMs = 145
+            it.maxJitterMs = 18
+            it.maxLossPct = 2
+            it.lastCodec = "Opus"
             it.finalStatus = "ENDED"
         }
 
@@ -208,6 +215,10 @@ class SignalingResilienceUnitTest {
         assertEquals(250L, summary["postAnswerRemoteSdpMs"])
         assertEquals(480L, summary["iceConnectDelayMs"])
         assertEquals("incoming_call:UNREGISTERED", summary["lastPushError"])
+        assertEquals("relay/relay(udp)", summary["icePath"])
+        assertEquals("route=EARPIECE mode=3", summary["audioState"])
+        assertTrue(summary["quality"].toString().contains("maxRtt=145ms"))
+        assertTrue(summary["quality"].toString().contains("codec=Opus"))
         assertEquals("ENDED", summary["finalStatus"])
     }
 

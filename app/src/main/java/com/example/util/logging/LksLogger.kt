@@ -88,7 +88,14 @@ object LksLogger {
         var turnRefreshCount: Int = 0,
         var minQualityBars: Int = 5,
         var lastAudioBitrateKbps: Int = 0,
-        var lastRttMs: Int = 0
+        var lastRttMs: Int = 0,
+        var maxRttMs: Int = 0,
+        var maxJitterMs: Int = 0,
+        var maxLossPct: Int = 0,
+        var lastCodec: String = "",
+        var icePath: String = "",
+        var lastAudioRoute: String = "",
+        var lastAudioMode: Int = -99
     ) {
         fun toSummaryMap(): Map<String, Any?> = mapOf(
             "callId" to callId,
@@ -118,7 +125,9 @@ object LksLogger {
             "holds" to "cell=$cellularHoldCount manual=$manualHoldCount unhold=$unholdCount",
             "supersededBy" to supersededByCallId,
             "turnRefreshes" to turnRefreshCount,
-            "quality" to "minBars=$minQualityBars lastBitrate=${lastAudioBitrateKbps}kbps lastRtt=${lastRttMs}ms"
+            "quality" to "minBars=$minQualityBars lastBitrate=${lastAudioBitrateKbps}kbps lastRtt=${lastRttMs}ms maxRtt=${maxRttMs}ms maxJitter=${maxJitterMs}ms maxLoss=${maxLossPct}% codec=$lastCodec",
+            "icePath" to icePath,
+            "audioState" to "route=$lastAudioRoute mode=$lastAudioMode"
         )
     }
 

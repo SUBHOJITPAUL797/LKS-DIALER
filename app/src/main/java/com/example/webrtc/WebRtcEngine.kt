@@ -6621,6 +6621,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                     var fallbackSucceededRttMs = -1.0
                     var remoteInboundRttMs = -1.0
                     var selectedPairId: String? = null
+                    var activeCandidatePair: org.webrtc.RTCStats? = null
+                    var nominatedCandidatePair: org.webrtc.RTCStats? = null
+                    var writableCandidatePair: org.webrtc.RTCStats? = null
+                    var succeededCandidatePair: org.webrtc.RTCStats? = null
                     var audioPacketsLost = 0L
                     var audioPacketsReceived = 0L
                     var totalPacketsReceived = 0L
@@ -6653,16 +6657,25 @@ class WebRtcEngine private constructor(private val context: Context) {
                             }
                         }
                         if (stat.type == "candidate-pair") {
+                            val isSelected = selectedPairId != null && stat.id == selectedPairId
+                            val isNominated = stat.members["nominated"] == true
+                            val isWritable = stat.members["writable"] == true
+                            val isSucceeded = stat.members["state"] == "succeeded"
+                            if (isSelected) activeCandidatePair = stat
+                            else if (isNominated && nominatedCandidatePair == null) nominatedCandidatePair = stat
+                            else if (isWritable && writableCandidatePair == null) writableCandidatePair = stat
+                            else if (isSucceeded && succeededCandidatePair == null) succeededCandidatePair = stat
+
                             val currentRtt = (stat.members["currentRoundTripTime"] as? Number)?.toDouble()
                             if (currentRtt != null && currentRtt > 0.0) {
                                 val ms = currentRtt * 1000.0
-                                if (selectedPairId != null && stat.id == selectedPairId) {
+                                if (isSelected) {
                                     selectedPairRttMs = ms
-                                } else if (stat.members["nominated"] == true) {
+                                } else if (isNominated) {
                                     nominatedPairRttMs = ms
-                                } else if (stat.members["writable"] == true && fallbackWritableRttMs < 0.0) {
+                                } else if (isWritable && fallbackWritableRttMs < 0.0) {
                                     fallbackWritableRttMs = ms
-                                } else if (stat.members["state"] == "succeeded" && fallbackSucceededRttMs < 0.0) {
+                                } else if (isSucceeded && fallbackSucceededRttMs < 0.0) {
                                     fallbackSucceededRttMs = ms
                                 }
                             }
@@ -6956,26 +6969,82 @@ class WebRtcEngine private constructor(private val context: Context) {
                     }
                     callSession.smoothedAudioBitrateKbps = smoothedBitrateKbps
 
+                    val chosenPair = activeCandidatePair ?: nominatedCandidatePair ?: writableCandidatePair ?: succeededCandidatePair
+                    val icePathLabel = if (chosenPair != null) {
+                        val localCand = chosenPair.members["localCandidateId"]?.toString()?.let { report.statsMap[it] }
+                        val remoteCand = chosenPair.members["remoteCandidateId"]?.toString()?.let { report.statsMap[it] }
+                        val lType = localCand?.members?.get("candidateType")?.toString() ?: "?"
+                        val rType = remoteCand?.members?.get("candidateType")?.toString() ?: "?"
+                        val proto = (localCand?.members?.get("relayProtocol")
+                            ?: localCand?.members?.get("protocol")
+                            ?: remoteCand?.members?.get("protocol"))?.toString() ?: "?"
+                        "$lType/$rType($proto)"
+                    } else {
+                        ""
+                    }
+
                     scope.launch(Dispatchers.Main) {
                         if (_state.value.callStatus == CallStatus.ANSWERED) {
                             val oldBars = _state.value.networkQualityBars
+                            val curRttInt = smoothedRtt.toInt().coerceAtLeast(1)
+                            val curJitterInt = smoothedJitter.toInt().coerceAtLeast(0)
+                            val curLossInt = smoothedLoss.toInt().coerceIn(0, 100)
+                            val curBitrateInt = smoothedBitrateKbps.toInt().coerceAtLeast(8)
+                            val curAudioRoute = _state.value.selectedAudioDevice.name
+                            val curAudioMode = try { audioRouteManager.getAudioModeForLog() } catch (_: Throwable) { -99 }
                             _state.value = _state.value.copy(
                                 networkQualityBars = bars,
                                 callQualityBadge = badge,
-                                roundTripTimeMs = smoothedRtt.toInt().coerceAtLeast(1),
-                                jitterMs = smoothedJitter.toInt().coerceAtLeast(0),
-                                packetLossPercent = smoothedLoss.toInt().coerceIn(0, 100),
-                                audioBitrateKbps = smoothedBitrateKbps.toInt().coerceAtLeast(8),
+                                roundTripTimeMs = curRttInt,
+                                jitterMs = curJitterInt,
+                                packetLossPercent = curLossInt,
+                                audioBitrateKbps = curBitrateInt,
                                 audioCodecName = detectedAudioCodec
                             )
+                            _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }?.let { activeId ->
+                                com.example.util.logging.LksLogger.mutateCallDiagnostic(activeId) { rec ->
+                                    if (bars < rec.minQualityBars) rec.minQualityBars = bars
+                                    rec.lastAudioBitrateKbps = curBitrateInt
+                                    rec.lastRttMs = curRttInt
+                                    if (curRttInt > rec.maxRttMs) rec.maxRttMs = curRttInt
+                                    if (curJitterInt > rec.maxJitterMs) rec.maxJitterMs = curJitterInt
+                                    if (curLossInt > rec.maxLossPct) rec.maxLossPct = curLossInt
+                                    rec.lastCodec = detectedAudioCodec
+                                    if (icePathLabel.isNotBlank()) rec.icePath = icePathLabel
+                                    rec.lastAudioRoute = curAudioRoute
+                                    rec.lastAudioMode = curAudioMode
+                                }
+                                val logNow = System.currentTimeMillis()
+                                val icePathChanged = icePathLabel.isNotBlank() && icePathLabel != callSession.lastLoggedIcePath
+                                val snapshotDue = (logNow - callSession.lastStatsSnapshotLogAtMs) >= 10_000L
+                                if (icePathChanged || snapshotDue) {
+                                    if (icePathLabel.isNotBlank()) callSession.lastLoggedIcePath = icePathLabel
+                                    callSession.lastStatsSnapshotLogAtMs = logNow
+                                    com.example.util.logging.LksLogger.event(
+                                        "CALL_QUALITY",
+                                        "CALL_STATS_SNAPSHOT",
+                                        mapOf(
+                                            "callId" to activeId,
+                                            "bars" to bars,
+                                            "rttMs" to curRttInt,
+                                            "jitterMs" to curJitterInt,
+                                            "lossPct" to curLossInt,
+                                            "bitrateKbps" to curBitrateInt,
+                                            "codec" to detectedAudioCodec,
+                                            "icePath" to icePathLabel,
+                                            "audioRoute" to curAudioRoute,
+                                            "audioMode" to curAudioMode,
+                                            "muted" to _state.value.isMuted,
+                                            "remoteMuted" to _state.value.isRemoteMuted,
+                                            "onHold" to _state.value.isOnHold,
+                                            "lowDataMode" to isLowDataModeEnabled()
+                                        )
+                                    )
+                                }
+                            }
                             if (oldBars != bars) {
                                 configureAudioSenderForHdVoice(peerConnection, bars)
                                 _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }?.let { activeId ->
-                                    com.example.util.logging.LksLogger.mutateCallDiagnostic(activeId) { rec ->
-                                        if (bars < rec.minQualityBars) rec.minQualityBars = bars
-                                        rec.lastAudioBitrateKbps = smoothedBitrateKbps.toInt().coerceAtLeast(8)
-                                        rec.lastRttMs = smoothedRtt.toInt().coerceAtLeast(1)
-                                    }
                                     com.example.util.logging.LksLogger.event(
                                         "CALL_QUALITY",
                                         "QUALITY_BAR_CHANGED",
@@ -6983,24 +7052,18 @@ class WebRtcEngine private constructor(private val context: Context) {
                                             "callId" to activeId,
                                             "fromBars" to oldBars,
                                             "toBars" to bars,
-                                            "rttMs" to smoothedRtt.toInt(),
-                                            "lossPct" to smoothedLoss.toInt(),
-                                            "jitterMs" to smoothedJitter.toInt(),
-                                            "bitrateKbps" to smoothedBitrateKbps.toInt(),
+                                            "rttMs" to curRttInt,
+                                            "lossPct" to curLossInt,
+                                            "jitterMs" to curJitterInt,
+                                            "bitrateKbps" to curBitrateInt,
                                             "codec" to detectedAudioCodec,
+                                            "icePath" to icePathLabel,
                                             "lowDataMode" to isLowDataModeEnabled()
                                         )
                                     )
                                 }
                                 if (_state.value.callType == CallType.VIDEO) {
                                     adaptVideoQuality(bars)
-                                }
-                            } else {
-                                _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }?.let { activeId ->
-                                    com.example.util.logging.LksLogger.mutateCallDiagnostic(activeId) { rec ->
-                                        rec.lastAudioBitrateKbps = smoothedBitrateKbps.toInt().coerceAtLeast(8)
-                                        rec.lastRttMs = smoothedRtt.toInt().coerceAtLeast(1)
-                                    }
                                 }
                             }
                         }

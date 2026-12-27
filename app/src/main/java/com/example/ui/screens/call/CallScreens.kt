@@ -1754,63 +1754,17 @@ fun ActiveAudioCallScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    val qualityColor = when {
-                        state.networkQualityBars >= 4 -> com.example.ui.theme.CyberMint
-                        state.networkQualityBars >= 2 -> com.example.ui.theme.SignalAmber
-                        else -> com.example.ui.theme.CrimsonAlert
-                    }
                     val isStillConnectingAudio = state.callStartedAtMillis == 0L &&
                         state.callDurationSeconds == 0 &&
                         state.connectionStatusText.contains("Connecting", ignoreCase = true)
-                    val qualityText = when {
-                        isStillConnectingAudio -> "Connecting audio..."
-                        state.callQualityBadge.isNotBlank() && state.callQualityBadge != "Connecting..." -> state.callQualityBadge
-                        state.networkQualityBars >= 4 -> "HD Audio"
-                        state.networkQualityBars == 3 -> "Good"
-                        state.networkQualityBars == 2 -> "Fair Connection"
-                        else -> "Weak Network"
-                    }
-                    Surface(
-                        color = qualityColor.copy(alpha = 0.2f),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, qualityColor.copy(alpha = 0.45f))
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .background(qualityColor, CircleShape)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = qualityText,
-                                fontFamily = com.example.ui.theme.JetBrainsMonoFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp,
-                                color = qualityColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Surface(
-                        color = GreenCall.copy(alpha = 0.2f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
+                    if (isStillConnectingAudio) {
+                        Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = if (state.selectedAudioDevice == com.example.webrtc.AudioDeviceType.SPEAKERPHONE) "Voice Focus (SPK)" else "Voice Focus (HD)",
-                            fontFamily = com.example.ui.theme.JetBrainsMonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 10.sp,
-                            color = GreenCall,
+                            text = "Connecting...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.72f),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -1828,8 +1782,8 @@ fun ActiveAudioCallScreen(
                         }
                     }
                 )
-                Spacer(modifier = Modifier.height(8.dp))
-                WebRtcStatsOverlay(state = state)
+                // Live WebRTC telemetry (RTT, jitter, loss, bitrate, codec, ICE path) is kept
+                // internally in LksLogger for uploaded diagnostics rather than cluttering the call UI.
                 AnimatedVisibility(
                     visible = state.networkQualityBars < 2,
                     enter = fadeIn(),
@@ -2731,20 +2685,9 @@ fun ActiveVideoCallScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (state.networkQualityBars in 1..4) {
+                                if (state.networkQualityBars < 2) {
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    val qualityColor = when {
-                                        state.networkQualityBars >= 4 -> com.example.ui.theme.CyberMint
-                                        state.networkQualityBars >= 2 -> com.example.ui.theme.SignalAmber
-                                        else -> com.example.ui.theme.CrimsonAlert
-                                    }
-                                    val qualityText = when {
-                                        state.callQualityBadge.isNotBlank() && state.callQualityBadge != "Connecting..." -> state.callQualityBadge
-                                        state.networkQualityBars >= 4 -> "HD"
-                                        state.networkQualityBars == 3 -> "Good"
-                                        state.networkQualityBars == 2 -> "Fair"
-                                        else -> "Weak"
-                                    }
+                                    val qualityColor = com.example.ui.theme.CrimsonAlert
                                     Surface(
                                         color = qualityColor.copy(alpha = 0.22f),
                                         shape = RoundedCornerShape(6.dp),
@@ -2761,7 +2704,7 @@ fun ActiveVideoCallScreen(
                                             )
                                             Spacer(modifier = Modifier.width(4.dp))
                                             Text(
-                                                text = qualityText,
+                                                text = "Weak",
                                                 fontFamily = com.example.ui.theme.JetBrainsMonoFontFamily,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 10.sp,
@@ -3020,8 +2963,7 @@ fun ActiveVideoCallScreen(
                         webRtcEngine.setAudioVideoCallMode(wantVideo)
                     }
                 )
-                Spacer(modifier = Modifier.height(6.dp))
-                WebRtcStatsOverlay(state = state)
+                // Live WebRTC telemetry is logged internally via LksLogger instead of shown on screen.
                 AnimatedVisibility(
                     visible = state.isRemoteMuted || !state.isRemoteCameraOn,
                     enter = fadeIn(tween(150)),
@@ -3656,7 +3598,7 @@ fun GoogleMeetAudioVideoSwitch(
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = if (isPendingVideo) "Calling Video..." else "HD Video",
+                        text = if (isPendingVideo) "Calling Video..." else "Video",
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp
