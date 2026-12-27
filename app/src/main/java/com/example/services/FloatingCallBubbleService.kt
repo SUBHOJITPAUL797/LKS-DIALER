@@ -374,7 +374,6 @@ class FloatingCallBubbleService : Service() {
                         stopRinging()
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                         nm?.cancel(CallMessagingService.NOTIFICATION_ID)
-                        nm?.cancel(1001)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             try { LksConnectionService.disconnectCall() } catch (_: Exception) {}
                         }
@@ -782,7 +781,6 @@ class FloatingCallBubbleService : Service() {
                 stopRinging()
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancel(CallMessagingService.NOTIFICATION_ID)
-                nm?.cancel(1001)
 
                 val engine = WebRtcEngine.getInstanceIfCreated() ?: WebRtcEngine.getInstance(applicationContext)
                 engine.declineCall(callId, callerNumber)
@@ -811,7 +809,6 @@ class FloatingCallBubbleService : Service() {
                 stopRinging()
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancel(CallMessagingService.NOTIFICATION_ID)
-                nm?.cancel(1001)
 
                 // Answer directly via WebRtcEngine in background (<100ms)
                 val engine = WebRtcEngine.getInstanceIfCreated() ?: WebRtcEngine.getInstance(applicationContext)
@@ -1176,7 +1173,6 @@ class FloatingCallBubbleService : Service() {
                 stopRinging()
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancel(CallMessagingService.NOTIFICATION_ID)
-                nm?.cancel(1001)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     try { LksConnectionService.disconnectCall() } catch (_: Exception) {}

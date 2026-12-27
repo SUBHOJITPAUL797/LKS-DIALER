@@ -311,8 +311,18 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add app/build.gradle.kts
             git commit -m "${{ steps.version.outputs.tag }}: auto-release build [skip ci]"
-            git pull --rebase origin main
-            git push origin HEAD:main
+            for attempt in 1 2 3; do
+              if git -c http.version=HTTP/1.1 pull --rebase origin main && \
+                 git -c http.version=HTTP/1.1 -c http.postBuffer=524288000 push origin HEAD:main; then
+                echo "Pushed version bump on attempt $attempt"
+                exit 0
+              fi
+              echo "::warning::git sync/push failed on attempt $attempt, retrying..."
+              git rebase --abort 2>/dev/null || true
+              sleep $((attempt * 3))
+            done
+            echo "::error::Failed to push version bump after 3 attempts"
+            exit 1
           fi
 
       - name: Generate release notes & publish GitHub Release

@@ -71,6 +71,11 @@ class LksConnectionService : ConnectionService() {
             activeConnection = null
         }
 
+        fun hasActiveConnection(): Boolean {
+            val conn = activeConnection ?: return false
+            return conn.state != Connection.STATE_DISCONNECTED
+        }
+
         fun disconnectCall(expectedCallId: String? = null) {
             activeConnection?.let { conn ->
                 if (!expectedCallId.isNullOrBlank() && conn.callId.isNotBlank() && conn.callId != expectedCallId) {

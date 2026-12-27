@@ -54,6 +54,25 @@ class AudioRouteManager(
 ) {
     companion object {
         private const val TAG = "AudioRouteManager"
+
+        /**
+         * Distinguishes a real external GSM/carrier call from Android's self-managed VoIP
+         * CALL_STATE_OFFHOOK echo (observed on POCO F1/HyperOS and Samsung One UI where
+         * TelephonyCallback emits state=2 while audioMode remains MODE_IN_COMMUNICATION=3).
+         */
+        internal fun classifyCellularCallState(
+            telephonyState: Int,
+            audioMode: Int,
+            sawCellularRinging: Boolean,
+            hasActiveSelfManagedVoip: Boolean
+        ): Boolean {
+            if (audioMode == AudioManager.MODE_IN_CALL) return true
+            return when (telephonyState) {
+                TelephonyManager.CALL_STATE_RINGING -> true
+                TelephonyManager.CALL_STATE_OFFHOOK -> sawCellularRinging || !hasActiveSelfManagedVoip
+                else -> false
+            }
+        }
     }
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -63,11 +82,15 @@ class AudioRouteManager(
     private var telephonyCallback: TelephonyCallback? = null
     @Suppress("DEPRECATION")
     private var legacyPhoneStateListener: PhoneStateListener? = null
+    private var audioModeChangedListener: AudioManager.OnModeChangedListener? = null
     @Volatile
     private var isCellularCallActiveFromTelephony: Boolean = false
     @Volatile
+    private var sawCellularRinging: Boolean = false
+    @Volatile
     private var callConfiguredAtMs: Long = 0L
     private var pendingCellularIdleRetryRunnable: Runnable? = null
+    private var pendingOffhookVerifyRunnable: Runnable? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val debouncedRefreshRunnable = Runnable { refreshAvailableAudioDevices() }
@@ -168,13 +191,25 @@ class AudioRouteManager(
             is AudioRoutePhase.InterruptedByCellular -> p.resumeState.selectedDevice
         }
 
+    private fun hasActiveSelfManagedVoipConnection(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                com.example.services.LksConnectionService.hasActiveConnection()
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
     /**
      * Checks whether a real GSM/carrier phone call is active.
      * Returns (telephonyCheckAvailable, isCellularActive).
-     * Never treats MODE_RINGTONE as a cellular call because our own incoming ringtone or Telecom
-     * transition uses MODE_RINGTONE without any SIM call.
+     * Never treats MODE_RINGTONE or a self-managed VoIP CALL_STATE_OFFHOOK echo as a cellular call.
      */
     private fun queryCellularCallState(): Pair<Boolean, Boolean> {
+        val mode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
         val hasPhonePerm = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.READ_PHONE_STATE
@@ -185,19 +220,18 @@ class AudioRouteManager(
                 if (tm != null) {
                     @Suppress("DEPRECATION")
                     val state = tm.callState
-                    if (state != TelephonyManager.CALL_STATE_IDLE) {
-                        return true to true
-                    }
-                    // Fallback: on Dual-SIM VoLTE, MODE_IN_CALL can briefly lead TelephonyManager by ~100ms.
-                    // Strictly check MODE_IN_CALL only (never MODE_RINGTONE!).
-                    val mode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
-                    return true to (mode == AudioManager.MODE_IN_CALL)
+                    val isCellular = classifyCellularCallState(
+                        telephonyState = state,
+                        audioMode = mode,
+                        sawCellularRinging = sawCellularRinging,
+                        hasActiveSelfManagedVoip = hasActiveSelfManagedVoipConnection()
+                    )
+                    return true to isCellular
                 }
             } catch (_: SecurityException) {
             } catch (_: Exception) {
             }
         }
-        val mode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
         if (mode == AudioManager.MODE_IN_CALL) {
             return true to true
         }
@@ -236,8 +270,81 @@ class AudioRouteManager(
         pendingCellularIdleRetryRunnable = null
     }
 
+    private fun cancelPendingOffhookVerify() {
+        pendingOffhookVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingOffhookVerifyRunnable = null
+    }
+
+    private fun triggerCellularInterruptionFromModeInCall() {
+        if (!isAudioConfigured) return
+        cancelPendingCellularIdleRetry()
+        cancelPendingOffhookVerify()
+        isCellularCallActiveFromTelephony = true
+        when (val p = phase) {
+            is AudioRoutePhase.Active -> {
+                phase = AudioRoutePhase.InterruptedByCellular(p)
+                onCellularInterruption(true)
+            }
+            is AudioRoutePhase.InterruptedByCellular -> {
+                onCellularInterruption(true)
+            }
+            is AudioRoutePhase.Unconfigured -> Unit
+        }
+    }
+
     private fun handleTelephonyCallStateChanged(state: Int) {
-        val isCellularActive = (state == TelephonyManager.CALL_STATE_RINGING || state == TelephonyManager.CALL_STATE_OFFHOOK)
+        if (state == TelephonyManager.CALL_STATE_RINGING) {
+            sawCellularRinging = true
+        } else if (state == TelephonyManager.CALL_STATE_IDLE) {
+            sawCellularRinging = false
+            cancelPendingOffhookVerify()
+        }
+        val audioMode = try { audioManager.mode } catch (_: Exception) { -99 }
+        val hasActiveVoipConn = hasActiveSelfManagedVoipConnection()
+        val isCellularActive = classifyCellularCallState(
+            telephonyState = state,
+            audioMode = audioMode,
+            sawCellularRinging = sawCellularRinging,
+            hasActiveSelfManagedVoip = hasActiveVoipConn
+        )
+        if (state == TelephonyManager.CALL_STATE_OFFHOOK && !isCellularActive) {
+            isCellularCallActiveFromTelephony = false
+            if (!isAudioConfigured) return
+            Log.i(
+                TAG,
+                "🛡️ Suppressing self-managed VoIP CALL_STATE_OFFHOOK (audioMode=$audioMode, sawRinging=$sawCellularRinging, hasActiveVoipConn=$hasActiveVoipConn)"
+            )
+            com.example.util.logging.LksLogger.event(
+                "AUDIO_HOLD",
+                "SUPPRESSED_SELF_VOIP_OFFHOOK",
+                mapOf(
+                    "state" to state,
+                    "audioMode" to audioMode,
+                    "sawRinging" to sawCellularRinging,
+                    "hasActiveVoipConn" to hasActiveVoipConn,
+                    "phase" to (phase::class.simpleName ?: "Unknown")
+                )
+            )
+            // Re-verify shortly in case a real outgoing SIM call briefly emitted OFFHOOK before entering MODE_IN_CALL.
+            cancelPendingOffhookVerify()
+            val verify = object : Runnable {
+                override fun run() {
+                    if (pendingOffhookVerifyRunnable === this) {
+                        pendingOffhookVerifyRunnable = null
+                    }
+                    if (!isAudioConfigured) return
+                    val recheckMode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
+                    if (recheckMode == AudioManager.MODE_IN_CALL || sawCellularRinging) {
+                        Log.i(TAG, "Deferred OFFHOOK verification confirmed real cellular call (mode=$recheckMode, sawRinging=$sawCellularRinging)")
+                        triggerCellularInterruptionFromModeInCall()
+                    }
+                }
+            }
+            pendingOffhookVerifyRunnable = verify
+            mainHandler.postDelayed(verify, 350L)
+            return
+        }
+
         isCellularCallActiveFromTelephony = isCellularActive
         if (!isAudioConfigured) return
         Log.i(TAG, "Telephony call state changed: state=$state (cellularActive=$isCellularActive, phase=${phase::class.simpleName})")
@@ -248,11 +355,14 @@ class AudioRouteManager(
                 "state" to state,
                 "cellularActive" to isCellularActive,
                 "phase" to (phase::class.simpleName ?: "Unknown"),
-                "audioMode" to (try { audioManager.mode } catch (_: Exception) { -99 })
+                "audioMode" to audioMode,
+                "sawRinging" to sawCellularRinging,
+                "hasActiveVoipConn" to hasActiveVoipConn
             )
         )
         if (isCellularActive) {
             cancelPendingCellularIdleRetry()
+            cancelPendingOffhookVerify()
             when (val p = phase) {
                 is AudioRoutePhase.Active -> {
                     phase = AudioRoutePhase.InterruptedByCellular(p)
@@ -330,6 +440,20 @@ class AudioRouteManager(
                     legacyPhoneStateListener = listener
                 }
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && audioModeChangedListener == null) {
+                val modeListener = AudioManager.OnModeChangedListener { mode ->
+                    if (mode == AudioManager.MODE_IN_CALL) {
+                        mainHandler.post {
+                            if (isAudioConfigured) {
+                                Log.i(TAG, "AudioManager entered MODE_IN_CALL — interrupting VoIP call for cellular hold")
+                                triggerCellularInterruptionFromModeInCall()
+                            }
+                        }
+                    }
+                }
+                audioManager.addOnModeChangedListener(context.mainExecutor, modeListener)
+                audioModeChangedListener = modeListener
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "Non-fatal telephony call state listener registration error: ${t.message}")
         }
@@ -337,11 +461,14 @@ class AudioRouteManager(
 
     private fun unregisterTelephonyListener() {
         cancelPendingCellularIdleRetry()
+        cancelPendingOffhookVerify()
         val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 telephonyCallback?.let { tm?.unregisterTelephonyCallback(it) }
                 telephonyCallback = null
+                audioModeChangedListener?.let { audioManager.removeOnModeChangedListener(it) }
+                audioModeChangedListener = null
             } else {
                 @Suppress("DEPRECATION")
                 legacyPhoneStateListener?.let { tm?.listen(it, PhoneStateListener.LISTEN_NONE) }
@@ -349,6 +476,7 @@ class AudioRouteManager(
             }
         } catch (_: Throwable) {}
         isCellularCallActiveFromTelephony = false
+        sawCellularRinging = false
     }
 
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
@@ -1364,6 +1492,8 @@ class AudioRouteManager(
                 } catch (_: Exception) {}
             }
             callConfiguredAtMs = 0L
+            sawCellularRinging = false
+            isCellularCallActiveFromTelephony = false
             audioManager.mode = AudioManager.MODE_NORMAL
             @Suppress("DEPRECATION")
             audioManager.isSpeakerphoneOn = false

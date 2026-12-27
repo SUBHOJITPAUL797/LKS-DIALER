@@ -247,6 +247,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (callId.isNotBlank()) {
             if (answeredOrFinishedCallIds.size > 200) answeredOrFinishedCallIds.clear()
             answeredOrFinishedCallIds.add(callId)
+            com.example.util.LksIncomingRingtonePlayer.markCallHandled(callId)
         }
     }
 
@@ -546,6 +547,8 @@ class WebRtcEngine private constructor(private val context: Context) {
 
     fun getIceServers(): List<PeerConnection.IceServer> = iceServers
 
+    private val turnRefreshMutex = Mutex()
+
     @Volatile
     private var lastTurnWorkerRefreshTimeMs: Long = 0L
 
@@ -559,52 +562,59 @@ class WebRtcEngine private constructor(private val context: Context) {
      * the active TURN relay ports that were already sent to the remote peer.
      */
     suspend fun getFreshIceServers(): List<PeerConnection.IceServer> = withContext(Dispatchers.IO) {
-        val hadFreshCloudflareTurnBefore = IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 45L)
-        val prevCfUsername = IceTurnConfigManager.getCloudflareTurnUsername(iceServers)
-        val hadAnyTurnBefore = IceTurnConfigManager.hasRealActiveTurnServer(iceServers)
-        val parsed = Companion.fetchFreshIceServersFromWorker(context)
-        if (!parsed.isNullOrEmpty()) {
-            val parsedHasFreshCloudflareTurn = IceTurnConfigManager.areIceServersFresh(parsed, minRemainingSec = 45L)
-            val parsedCfUsername = IceTurnConfigManager.getCloudflareTurnUsername(parsed)
-            iceServers = parsed
-            lastTurnWorkerRefreshTimeMs = System.currentTimeMillis()
-            val expSec = IceTurnConfigManager.extractCloudflareTurnExpiryEpochSec(parsed)
-            val remSec = if (expSec != null) (expSec - (System.currentTimeMillis() / 1000L)) else -1L
-            _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }?.let { activeId ->
-                com.example.util.logging.LksLogger.mutateCallDiagnostic(activeId) { it.turnRefreshCount += 1 }
+        turnRefreshMutex.withLock {
+            if (IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 90L) &&
+                (System.currentTimeMillis() - lastTurnWorkerRefreshTimeMs) < 5_000L
+            ) {
+                return@withLock iceServers
             }
-            com.example.util.logging.LksLogger.event(
-                "WEBRTC_ICE",
-                "TURN_SERVERS_REFRESHED",
-                mapOf("totalPools" to parsed.size, "turnTtlSec" to remSec)
-            )
-            withContext(Dispatchers.Main) {
-                try {
-                    val pc = peerConnection
-                    val st = _state.value.callStatus
-                    val isActiveCall = (st == CallStatus.CALLING || st == CallStatus.RINGING || st == CallStatus.ANSWERED)
-                    // Apply refreshed TURN credentials whenever the active PC has NOT yet allocated a live
-                    // relay candidate and either lacked TURN, had EXPIRED Cloudflare TURN, or got a rotated username.
-                    val hasActiveRelayAllocations = localGatheredCandidates.any { it.contains("typ relay") }
-                    val upgradedOrRotatedCloudflareTurn = parsedHasFreshCloudflareTurn &&
-                        (!hadFreshCloudflareTurnBefore || parsedCfUsername != prevCfUsername)
-                    val shouldApplyToActivePc = !isActiveCall || ((!hadAnyTurnBefore || upgradedOrRotatedCloudflareTurn) && !hasActiveRelayAllocations)
-                    if (pc != null && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED && shouldApplyToActivePc) {
-                        val updated = pc.setConfiguration(buildRtcConfiguration(parsed))
-                        if (updated) {
-                            callSession.lastAppliedTurnUsername = IceTurnConfigManager.getCloudflareTurnUsername(parsed)
-                        }
-                        Log.i("WebRtcEngine", "⚡ Applied refreshed ICE servers (${parsed.size}, ttl=${remSec}s) to PeerConnection: $updated")
-                    } else if (isActiveCall) {
-                        Log.d("WebRtcEngine", "🛡️ Cached refreshed ICE servers (${parsed.size}) for next call; preserved active mid-call TURN port allocations")
-                    }
-                } catch (e: Exception) {
-                    Log.w("WebRtcEngine", "Non-fatal setConfiguration error: ${e.message}")
+            val hadFreshCloudflareTurnBefore = IceTurnConfigManager.areIceServersFresh(iceServers, minRemainingSec = 45L)
+            val prevCfUsername = IceTurnConfigManager.getCloudflareTurnUsername(iceServers)
+            val hadAnyTurnBefore = IceTurnConfigManager.hasRealActiveTurnServer(iceServers)
+            val parsed = Companion.fetchFreshIceServersFromWorker(context)
+            if (!parsed.isNullOrEmpty()) {
+                val parsedHasFreshCloudflareTurn = IceTurnConfigManager.areIceServersFresh(parsed, minRemainingSec = 45L)
+                val parsedCfUsername = IceTurnConfigManager.getCloudflareTurnUsername(parsed)
+                iceServers = parsed
+                lastTurnWorkerRefreshTimeMs = System.currentTimeMillis()
+                val expSec = IceTurnConfigManager.extractCloudflareTurnExpiryEpochSec(parsed)
+                val remSec = if (expSec != null) (expSec - (System.currentTimeMillis() / 1000L)) else -1L
+                _state.value.activeCall?.callId?.takeIf { it.isNotBlank() }?.let { activeId ->
+                    com.example.util.logging.LksLogger.mutateCallDiagnostic(activeId) { it.turnRefreshCount += 1 }
                 }
+                com.example.util.logging.LksLogger.event(
+                    "WEBRTC_ICE",
+                    "TURN_SERVERS_REFRESHED",
+                    mapOf("totalPools" to parsed.size, "turnTtlSec" to remSec)
+                )
+                withContext(Dispatchers.Main) {
+                    try {
+                        val pc = peerConnection
+                        val st = _state.value.callStatus
+                        val isActiveCall = (st == CallStatus.CALLING || st == CallStatus.RINGING || st == CallStatus.ANSWERED)
+                        // Apply refreshed TURN credentials whenever the active PC has NOT yet allocated a live
+                        // relay candidate and either lacked TURN, had EXPIRED Cloudflare TURN, or got a rotated username.
+                        val hasActiveRelayAllocations = localGatheredCandidates.any { it.contains("typ relay") }
+                        val upgradedOrRotatedCloudflareTurn = parsedHasFreshCloudflareTurn &&
+                            (!hadFreshCloudflareTurnBefore || parsedCfUsername != prevCfUsername)
+                        val shouldApplyToActivePc = !isActiveCall || ((!hadAnyTurnBefore || upgradedOrRotatedCloudflareTurn) && !hasActiveRelayAllocations)
+                        if (pc != null && pc.connectionState() != PeerConnection.PeerConnectionState.CLOSED && shouldApplyToActivePc) {
+                            val updated = pc.setConfiguration(buildRtcConfiguration(parsed))
+                            if (updated) {
+                                callSession.lastAppliedTurnUsername = IceTurnConfigManager.getCloudflareTurnUsername(parsed)
+                            }
+                            Log.i("WebRtcEngine", "⚡ Applied refreshed ICE servers (${parsed.size}, ttl=${remSec}s) to PeerConnection: $updated")
+                        } else if (isActiveCall) {
+                            Log.d("WebRtcEngine", "🛡️ Cached refreshed ICE servers (${parsed.size}) for next call; preserved active mid-call TURN port allocations")
+                        }
+                    } catch (e: Exception) {
+                        Log.w("WebRtcEngine", "Non-fatal setConfiguration error: ${e.message}")
+                    }
+                }
+                return@withLock parsed
             }
-            return@withContext parsed
+            return@withLock iceServers
         }
-        return@withContext iceServers
     }
 
     /**
@@ -1775,6 +1785,14 @@ class WebRtcEngine private constructor(private val context: Context) {
                         if (timerJob == null || _state.value.callStartedAtMillis == 0L) {
                             startCallTimer()
                         }
+                        if (!isCaller) {
+                            val localAns = try {
+                                peerConnection?.localDescription?.takeIf { it.type == SessionDescription.Type.ANSWER }?.description
+                            } catch (_: Exception) { null }
+                            sendPeerAnsweredSignal(callId, localAns)
+                        }
+                    } else if (isCaller && currentStatus == CallStatus.RINGING) {
+                        syncAnswerStateOnConnectedRinging(callId)
                     }
                 } else if (newState == PeerConnection.PeerConnectionState.DISCONNECTED) {
                     Log.i("WebRtcEngine", "PeerConnectionState=DISCONNECTED for $callId — immediately checking if remote peer hung up")
@@ -1831,6 +1849,14 @@ class WebRtcEngine private constructor(private val context: Context) {
                             if (timerJob == null || _state.value.callStartedAtMillis == 0L) {
                                 startCallTimer()
                             }
+                            if (!isCaller) {
+                                val localAns = try {
+                                    peerConnection?.localDescription?.takeIf { it.type == SessionDescription.Type.ANSWER }?.description
+                                } catch (_: Exception) { null }
+                                sendPeerAnsweredSignal(callId, localAns)
+                            }
+                        } else if (isCaller && currentStatus == CallStatus.RINGING) {
+                            syncAnswerStateOnConnectedRinging(callId)
                         }
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
@@ -2119,6 +2145,46 @@ class WebRtcEngine private constructor(private val context: Context) {
         if (callId.isBlank()) return
         val payload = if (!answerSdp.isNullOrBlank()) "$callId|$answerSdp" else callId
         sendControlSignal("PEER_ANSWERED", payload)
+    }
+
+    /**
+     * If Early ICE Tunnel (PRANSWER) finishes connecting on the caller while still in RINGING
+     * (e.g. callee answered and ICE connected, but callee's push/REST write was delayed on mobile data),
+     * perform one fast REST check against the call doc so the caller unmutes promptly instead of staying
+     * stuck in RINGING with durationSec=0.
+     */
+    @Volatile
+    private var lastConnectedRingingCheckCallId: String? = null
+    @Volatile
+    private var lastConnectedRingingCheckAtMs: Long = 0L
+
+    private fun syncAnswerStateOnConnectedRinging(callId: String) {
+        val now = System.currentTimeMillis()
+        if (lastConnectedRingingCheckCallId == callId && (now - lastConnectedRingingCheckAtMs) < 3_000L) {
+            return
+        }
+        lastConnectedRingingCheckCallId = callId
+        lastConnectedRingingCheckAtMs = now
+        scope.launch(Dispatchers.IO) {
+            try {
+                val freshDto = withTimeoutOrNull(2500L) {
+                    restClient.fetchCallDocViaRestSuspend(callId)
+                } ?: return@launch
+                if (_state.value.activeCall?.callId == callId &&
+                    _state.value.callStatus == CallStatus.RINGING &&
+                    !isCallTerminated(callId)
+                ) {
+                    withContext(Dispatchers.Main) {
+                        if (_state.value.activeCall?.callId == callId &&
+                            _state.value.callStatus == CallStatus.RINGING &&
+                            !isCallTerminated(callId)
+                        ) {
+                            handleCallDocumentUpdate(freshDto, null, true)
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     private fun handleControlChannelMessage(callId: String, rawMessage: String) {
@@ -4202,7 +4268,7 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
         notificationManager.cancel(1001)
-        com.example.util.LksIncomingRingtonePlayer.stop()
+        com.example.util.LksIncomingRingtonePlayer.stop(callId)
         com.example.util.CallSoundEffectsManager.stopRingbackTone()
         com.example.services.FloatingCallBubbleService.silenceRingtone(context)
 
@@ -4733,7 +4799,7 @@ class WebRtcEngine private constructor(private val context: Context) {
 
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
         notificationManager.cancel(1001)
-        com.example.util.LksIncomingRingtonePlayer.stop()
+        com.example.util.LksIncomingRingtonePlayer.stop(call.callId)
         com.example.util.CallSoundEffectsManager.stopRingbackTone()
 
         com.example.services.ActiveCallService.start(context, call.callId, call.callType.name)
@@ -7148,6 +7214,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
 
         // 4. Sync hold state via instant P2P DataChannel (<20ms) + Firestore REST + gRPC
+        if (isCallTerminated(currentCall.callId)) return
         sendControlSignal("PEER_HOLD", if (onHold) "1|$myNumber" else "0|")
         patchCallDocViaRest(
             callId = currentCall.callId,
@@ -7665,6 +7732,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         }
 
         // Reset sound effects & audio routing synchronously so delayed teardown never clobbers a rapid next call
+        com.example.util.LksIncomingRingtonePlayer.markCallHandled(prevCallId)
         try { com.example.util.CallSoundEffectsManager.resetAll() } catch (_: Throwable) {}
         try { audioRouteManager.resetAudioRouting() } catch (_: Throwable) {}
         try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Throwable) {}
@@ -7673,7 +7741,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         // Run remaining ringtone, service, and call log persistence asynchronously off the Main UI thread
         mediaTeardownScope.launch {
             if (callEpoch.get() == teardownEpoch) {
-                try { com.example.util.LksIncomingRingtonePlayer.stop() } catch (_: Throwable) {}
+                try { com.example.util.LksIncomingRingtonePlayer.stop(prevCall?.callId) } catch (_: Throwable) {}
                 try { com.example.services.LksKeepAliveService.stopRingtone(context) } catch (_: Throwable) {}
                 try { com.example.util.SamsungVoiceFocusManager.stop() } catch (_: Throwable) {}
                 try { headsetButtonManager.stopListening() } catch (_: Throwable) {}
@@ -8002,6 +8070,7 @@ class WebRtcEngine private constructor(private val context: Context) {
         fun markCallTerminated(callId: String) {
             if (callId.isNotBlank()) {
                 terminatedCallIds.add(callId)
+                com.example.util.LksIncomingRingtonePlayer.markCallHandled(callId)
                 if (terminatedCallIds.size > 200) {
                     val iterator = terminatedCallIds.iterator()
                     var count = 0

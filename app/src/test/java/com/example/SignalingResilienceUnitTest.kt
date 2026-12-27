@@ -1077,23 +1077,28 @@ class SignalingResilienceUnitTest {
 
         org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now))
 
-        // First failure keeps circuit closed
+        // First 3 failures keep circuit closed (avoids tripping on a brief 2-request handover burst)
         ResilientDns.markHostConnectFailure(workerHost, now)
-        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 500L))
+        ResilientDns.markHostConnectFailure(workerHost, now + 500L)
+        ResilientDns.markHostConnectFailure(workerHost, now + 900L)
+        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 1_000L))
 
-        // Second failure opens circuit for 90s
-        ResilientDns.markHostConnectFailure(workerHost, now + 1_000L)
+        // Fourth failure opens circuit for 20s
+        ResilientDns.markHostConnectFailure(workerHost, now + 1_200L)
         assertTrue(ResilientDns.isHostCircuitOpen(workerHost, now + 10_000L))
 
-        // Expires after 90s
-        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 95_000L))
+        // Additional failures while already open do not endlessly extend the open window
+        ResilientDns.markHostConnectFailure(workerHost, now + 15_000L)
+        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 22_000L))
 
         // Re-open and verify immediate close on HTTP success
-        ResilientDns.markHostConnectFailure(workerHost, now + 100_000L)
-        ResilientDns.markHostConnectFailure(workerHost, now + 101_000L)
-        assertTrue(ResilientDns.isHostCircuitOpen(workerHost, now + 102_000L))
+        ResilientDns.markHostConnectFailure(workerHost, now + 30_000L)
+        ResilientDns.markHostConnectFailure(workerHost, now + 31_000L)
+        ResilientDns.markHostConnectFailure(workerHost, now + 32_000L)
+        ResilientDns.markHostConnectFailure(workerHost, now + 33_000L)
+        assertTrue(ResilientDns.isHostCircuitOpen(workerHost, now + 34_000L))
         ResilientDns.recordHostSuccess(workerHost)
-        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 103_000L))
+        org.junit.Assert.assertFalse(ResilientDns.isHostCircuitOpen(workerHost, now + 35_000L))
 
         ResilientDns.clearHealthStateForTest()
     }
@@ -1420,6 +1425,88 @@ class SignalingResilienceUnitTest {
             remoteHold,
             com.example.webrtc.IceTurnConfigManager.resolveRemoteHoldPhase(remoteHold, remoteHold = true, isHeldByMe = false)
         )
+    }
+
+    @Test
+    fun audioRouteManager_classifyCellularCallStateSuppressesSelfManagedVoipOffhook() {
+        val modeInComm = android.media.AudioManager.MODE_IN_COMMUNICATION
+        val modeInCall = android.media.AudioManager.MODE_IN_CALL
+        val stateIdle = android.telephony.TelephonyManager.CALL_STATE_IDLE
+        val stateRinging = android.telephony.TelephonyManager.CALL_STATE_RINGING
+        val stateOffhook = android.telephony.TelephonyManager.CALL_STATE_OFFHOOK
+
+        // Self-managed VoIP echo: state=OFFHOOK while mode=MODE_IN_COMMUNICATION and no prior cellular ringing
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.AudioRouteManager.classifyCellularCallState(
+                telephonyState = stateOffhook,
+                audioMode = modeInComm,
+                sawCellularRinging = false,
+                hasActiveSelfManagedVoip = true
+            )
+        )
+        // Incoming carrier call ringing always interrupts
+        assertTrue(
+            com.example.webrtc.AudioRouteManager.classifyCellularCallState(
+                telephonyState = stateRinging,
+                audioMode = modeInComm,
+                sawCellularRinging = true,
+                hasActiveSelfManagedVoip = true
+            )
+        )
+        // Answering a real carrier call (sawCellularRinging=true) stays classified as cellular even before mode flips
+        assertTrue(
+            com.example.webrtc.AudioRouteManager.classifyCellularCallState(
+                telephonyState = stateOffhook,
+                audioMode = modeInComm,
+                sawCellularRinging = true,
+                hasActiveSelfManagedVoip = true
+            )
+        )
+        // MODE_IN_CALL always interrupts (real outgoing or incoming SIM call)
+        assertTrue(
+            com.example.webrtc.AudioRouteManager.classifyCellularCallState(
+                telephonyState = stateOffhook,
+                audioMode = modeInCall,
+                sawCellularRinging = false,
+                hasActiveSelfManagedVoip = true
+            )
+        )
+        // OFFHOOK without an active self-managed VoIP connection is treated as cellular
+        assertTrue(
+            com.example.webrtc.AudioRouteManager.classifyCellularCallState(
+                telephonyState = stateOffhook,
+                audioMode = modeInComm,
+                sawCellularRinging = false,
+                hasActiveSelfManagedVoip = false
+            )
+        )
+        // IDLE with MODE_IN_COMMUNICATION is never cellular
+        org.junit.Assert.assertFalse(
+            com.example.webrtc.AudioRouteManager.classifyCellularCallState(
+                telephonyState = stateIdle,
+                audioMode = modeInComm,
+                sawCellularRinging = false,
+                hasActiveSelfManagedVoip = true
+            )
+        )
+    }
+
+    @Test
+    fun incomingRingtonePlayer_ignoresRestartForAlreadyHandledCallId() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val callId = "answered-call-unit-test"
+        com.example.util.LksIncomingRingtonePlayer.resetHandledCallIdsForTest()
+
+        org.junit.Assert.assertFalse(com.example.util.LksIncomingRingtonePlayer.isCallHandled(callId))
+        com.example.util.LksIncomingRingtonePlayer.stop(callId)
+        assertTrue(com.example.util.LksIncomingRingtonePlayer.isCallHandled(callId))
+
+        // Late restart after answer/stop must remain Idle and never begin ringing again
+        com.example.util.LksIncomingRingtonePlayer.start(ctx, "+918927408840", callId)
+        assertEquals(com.example.util.RingtoneState.Idle, com.example.util.LksIncomingRingtonePlayer.state)
+        org.junit.Assert.assertFalse(com.example.util.LksIncomingRingtonePlayer.isRinging)
+
+        com.example.util.LksIncomingRingtonePlayer.resetHandledCallIdsForTest()
     }
 }
 

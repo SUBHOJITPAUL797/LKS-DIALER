@@ -163,6 +163,9 @@ class MainActivity : ComponentActivity() {
     // Shake-to-Report Crash & Diagnostic Logger
     private var shakeDetector: com.example.util.logging.ShakeDetector? = null
     private val _showShakeDialog = androidx.compose.runtime.mutableStateOf(false)
+    private val notifDismissHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val notifDismissRunnables = mutableListOf<Runnable>()
+    private var lastNotifCancelAtMs: Long = 0L
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
@@ -242,16 +245,41 @@ class MainActivity : ComponentActivity() {
         dismissIncomingCallNotificationBanner()
     }
 
+    private fun clearPendingNotifDismissRetries() {
+        for (r in notifDismissRunnables) {
+            notifDismissHandler.removeCallbacks(r)
+        }
+        notifDismissRunnables.clear()
+    }
+
     private fun dismissIncomingCallNotificationBanner() {
         // CRITICAL: NEVER dismiss notification 1001 when MainActivity is in background/on home screen!
         // The user relies on the heads-up notification card to see and answer incoming calls.
         if (!isForeground) return
         val nm = getSystemService(android.content.Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
-        nm.cancel(1001)
-        val handler = android.os.Handler(android.os.Looper.getMainLooper())
-        handler.postDelayed({ if (isForeground) nm.cancel(1001) }, 300L)
-        handler.postDelayed({ if (isForeground) nm.cancel(1001) }, 800L)
-        handler.postDelayed({ if (isForeground) nm.cancel(1001) }, 1500L)
+        clearPendingNotifDismissRetries()
+
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastNotifCancelAtMs >= 400L) {
+            lastNotifCancelAtMs = now
+            nm.cancel(1001)
+        }
+
+        // Schedule bounded non-stacking retries in case FCM re-posts while MainActivity is foregrounded.
+        val retryDelays = longArrayOf(500L, 1500L)
+        for (delayMs in retryDelays) {
+            val r = Runnable {
+                if (isForeground) {
+                    val t = android.os.SystemClock.elapsedRealtime()
+                    if (t - lastNotifCancelAtMs >= 400L) {
+                        lastNotifCancelAtMs = t
+                        nm.cancel(1001)
+                    }
+                }
+            }
+            notifDismissRunnables.add(r)
+            notifDismissHandler.postDelayed(r, delayMs)
+        }
     }
 
     override fun onStart() {
@@ -265,6 +293,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         isForeground = false
+        clearPendingNotifDismissRetries()
         shakeDetector?.stop()
         com.example.data.repository.FirebaseManager.getInstance(this).stopPresenceHeartbeat()
         com.example.data.repository.ChatRepository.getInstance(this).setAppForeground(false)
@@ -274,6 +303,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         isForeground = false
         isInPipMode = false
+        clearPendingNotifDismissRetries()
         shakeDetector?.stop()
         shakeDetector = null
         com.example.data.repository.ChatRepository.getInstance(this).setAppForeground(false)

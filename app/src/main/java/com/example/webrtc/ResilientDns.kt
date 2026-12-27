@@ -32,8 +32,8 @@ internal object ResilientDns : Dns {
     )
 
     private const val UNHEALTHY_IP_TTL_MS = 120_000L
-    private const val HOST_CIRCUIT_OPEN_MS = 90_000L
-    private const val HOST_FAILURE_THRESHOLD = 2
+    private const val HOST_CIRCUIT_OPEN_MS = 20_000L
+    private const val HOST_FAILURE_THRESHOLD = 4
     private const val MAX_RETURNED_IPS = 3
 
     private val cache = ConcurrentHashMap<String, CachedEntry>()
@@ -63,8 +63,12 @@ internal object ResilientDns : Dns {
         val newCount = (hostFailureCounts[hostname] ?: 0) + 1
         hostFailureCounts[hostname] = newCount
         if (newCount >= HOST_FAILURE_THRESHOLD) {
-            hostCircuitOpenUntil[hostname] = nowMs + HOST_CIRCUIT_OPEN_MS
-            Log.w(TAG, "Opened host circuit breaker for $hostname for ${HOST_CIRCUIT_OPEN_MS / 1000}s after $newCount transport failures")
+            val prevOpenUntil = hostCircuitOpenUntil[hostname]
+            val wasOpen = prevOpenUntil != null && nowMs < prevOpenUntil
+            if (!wasOpen) {
+                hostCircuitOpenUntil[hostname] = nowMs + HOST_CIRCUIT_OPEN_MS
+                Log.w(TAG, "Opened host circuit breaker for $hostname for ${HOST_CIRCUIT_OPEN_MS / 1000}s after $newCount transport failures")
+            }
         }
     }
 

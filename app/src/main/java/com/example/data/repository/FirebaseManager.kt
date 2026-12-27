@@ -223,11 +223,21 @@ class FirebaseManager private constructor(private val context: Context) {
                     }
                 }
                 
-                // Sync with native device contacts
-                syncDeviceContactsWithUsers(users)
+                // Sync with native device contacts only when user identity/profile fields actually changed
+                // (prevents 9x full regex contact syncs & GC churn during presence updates on active calls)
+                val contactSig = users
+                    .map { "${it.phoneNumber}|${it.displayName}|${it.profilePictureUrl}|${it.statusMessage}" }
+                    .sorted()
+                val alreadySynced = _syncedContacts.value.isNotEmpty() || _nonLksContacts.value.isNotEmpty()
+                if (contactSig != lastContactSyncUsersSignature || !alreadySynced) {
+                    lastContactSyncUsersSignature = contactSig
+                    syncDeviceContactsWithUsers(users)
+                }
             }
     }
 
+    @Volatile
+    private var lastContactSyncUsersSignature: List<String> = emptyList()
     @Volatile
     private var cachedDeviceContacts: List<com.example.util.LocalContact>? = null
     @Volatile
@@ -250,7 +260,7 @@ class FirebaseManager private constructor(private val context: Context) {
         syncJob = scope.launch {
             try {
                 // Debounce rapid snapshot emissions so only the latest contact sync runs
-                delay(100L)
+                delay(350L)
                 val currentPhone = _currentUser.value?.phoneNumber ?: ""
                 val now = System.currentTimeMillis()
                 val localContacts = if (hasPermission) {

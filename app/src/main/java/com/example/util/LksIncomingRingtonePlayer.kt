@@ -60,6 +60,30 @@ object LksIncomingRingtonePlayer {
     private var audioFocusRequest: AudioFocusRequest? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val maxHandledCallIds = 32
+    private val handledCallIds = object : LinkedHashMap<String, Boolean>(maxHandledCallIds, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+            return size > maxHandledCallIds
+        }
+    }
+
+    @Synchronized
+    fun markCallHandled(callId: String?) {
+        if (!callId.isNullOrBlank()) {
+            handledCallIds[callId] = true
+        }
+    }
+
+    @Synchronized
+    internal fun isCallHandled(callId: String?): Boolean {
+        return !callId.isNullOrBlank() && handledCallIds.containsKey(callId)
+    }
+
+    @Synchronized
+    internal fun resetHandledCallIdsForTest() {
+        handledCallIds.clear()
+        state = RingtoneState.Idle
+    }
 
     @Volatile
     var state: RingtoneState = RingtoneState.Idle
@@ -195,6 +219,27 @@ object LksIncomingRingtonePlayer {
      */
     @Synchronized
     fun start(context: Context, callerNumber: String, callId: String? = null) {
+        if (isCallHandled(callId)) {
+            Log.d(TAG, "Ignoring ringtone start for already-handled callId=$callId")
+            return
+        }
+        val engine = try { com.example.webrtc.WebRtcEngine.getInstanceIfCreated() } catch (_: Throwable) { null }
+        if (engine != null) {
+            if (!callId.isNullOrBlank() && com.example.webrtc.WebRtcEngine.isCallTerminated(callId)) {
+                markCallHandled(callId)
+                Log.d(TAG, "Ignoring ringtone start for terminated callId=$callId")
+                return
+            }
+            val st = engine.state.value
+            val isSameCallNoLongerRinging = !callId.isNullOrBlank() &&
+                st.activeCall?.callId == callId &&
+                (st.isCaller || st.callStatus != com.example.data.model.CallStatus.RINGING)
+            if (st.callStatus == com.example.data.model.CallStatus.ANSWERED || isSameCallNoLongerRinging) {
+                markCallHandled(callId)
+                Log.d(TAG, "Ignoring ringtone start while call is already ${st.callStatus} (callId=$callId)")
+                return
+            }
+        }
         when (val current = state) {
             is RingtoneState.Silenced -> {
                 // If silenced by hardware volume key for this call, do NOT restart ringtone!
@@ -499,7 +544,9 @@ object LksIncomingRingtonePlayer {
      * Stop ringtone and vibration immediately, resetting state to Idle.
      */
     @Synchronized
-    fun stop() {
+    fun stop(callId: String? = null) {
+        markCallHandled(callId)
+        markCallHandled(activeCallId)
         if (state is RingtoneState.Idle && mediaPlayer == null && ringtone == null && toneGenerator == null && vibrator == null) {
             return
         }

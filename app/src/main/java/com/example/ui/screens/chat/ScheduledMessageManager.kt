@@ -113,6 +113,45 @@ object ScheduledMessageManager {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val watcherStarted = AtomicBoolean(false)
     private val networkCallbackRegistered = AtomicBoolean(false)
+    private val unlockReceiverRegistered = AtomicBoolean(false)
+
+    private fun isCredentialStorageUnlocked(context: Context): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) return true
+        return try {
+            val um = context.getSystemService(Context.USER_SERVICE) as? android.os.UserManager
+            um?.isUserUnlocked ?: true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun registerUnlockReceiverIfNeeded(appCtx: Context) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) return
+        if (!unlockReceiverRegistered.compareAndSet(false, true)) return
+        try {
+            val receiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: android.content.Intent?) {
+                    if (intent?.action == android.content.Intent.ACTION_USER_UNLOCKED) {
+                        try {
+                            appCtx.unregisterReceiver(this)
+                        } catch (_: Throwable) {}
+                        unlockReceiverRegistered.set(false)
+                        ensureStarted(appCtx)
+                    }
+                }
+            }
+            val filter = android.content.IntentFilter(android.content.Intent.ACTION_USER_UNLOCKED)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appCtx.registerReceiver(receiver, filter)
+            }
+            Log.i(TAG, "Deferred ScheduledMessageManager startup until ACTION_USER_UNLOCKED (Direct Boot)")
+        } catch (t: Throwable) {
+            unlockReceiverRegistered.set(false)
+            Log.w(TAG, "Could not register ACTION_USER_UNLOCKED receiver: ${t.message}")
+        }
+    }
 
     private val _scheduledMessages = MutableStateFlow<List<ScheduledChatMessage>>(emptyList())
     val scheduledMessages: StateFlow<List<ScheduledChatMessage>> = _scheduledMessages.asStateFlow()
@@ -174,6 +213,10 @@ object ScheduledMessageManager {
 
     fun ensureStarted(context: Context) {
         val appCtx = context.applicationContext
+        if (!isCredentialStorageUnlocked(appCtx)) {
+            registerUnlockReceiverIfNeeded(appCtx)
+            return
+        }
         if (watcherStarted.compareAndSet(false, true)) {
             loadFromPrefs(appCtx)
             com.example.util.logging.LksLogger.event(

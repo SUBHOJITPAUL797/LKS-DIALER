@@ -146,6 +146,10 @@ class CallSignalingManager(
      * Syncs call hold state and who initiated hold to Firestore.
      */
     fun updateHoldState(callId: String, onHold: Boolean, heldBy: String?) {
+        if (callId.isBlank() || WebRtcEngine.isCallTerminated(callId)) {
+            Log.d(TAG, "Skipping hold state sync for blank or terminated callId=$callId")
+            return
+        }
         try {
             firestore.collection("calls").document(callId)
                 .update(
@@ -154,7 +158,9 @@ class CallSignalingManager(
                     "heldBy", heldBy
                 )
                 .addOnSuccessListener {
-                    Log.i(TAG, "Synced hold state to Firestore: onHold=$onHold, heldBy=$heldBy")
+                    if (!WebRtcEngine.isCallTerminated(callId)) {
+                        Log.i(TAG, "Synced hold state to Firestore: onHold=$onHold, heldBy=$heldBy")
+                    }
                 }
                 .addOnFailureListener { e ->
                     Log.w(TAG, "Failed to sync hold state: ${e.message}")
