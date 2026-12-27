@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
@@ -158,25 +159,9 @@ object LksIncomingRingtonePlayer {
             synchronized(LksIncomingRingtonePlayer) {
                 if (!isRinging) return
                 try {
-                    // 🔊 XIAOMI MIUI FIX: Re-assert loudspeaker routing every 800ms.
-                    // MIUI's audio policy daemon resets isSpeakerphoneOn after a few seconds when it
-                    // detects a VoIP session, switching STREAM_RING back to earpiece. Continuously
-                    // re-pinning speaker here prevents that re-routing from taking effect.
+                    // 🔊 XIAOMI / POCO HYPEROS FIX: Re-assert loudspeaker routing & preferred device every 800ms.
                     val am = appContext?.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
-                    if (am?.mode != android.media.AudioManager.MODE_NORMAL) {
-                        try {
-                            am?.mode = android.media.AudioManager.MODE_NORMAL
-                        } catch (_: Exception) {}
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        try {
-                            am?.clearCommunicationDevice()
-                        } catch (_: Exception) {}
-                    }
-                    try {
-                        @Suppress("DEPRECATION")
-                        am?.isSpeakerphoneOn = true
-                    } catch (_: Exception) {}
+                    forceSpeakerForRingtone(am, mediaPlayer)
 
                     val mp = mediaPlayer
                     val rt = ringtone
@@ -267,19 +252,10 @@ object LksIncomingRingtonePlayer {
             Log.w(TAG, "Failed to set audio mode: ${e.message}")
         }
 
-        // 🔊 XIAOMI / MIUI / SAMSUNG FIX: Explicitly force loudspeaker BEFORE audio focus request and BEFORE
-        // MediaPlayer starts. MIUI and Samsung aggressively grab the audio session and re-route to earpiece
-        // unless we clear communication device and pin the speaker first with isSpeakerphoneOn=true while still in MODE_NORMAL.
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                audioManager?.clearCommunicationDevice()
-            }
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = true
-            Log.d(TAG, "🔊 Forced isSpeakerphoneOn=true and cleared communication device before ringtone start")
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to force speakerphone for ringtone: ${e.message}")
-        }
+        // 🔊 XIAOMI / POCO / SAMSUNG FIX: Explicitly force loudspeaker in MODE_NORMAL and clear any
+        // leftover communication device before requesting focus or starting playback.
+        forceSpeakerForRingtone(audioManager, null)
+        Log.d(TAG, "🔊 Forced loudspeaker routing (clearCommunicationDevice + MODE_NORMAL + speakerphone) before ringtone start")
 
         // Start Vibration (if not in silent mode)
         if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
@@ -381,8 +357,7 @@ object LksIncomingRingtonePlayer {
             player.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .setLegacyStreamType(AudioManager.STREAM_RING)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
             )
             player.isLooping = true
@@ -400,19 +375,40 @@ object LksIncomingRingtonePlayer {
                 true
             }
             player.prepare()
-            // 🔊 MIUI FIX: Re-assert speaker AFTER prepare() but BEFORE start().
-            // prepare() can trigger internal AudioManager callbacks on Xiaomi that flip routing back to earpiece.
-            try {
-                @Suppress("DEPRECATION")
-                audioManager?.isSpeakerphoneOn = true
-            } catch (_: Exception) {}
+            // 🔊 XIAOMI / POCO FIX: Pin MediaPlayer directly to physical BUILTIN_SPEAKER (API 28+)
+            // right before start(), bypassing OEM STREAM_RING earpiece policy even when WebRTC is pre-warmed.
+            val pinnedSpeaker = forceSpeakerForRingtone(audioManager, player)
             player.start()
             mediaPlayer = player
             (state as? RingtoneState.Ringing)?.let {
                 state = it.copy(backend = RingtonePlaybackBackend.MEDIA_PLAYER)
             }
             playedViaMediaPlayer = true
-            Log.i(TAG, "✅ Ringtone PLAYING via MediaPlayer: $resolvedUri")
+            // Re-assert 180ms after start() in case MIUI/HyperOS AudioPolicy resets routing on track open
+            mainHandler.postDelayed({
+                synchronized(LksIncomingRingtonePlayer) {
+                    if (isRinging && mediaPlayer === player) {
+                        val rePinned = forceSpeakerForRingtone(audioManager, player)
+                        val routedType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            try { player.routedDevice?.type ?: -1 } catch (_: Throwable) { -1 }
+                        } else -1
+                        com.example.util.logging.LksLogger.event(
+                            "RINGTONE_ROUTE",
+                            "RINGTONE_STARTED",
+                            mapOf(
+                                "callId" to (callId ?: ""),
+                                "pinnedSpeaker" to (pinnedSpeaker || rePinned),
+                                "routedDeviceType" to routedType,
+                                "audioMode" to (try { audioManager?.mode ?: -99 } catch (_: Exception) { -99 }),
+                                "commDeviceType" to (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    try { audioManager?.communicationDevice?.type ?: -1 } catch (_: Exception) { -1 }
+                                } else -1)
+                            )
+                        )
+                    }
+                }
+            }, 180L)
+            Log.i(TAG, "✅ Ringtone PLAYING via MediaPlayer: $resolvedUri (pinnedSpeaker=$pinnedSpeaker)")
         } catch (e: Exception) {
             Log.w(TAG, "MediaPlayer playback failed (${e.message}), attempting RingtoneManager fallback...")
             try { mediaPlayer?.release() } catch (_: Exception) {}
@@ -465,7 +461,6 @@ object LksIncomingRingtonePlayer {
                     r.audioAttributes = AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .setLegacyStreamType(AudioManager.STREAM_RING)
                         .build()
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -609,4 +604,57 @@ object LksIncomingRingtonePlayer {
             Log.w(TAG, "Vibration start failed: ${e.message}")
         }
     }
+
+    /**
+     * Forces incoming ringtone playback onto the physical loudspeaker (TYPE_BUILTIN_SPEAKER)
+     * whenever no wired headset is plugged in. Using MediaPlayer.setPreferredDevice (API 28+)
+     * directly bypasses Xiaomi/POCO HyperOS earpiece routing triggered by active WebRTC/Telecom sessions.
+     */
+    private fun forceSpeakerForRingtone(audioManager: AudioManager?, player: MediaPlayer?): Boolean {
+        if (audioManager == null) return false
+        try {
+            if (audioManager.mode != AudioManager.MODE_NORMAL) {
+                audioManager.mode = AudioManager.MODE_NORMAL
+            }
+        } catch (_: Exception) {}
+
+        var hasWiredHeadset = false
+        var speakerDevice: AudioDeviceInfo? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                for (dev in outputs) {
+                    when (dev.type) {
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_USB_HEADSET -> hasWiredHeadset = true
+                        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> if (speakerDevice == null) speakerDevice = dev
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                audioManager.clearCommunicationDevice()
+            } catch (_: Exception) {}
+        }
+
+        var preferredSet = false
+        if (!hasWiredHeadset) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && player != null && speakerDevice != null) {
+                try {
+                    preferredSet = player.setPreferredDevice(speakerDevice)
+                } catch (e: Exception) {
+                    Log.w(TAG, "setPreferredDevice(BUILTIN_SPEAKER) failed: ${e.message}")
+                }
+            }
+            try {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = true
+            } catch (_: Exception) {}
+        }
+        return preferredSet
+    }
 }
+

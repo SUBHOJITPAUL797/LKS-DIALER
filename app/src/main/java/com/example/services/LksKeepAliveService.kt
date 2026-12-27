@@ -246,15 +246,27 @@ class LksKeepAliveService : Service() {
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            // 🔊 MIUI FIX: setLegacyStreamType is required for MIUI to route correctly.
-                            // AudioAttributes alone are ignored by Xiaomi's audio HAL — it needs explicit stream.
-                            .setLegacyStreamType(AudioManager.STREAM_RING)
                             .build()
                     )
                     isLooping = true
                     prepare()
-                    // Re-assert speaker AFTER prepare() — MIUI can flip routing during prepare()
+                    // Re-assert loudspeaker AFTER prepare() and pin MediaPlayer directly to BUILTIN_SPEAKER (API 28+)
                     try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            am?.clearCommunicationDevice()
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && am != null) {
+                            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                            val hasWired = outputs.any {
+                                it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                    it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                    it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+                            }
+                            if (!hasWired) {
+                                val spk = outputs.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                                if (spk != null) setPreferredDevice(spk)
+                            }
+                        }
                         @Suppress("DEPRECATION")
                         am?.isSpeakerphoneOn = true
                     } catch (_: Exception) {}

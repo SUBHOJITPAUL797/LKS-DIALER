@@ -65,6 +65,8 @@ class AudioRouteManager(
     private var legacyPhoneStateListener: PhoneStateListener? = null
     @Volatile
     private var isCellularCallActiveFromTelephony: Boolean = false
+    @Volatile
+    private var callConfiguredAtMs: Long = 0L
     private var pendingCellularIdleRetryRunnable: Runnable? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -169,30 +171,61 @@ class AudioRouteManager(
     /**
      * Checks whether a real GSM/carrier phone call is active.
      * Returns (telephonyCheckAvailable, isCellularActive).
+     * Never treats MODE_RINGTONE as a cellular call because our own incoming ringtone or Telecom
+     * transition uses MODE_RINGTONE without any SIM call.
      */
     private fun queryCellularCallState(): Pair<Boolean, Boolean> {
-        val mode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
-        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE) {
-            return true to true
-        }
         val hasPhonePerm = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.READ_PHONE_STATE
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasPhonePerm) {
-            return false to false
+        if (hasPhonePerm) {
+            try {
+                val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                if (tm != null) {
+                    @Suppress("DEPRECATION")
+                    val state = tm.callState
+                    if (state != TelephonyManager.CALL_STATE_IDLE) {
+                        return true to true
+                    }
+                    // Fallback: on Dual-SIM VoLTE, MODE_IN_CALL can briefly lead TelephonyManager by ~100ms.
+                    // Strictly check MODE_IN_CALL only (never MODE_RINGTONE!).
+                    val mode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
+                    return true to (mode == AudioManager.MODE_IN_CALL)
+                }
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {
+            }
         }
+        val mode = try { audioManager.mode } catch (_: Exception) { AudioManager.MODE_NORMAL }
+        if (mode == AudioManager.MODE_IN_CALL) {
+            return true to true
+        }
+        return false to false
+    }
+
+    fun getAudioModeForLog(): Int =
+        try { audioManager.mode } catch (_: Exception) { -99 }
+
+    fun getTelephonyCallStateForLog(): Int {
+        val hasPhonePerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPhonePerm) return -1
         return try {
             val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-                ?: return false to false
+                ?: return -1
             @Suppress("DEPRECATION")
-            val state = tm.callState
-            true to (state != TelephonyManager.CALL_STATE_IDLE)
-        } catch (_: SecurityException) {
-            false to false
-        } catch (_: Exception) {
-            false to false
+            tm.callState
+        } catch (_: Throwable) {
+            -1
         }
+    }
+
+    fun msSinceAudioConfigured(): Long {
+        val configuredAt = callConfiguredAtMs
+        return if (configuredAt > 0L) System.currentTimeMillis() - configuredAt else -1L
     }
 
     fun isCellularCallActiveNow(): Boolean =
@@ -339,6 +372,10 @@ class AudioRouteManager(
                     return@OnAudioFocusChangeListener
                 }
                 val active = currentPhase as? AudioRoutePhase.Active ?: return@OnAudioFocusChangeListener
+                if (com.example.util.LksIncomingRingtonePlayer.isRinging) {
+                    Log.d(TAG, "Suppressing audio focus hold while local incoming ringtone is still stopping")
+                    return@OnAudioFocusChangeListener
+                }
                 val timeSinceFocusGrant = System.currentTimeMillis() - active.focusGrantedAtMs
                 val shouldHold = IceTurnConfigManager.shouldTriggerAudioFocusHold(
                     focusChange = focusChange,
@@ -358,7 +395,9 @@ class AudioRouteManager(
                             "focus" to focusChange,
                             "decision" to "SUPPRESSED",
                             "cellularActive" to isCellularActive,
-                            "msSinceGrant" to timeSinceFocusGrant
+                            "msSinceGrant" to timeSinceFocusGrant,
+                            "audioMode" to getAudioModeForLog(),
+                            "tmState" to getTelephonyCallStateForLog()
                         )
                     )
                     return@OnAudioFocusChangeListener
@@ -414,6 +453,7 @@ class AudioRouteManager(
         }
         val isSpeaker = callType == CallType.VIDEO || (!isDowngradingFromVideo && preferred == AudioDeviceType.SPEAKERPHONE)
         val initialNonBt = if (isSpeaker) AudioDeviceType.SPEAKERPHONE else AudioDeviceType.EARPIECE
+        callConfiguredAtMs = System.currentTimeMillis()
         phase = AudioRoutePhase.Active(
             selectedDevice = if (isSpeaker) AudioDeviceType.SPEAKERPHONE else preferred,
             lastNonBtDevice = initialNonBt,
@@ -1323,6 +1363,7 @@ class AudioRouteManager(
                     audioManager.isBluetoothScoOn = false
                 } catch (_: Exception) {}
             }
+            callConfiguredAtMs = 0L
             audioManager.mode = AudioManager.MODE_NORMAL
             @Suppress("DEPRECATION")
             audioManager.isSpeakerphoneOn = false

@@ -279,14 +279,60 @@ class LksCallConnection(
     }
 
     override fun onHold() {
-        Log.i("LksCallConnection", "🎯 System / Bluetooth Headset requested Hold via Telecom! callId=$callId")
-        setOnHold()
+        Log.i("LksCallConnection", "🎯 System / Bluetooth Headset requested Hold via Telecom! callId=$callId (state=$state)")
         val engine = WebRtcEngine.getInstanceIfCreated() ?: return
+        val activeCallId = engine.state.value.activeCall?.callId
+        val activeStatus = engine.state.value.callStatus
         val isCellular = try { engine.audioRouteManager.isCellularCallActiveNow() } catch (_: Throwable) { false }
+        val audioMode = try { engine.audioRouteManager.getAudioModeForLog() } catch (_: Throwable) { -99 }
+        val tmState = try { engine.audioRouteManager.getTelephonyCallStateForLog() } catch (_: Throwable) { -1 }
+        val msSinceConfigured = try { engine.audioRouteManager.msSinceAudioConfigured() } catch (_: Throwable) { -1L }
+
+        val isStaleCall = !activeCallId.isNullOrBlank() && callId.isNotBlank() && callId != activeCallId
+        val isNotAnswered = activeStatus != com.example.data.model.CallStatus.ANSWERED
+        val isSpuriousStartupHold = !isCellular && (state != STATE_ACTIVE || msSinceConfigured in 0L until 3_500L)
+
+        if (isStaleCall || isNotAnswered || isSpuriousStartupHold) {
+            Log.w(
+                "LksCallConnection",
+                "🛡️ Suppressing spurious Telecom onHold (callId=$callId, activeCallId=$activeCallId, status=$activeStatus, connState=$state, isCellular=$isCellular, audioMode=$audioMode, tmState=$tmState, msSinceConfigured=$msSinceConfigured)"
+            )
+            com.example.util.logging.LksLogger.event(
+                "AUDIO_HOLD",
+                "TELECOM_ON_HOLD_SUPPRESSED",
+                mapOf(
+                    "callId" to callId,
+                    "activeStatus" to activeStatus.name,
+                    "connState" to state,
+                    "classifiedAsCellular" to isCellular,
+                    "audioMode" to audioMode,
+                    "tmState" to tmState,
+                    "msSinceConfigured" to msSinceConfigured,
+                    "reason" to when {
+                        isStaleCall -> "STALE_CALL"
+                        isNotAnswered -> "NOT_ANSWERED"
+                        else -> "SPURIOUS_STARTUP_NON_CELLULAR"
+                    }
+                )
+            )
+            if (!isStaleCall && !isNotAnswered) {
+                try { setActive() } catch (_: Exception) {}
+            }
+            return
+        }
+
+        setOnHold()
         com.example.util.logging.LksLogger.event(
             "AUDIO_HOLD",
             "TELECOM_ON_HOLD",
-            mapOf("callId" to callId, "classifiedAsCellular" to isCellular)
+            mapOf(
+                "callId" to callId,
+                "classifiedAsCellular" to isCellular,
+                "audioMode" to audioMode,
+                "tmState" to tmState,
+                "msSinceConfigured" to msSinceConfigured,
+                "connState" to state
+            )
         )
         engine.putCallOnHold(onHold = true, isCellularInterruption = isCellular)
     }

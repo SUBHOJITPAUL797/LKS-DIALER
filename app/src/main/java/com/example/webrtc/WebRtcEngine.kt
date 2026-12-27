@@ -747,6 +747,9 @@ class WebRtcEngine private constructor(private val context: Context) {
                         try {
                             val am = context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                             am.mode = android.media.AudioManager.MODE_NORMAL
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                                am.clearCommunicationDevice()
+                            }
                             @Suppress("DEPRECATION")
                             am.isSpeakerphoneOn = true
                         } catch (_: Exception) {}
@@ -2059,7 +2062,18 @@ class WebRtcEngine private constructor(private val context: Context) {
         dc.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) {}
             override fun onStateChange() {
-                Log.d("WebRtcEngine", "Control DataChannel state=${dc.state()} for $callId")
+                val st = dc.state()
+                Log.d("WebRtcEngine", "Control DataChannel state=$st for $callId")
+                if (st == DataChannel.State.OPEN &&
+                    !_state.value.isCaller &&
+                    _state.value.callStatus == CallStatus.ANSWERED &&
+                    _state.value.activeCall?.callId == callId
+                ) {
+                    val localAns = try {
+                        peerConnection?.localDescription?.takeIf { it.type == SessionDescription.Type.ANSWER }?.description
+                    } catch (_: Exception) { null }
+                    sendPeerAnsweredSignal(callId, localAns)
+                }
             }
             override fun onMessage(buffer: DataChannel.Buffer?) {
                 if (buffer == null) return
@@ -2095,6 +2109,16 @@ class WebRtcEngine private constructor(private val context: Context) {
             Log.w("WebRtcEngine", "sendControlSignal failed for $type: ${e.message}")
             false
         }
+    }
+
+    /**
+     * Sends an instant (<20ms) P2P DataChannel pickup notification to the Caller so the Caller's UI
+     * never stays stuck on "Ringing..." when the early PRANSWER ICE tunnel connects before FCM/Firestore.
+     */
+    private fun sendPeerAnsweredSignal(callId: String, answerSdp: String? = null) {
+        if (callId.isBlank()) return
+        val payload = if (!answerSdp.isNullOrBlank()) "$callId|$answerSdp" else callId
+        sendControlSignal("PEER_ANSWERED", payload)
     }
 
     private fun handleControlChannelMessage(callId: String, rawMessage: String) {
@@ -2262,6 +2286,21 @@ class WebRtcEngine private constructor(private val context: Context) {
                         }
                     } else if (currentPhase == CallHoldPhase.LOCAL_HOLD || currentPhase == CallHoldPhase.CELLULAR_HOLD) {
                         Log.d("WebRtcEngine", "🛡️ Ignoring PEER_HOLD=$isPeerHold while locally held ($currentPhase)")
+                    }
+                }
+                "PEER_ANSWERED" -> {
+                    val parts = payload.split("|", limit = 2)
+                    val answeredCallId = parts.firstOrNull().orEmpty().ifBlank { callId }
+                    val inBandAnswerSdp = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    val activeCall = _state.value.activeCall
+                    if (_state.value.isCaller && activeCall?.callId == answeredCallId) {
+                        Log.i("WebRtcEngine", "⚡ Received instant P2P DataChannel PEER_ANSWERED for $answeredCallId (hasAnswerSdp=${inBandAnswerSdp != null})")
+                        com.example.util.logging.LksLogger.event(
+                            "CALL_ENGINE",
+                            "CALL_ANSWERED_DATACHANNEL",
+                            mapOf("callId" to answeredCallId, "hasInBandAnswerSdp" to (inBandAnswerSdp != null))
+                        )
+                        onCallAnsweredFromPush(answeredCallId, inBandAnswerSdp, null)
                     }
                 }
             }
@@ -4148,6 +4187,10 @@ class WebRtcEngine private constructor(private val context: Context) {
             isCaller = false,
             connectionStatusText = if (isPcConnected) "Connected" else "Connecting audio..."
         )
+        sendPeerAnsweredSignal(callId, null)
+        if (isPcConnected && (timerJob == null || _state.value.callStartedAtMillis == 0L)) {
+            startCallTimer()
+        }
 
         fbMgr.recordCallStarted(
             callId = callId,
@@ -4684,6 +4727,9 @@ class WebRtcEngine private constructor(private val context: Context) {
             isCaller = false,
             connectionStatusText = if (isPcConnected) "Connected" else "Connecting audio..."
         )
+        if (isPcConnected && (timerJob == null || _state.value.callStartedAtMillis == 0L)) {
+            startCallTimer()
+        }
 
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
         notificationManager.cancel(1001)
@@ -4716,6 +4762,7 @@ class WebRtcEngine private constructor(private val context: Context) {
             if (call.callType == CallType.VIDEO) {
                 adaptVideoQuality(_state.value.networkQualityBars)
             }
+            sendPeerAnsweredSignal(call.callId, cachedAnswer)
 
             val nowAnsweredAt = System.currentTimeMillis()
             com.example.util.logging.LksLogger.mutateCallDiagnostic(call.callId) {
@@ -5089,6 +5136,7 @@ class WebRtcEngine private constructor(private val context: Context) {
                             pc.setLocalDescription(object : SimpleSdpObserver() {
                                 override fun onSetSuccess() {
                                     Log.i("WebRtcEngine", "⚡ Local answer SDP set successfully, preparing zero-delay in-band push & Firestore sync")
+                                    sendPeerAnsweredSignal(call.callId, tunedSdp)
                                     if (offerHasVideo) {
                                         sendControlSignal("VIDEO_RENEG_ANSWER", tunedSdp)
                                     }
@@ -6690,6 +6738,20 @@ class WebRtcEngine private constructor(private val context: Context) {
                         _state.value.callDurationSeconds * 1000L
                     }
 
+                    // If real inbound RTP voice packets are actively flowing on an answered call,
+                    // never leave the UI stuck on "Connecting audio..." or duration at 00:00.
+                    if (_state.value.callStatus == CallStatus.ANSWERED &&
+                        !_state.value.isOnHold &&
+                        deltaReceived > 0L
+                    ) {
+                        if (_state.value.connectionStatusText.contains("Connecting", ignoreCase = true)) {
+                            _state.value = _state.value.copy(connectionStatusText = "Connected")
+                        }
+                        if (timerJob == null || _state.value.callStartedAtMillis == 0L) {
+                            startCallTimer()
+                        }
+                    }
+
                     // Silent UDP / CGNAT dead-air & sustained severe packet-loss auto-heal watchdog:
                     if (_state.value.callStatus == CallStatus.ANSWERED &&
                         !_state.value.isOnHold &&
@@ -7032,7 +7094,10 @@ class WebRtcEngine private constructor(private val context: Context) {
                 "isCellular" to isCellularInterruption,
                 "wasLocallyHeldBefore" to callSession.wasLocallyHeldBeforeCellular,
                 "selectedDevice" to audioRouteManager.currentSelectedDevice.name,
-                "qualityBars" to _state.value.networkQualityBars
+                "qualityBars" to _state.value.networkQualityBars,
+                "audioMode" to audioRouteManager.getAudioModeForLog(),
+                "tmState" to audioRouteManager.getTelephonyCallStateForLog(),
+                "msSinceConfigured" to audioRouteManager.msSinceAudioConfigured()
             )
         )
 
