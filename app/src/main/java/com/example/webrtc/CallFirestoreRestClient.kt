@@ -629,15 +629,9 @@ internal class CallFirestoreRestClient(
         }
 
     private fun mergeAndPrioritizeCandidateLists(a: List<String>?, b: List<String>): List<String> {
-        if (a.isNullOrEmpty()) return b
-        return (a + b).distinct()
-            .sortedBy { c ->
-                when {
-                    c.contains("typ relay") -> 0
-                    c.contains("typ srflx") -> 1
-                    else -> 2
-                }
-            }
+        val combined = if (a.isNullOrEmpty()) b.distinct() else (a + b).distinct()
+        return combined
+            .sortedBy { IceTurnConfigManager.candidatePriorityRank(it) }
             .take(15)
     }
 

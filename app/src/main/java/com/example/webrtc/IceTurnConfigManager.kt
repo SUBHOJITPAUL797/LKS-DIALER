@@ -54,21 +54,36 @@ internal object IceTurnConfigManager {
     const val MAX_INCOMING_CALL_PUSH_AGE_MS = 32_000L
     const val MAX_CLOCK_SKEW_TOLERANCE_MS = 300_000L
 
-    fun buildBackupTurnIceServer(): PeerConnection.IceServer =
-        PeerConnection.IceServer.builder(
-            listOf(
-                "turn:a.relay.metered.ca:80",
-                "turn:a.relay.metered.ca:443",
-                "turn:a.relay.metered.ca:443?transport=tcp",
-                "turns:a.relay.metered.ca:443?transport=tcp"
-            )
-        ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer()
-
     fun buildDefaultGlobalIceServers(): List<PeerConnection.IceServer> = listOf(
         PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-        buildBackupTurnIceServer()
+        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
     )
+
+    /**
+     * Ranks ICE candidates so direct phone-to-phone paths are always signaled and paired FIRST:
+     * host (0) -> srflx (1) -> prflx (2) -> relay fallback (3).
+     */
+    internal fun candidatePriorityRank(candidateStr: String): Int = when {
+        candidateStr.contains("typ host") -> 0
+        candidateStr.contains("typ srflx") -> 1
+        candidateStr.contains("typ prflx") -> 2
+        candidateStr.contains("typ relay") -> 3
+        else -> 4
+    }
+
+    /**
+     * Classifies the active ICE candidate pair into a concise human/log-friendly path label.
+     */
+    internal fun classifyIcePath(localType: String?, remoteType: String?): String {
+        val l = localType?.trim()?.lowercase().orEmpty()
+        val r = remoteType?.trim()?.lowercase().orEmpty()
+        return when {
+            l == "relay" || r == "relay" -> "RELAY_BACKUP"
+            l == "host" && r == "host" -> "DIRECT_LAN"
+            l.isNotBlank() && r.isNotBlank() && l != "?" && r != "?" -> "DIRECT_P2P"
+            else -> ""
+        }
+    }
 
     /**
      * Evaluates whether an incoming call push timestamp is stale (>32s old) so delayed carrier FCM
@@ -87,33 +102,33 @@ internal object IceTurnConfigManager {
     }
 
     fun buildRtcConfiguration(servers: List<PeerConnection.IceServer>): PeerConnection.RTCConfiguration {
-        val hasTurnRelay = servers.any { server ->
-            server.urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
-        }
-        val effectiveServers = if (hasTurnRelay) servers else (servers + buildBackupTurnIceServer())
+        // Filter out any shut-down static openrelayproject entries so ICE never wastes time on dead relays.
+        val cleanServers = servers.filterNot { it.username.equals("openrelayproject", ignoreCase = true) }
+        val effectiveServers = cleanServers.ifEmpty { buildDefaultGlobalIceServers() }
         return PeerConnection.RTCConfiguration(effectiveServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
-            iceCandidatePoolSize = 5
-            pruneTurnPorts = false
-            // QoS & Real-Time Low-Latency HD Voice Optimization:
-            // - enableDscp: Marks voice RTP packets with DiffServ Expedited Forwarding (EF) so Wi-Fi WMM & LTE/5G prioritize speech
-            // - audioJitterBufferMaxPackets = 120 & FastAccelerate = false: Gives cellular TURN jitter bursts
-            //   headroom without aggressive NetEq underruns or robotic time-stretching
-            // - suspendBelowMinBitrate = false: Never mute/suspend audio on weak cellular signal
-            // - iceUnwritableTimeMs = 10_000 & minChecks = 5: Prevents transient 4G/5G carrier spikes from
-            //   falsely flipping a healthy TURN relay pair to DISCONNECTED ("Reconnecting...")
+            // Direct-P2P-first low-latency tuning:
+            // - presumeWritableWhenFullyRelayed = false: Always let direct host/srflx checks win over TURN relay
+            // - pruneTurnPorts = true: Close unnecessary relay ports once a better direct path is active
+            // - iceCandidatePoolSize = 2: Minimal pre-warm pool without flooding cellular radios
+            // - audioJitterBufferMaxPackets = 50 & FastAccelerate = true: Keeps conversational delay tight
+            //   (~1s max ceiling with smooth catch-up after spikes, instead of dragging 2.4s lag)
+            // - enableDscp = true: Prioritizes speech packets on Wi-Fi WMM & supporting cellular networks
+            // - iceUnwritableTimeMs = 5_000 & minChecks = 3: Responsive dead-path recovery without blip thrash
+            iceCandidatePoolSize = 2
+            pruneTurnPorts = true
             enableDscp = true
-            audioJitterBufferMaxPackets = 120
-            audioJitterBufferFastAccelerate = false
+            audioJitterBufferMaxPackets = 50
+            audioJitterBufferFastAccelerate = true
             suspendBelowMinBitrate = false
-            presumeWritableWhenFullyRelayed = true
-            iceBackupCandidatePairPingInterval = 15_000
-            iceUnwritableTimeMs = 10_000
-            iceUnwritableMinChecks = 5
+            presumeWritableWhenFullyRelayed = false
+            iceBackupCandidatePairPingInterval = 25_000
+            iceUnwritableTimeMs = 5_000
+            iceUnwritableMinChecks = 3
         }
     }
 
@@ -174,19 +189,9 @@ internal object IceTurnConfigManager {
                     PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
                 )
             }
-            val hasTurnRelay = withStun.any { server ->
-                server.urls.any {
-                    it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true)
-                }
-            }
-            // CRITICAL FOR CROSS-CARRIER (Jio <-> BSNL) CALLS:
-            // If the Cloudflare Worker /turn-credentials endpoint returns STUN-only servers (0 TURN relays),
-            // automatically append the multi-port backup TURN relay server so symmetric CGNAT never fails with relay=0.
-            if (hasTurnRelay) {
-                withStun
-            } else {
-                withStun + listOf(buildBackupTurnIceServer())
-            }
+            // Keep STUN + verified Cloudflare TURN (when provided) strictly as a quiet last-resort fallback.
+            // Never inject the deprecated/shut-down static openrelayproject server.
+            withStun
         } catch (_: Exception) {
             null
         }
@@ -434,8 +439,8 @@ internal object IceTurnConfigManager {
         return workerParsed
     }
 
-    fun preferOpusAndEnableFec(sdp: String, maxAverageBitrateBps: Int = 64_000): String {
-        val targetBitrate = maxAverageBitrateBps.coerceIn(16_000, 128_000)
+    fun preferOpusAndEnableFec(sdp: String, maxAverageBitrateBps: Int = 32_000): String {
+        val targetBitrate = maxAverageBitrateBps.coerceIn(12_000, 64_000)
         val lines = sdp.split("\r\n").toMutableList()
         var opusPayloadType: String? = null
         var redPayloadType: String? = null
@@ -473,29 +478,29 @@ internal object IceTurnConfigManager {
             }
         }
 
-        // 2. Configure Opus fmtp for crystal-clear HD 48kHz voice & cellular-friendly bitrate:
-        // - useinbandfec=1: Enables Opus LBRR Forward Error Correction so isolated packet drops are repaired cleanly
-        // - usedtx=0: Keeps comfort/quiet consonant syllables intact so speech never clips or sounds choppy
-        // - minptime=10;ptime=20;maxptime=40: Prevents laggy 60ms frame coalescing so P2P voice stays real-time & crisp
-        // - maxaveragebitrate=64000 (or 20000 in Low Data Mode); fullband 48kHz playback/capture
+        // 2. Configure Opus fmtp for crisp, low-latency, cellular-efficient voice (matching WhatsApp's profile):
+        // - useinbandfec=1: Repairs isolated cellular packet drops cleanly without RED bloat
+        // - usedtx=1: Discontinuous transmission suppresses silence packets, cutting 4G/5G uplink congestion & cracking
+        // - minptime=10;ptime=20;maxptime=20: Strict 20ms real-time packetization (zero laggy 40/60ms coalescing)
+        // - maxaveragebitrate=32000 (18000 in Low Data Mode); fullband 48kHz capture/playback with VBR mono
         var fmtpFound = false
         for (i in lines.indices) {
             val line = lines[i]
             if (line.startsWith("a=fmtp:$opusPayloadType")) {
                 fmtpFound = true
                 var newLine = line
-                    .replace("usedtx=1", "usedtx=0")
+                    .replace("usedtx=0", "usedtx=1")
                     .replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=$targetBitrate")
-                    .replace("maxptime=20", "maxptime=40")
-                    .replace("maxptime=60", "maxptime=40")
+                    .replace("maxptime=40", "maxptime=20")
+                    .replace("maxptime=60", "maxptime=20")
                 if (!newLine.contains("useinbandfec=")) newLine += ";useinbandfec=1"
                 if (!newLine.contains("maxaveragebitrate=")) newLine += ";maxaveragebitrate=$targetBitrate"
                 if (!newLine.contains("maxplaybackrate=")) newLine += ";maxplaybackrate=48000"
                 if (!newLine.contains("sprop-maxcapturerate=")) newLine += ";sprop-maxcapturerate=48000"
                 if (!newLine.contains("ptime=")) newLine += ";ptime=20"
                 if (!newLine.contains("minptime=")) newLine += ";minptime=10"
-                if (!newLine.contains("maxptime=")) newLine += ";maxptime=40"
-                if (!newLine.contains("usedtx=")) newLine += ";usedtx=0"
+                if (!newLine.contains("maxptime=")) newLine += ";maxptime=20"
+                if (!newLine.contains("usedtx=")) newLine += ";usedtx=1"
                 if (!newLine.contains("stereo=")) newLine += ";stereo=0;sprop-stereo=0"
                 if (!newLine.contains("cbr=")) newLine += ";cbr=0"
                 lines[i] = newLine
@@ -508,7 +513,7 @@ internal object IceTurnConfigManager {
                 if (lines[i].startsWith("a=rtpmap:$opusPayloadType")) {
                     lines.add(
                         i + 1,
-                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=40;useinbandfec=1;maxaveragebitrate=$targetBitrate;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;stereo=0;sprop-stereo=0;cbr=0"
+                        "a=fmtp:$opusPayloadType minptime=10;ptime=20;maxptime=20;useinbandfec=1;maxaveragebitrate=$targetBitrate;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=1;stereo=0;sprop-stereo=0;cbr=0"
                     )
                     break
                 }

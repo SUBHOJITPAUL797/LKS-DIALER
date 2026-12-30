@@ -110,17 +110,6 @@ class P2pFileTransfer(private val context: Context) {
             }
         }
 
-        private val STATIC_ICE_SERVERS: List<PeerConnection.IceServer> = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
-            PeerConnection.IceServer.builder(
-                listOf(
-                    "turn:a.relay.metered.ca:80",
-                    "turn:a.relay.metered.ca:443?transport=tcp"
-                )
-            ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer()
-        )
-
         suspend fun getEffectiveIceServers(context: Context? = null): List<PeerConnection.IceServer> {
             // Fast path (0ms): use already-warmed, NON-EXPIRED Cloudflare Anycast TURN servers from WebRtcEngine
             val cachedEngineServers = com.example.webrtc.WebRtcEngine.getInstanceIfCreated()?.getIceServers()

@@ -220,17 +220,8 @@ class LksKeepAliveService : Service() {
             }
         }
 
-        // 🔊 XIAOMI / MIUI FIX: Force loudspeaker BEFORE starting MediaPlayer.
-        // MIUI's audio policy routes STREAM_RING to earpiece unless we explicitly pin the speaker.
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        try {
-            am?.mode = AudioManager.MODE_NORMAL
-            @Suppress("DEPRECATION")
-            am?.isSpeakerphoneOn = true
-            Log.d(TAG, "🔊 Forced isSpeakerphoneOn=true before keep-alive ringtone (Xiaomi MIUI fix)")
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to force speaker for keep-alive ringtone: ${e.message}")
-        }
+        com.example.util.LksIncomingRingtonePlayer.forceSpeakerForRingtone(am)
 
         // Try MediaPlayer first (better control: looping, volume)
         if (ringtoneUri != null) {
@@ -250,26 +241,8 @@ class LksKeepAliveService : Service() {
                     )
                     isLooping = true
                     prepare()
-                    // Re-assert loudspeaker AFTER prepare() and pin MediaPlayer directly to BUILTIN_SPEAKER (API 28+)
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            am?.clearCommunicationDevice()
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && am != null) {
-                            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                            val hasWired = outputs.any {
-                                it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                                    it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                                    it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
-                            }
-                            if (!hasWired) {
-                                val spk = outputs.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                                if (spk != null) setPreferredDevice(spk)
-                            }
-                        }
-                        @Suppress("DEPRECATION")
-                        am?.isSpeakerphoneOn = true
-                    } catch (_: Exception) {}
+                    // Re-assert loudspeaker AFTER prepare() using the shared headset-aware helper
+                    com.example.util.LksIncomingRingtonePlayer.forceSpeakerForRingtone(am, this)
                     start()
                 }
                 Log.d(TAG, "Ringtone playing via MediaPlayer: $ringtoneUri")

@@ -183,11 +183,24 @@ object LksIncomingRingtonePlayer {
             synchronized(LksIncomingRingtonePlayer) {
                 if (!isRinging) return
                 try {
-                    // 🔊 XIAOMI / POCO HYPEROS FIX: Re-assert loudspeaker routing & preferred device every 800ms.
+                    // 🔊 XIAOMI / POCO FIX: Only re-assert loudspeaker if routing actually drifted away from
+                    // BUILTIN_SPEAKER (re-applying unconditionally every 800ms causes HyperOS AudioFlinger bounce).
                     val am = appContext?.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
-                    forceSpeakerForRingtone(am, mediaPlayer)
-
                     val mp = mediaPlayer
+                    val currentRoutedType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mp != null) {
+                        try { mp.routedDevice?.type ?: -1 } catch (_: Throwable) { -1 }
+                    } else -1
+                    val driftedMode = am != null && am.mode != AudioManager.MODE_NORMAL
+                    val driftedComm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        am != null && (try { am.communicationDevice != null } catch (_: Exception) { false })
+                    val driftedSpeaker = mp != null &&
+                        currentRoutedType != -1 &&
+                        currentRoutedType != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER &&
+                        !hasWiredHeadsetConnected(am)
+                    if (driftedMode || driftedComm || driftedSpeaker) {
+                        forceSpeakerForRingtone(am, mp)
+                    }
+
                     val rt = ringtone
                     if (mp != null) {
                         if (!mp.isPlaying) {
@@ -577,6 +590,9 @@ object LksIncomingRingtonePlayer {
         stopTimeoutRunnable = null
 
         try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                mediaPlayer?.setPreferredDevice(null)
+            }
             mediaPlayer?.stop()
             mediaPlayer?.release()
         } catch (_: Exception) {}
@@ -609,19 +625,29 @@ object LksIncomingRingtonePlayer {
         } catch (_: Exception) {}
         wakeLock = null
 
-        // Abandon audio focus & restore audio mode
+        // Abandon audio focus, restore mode, and clear residual ringtone speakerphone state
+        // unless the active call explicitly wants loudspeaker/video.
         try {
             val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
                 audioFocusRequest?.let { am?.abandonAudioFocusRequest(it) }
+            }
+            val engineState = try { com.example.webrtc.WebRtcEngine.getInstanceIfCreated()?.state?.value } catch (_: Throwable) { null }
+            val keepSpeaker = engineState != null &&
+                engineState.callStatus == com.example.data.model.CallStatus.ANSWERED &&
+                (engineState.callType == com.example.data.model.CallType.VIDEO ||
+                    engineState.selectedAudioDevice == com.example.webrtc.AudioDeviceType.SPEAKERPHONE)
+            if (!keepSpeaker && am != null) {
+                @Suppress("DEPRECATION")
+                if (am.isSpeakerphoneOn) {
+                    am.isSpeakerphoneOn = false
+                }
             }
             if (am?.mode == AudioManager.MODE_RINGTONE) {
                 am.mode = AudioManager.MODE_NORMAL
             }
         } catch (_: Exception) {}
         audioFocusRequest = null
-        // NOTE: Do NOT reset isSpeakerphoneOn here - AudioRouteManager owns speaker routing after
-        // the call is answered. Resetting it here would break the in-call loudspeaker.
     }
 
     private fun startVibration(context: Context) {
@@ -652,12 +678,25 @@ object LksIncomingRingtonePlayer {
         }
     }
 
+    private fun hasWiredHeadsetConnected(audioManager: AudioManager?): Boolean {
+        if (audioManager == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return try {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * Forces incoming ringtone playback onto the physical loudspeaker (TYPE_BUILTIN_SPEAKER)
-     * whenever no wired headset is plugged in. Using MediaPlayer.setPreferredDevice (API 28+)
-     * directly bypasses Xiaomi/POCO HyperOS earpiece routing triggered by active WebRTC/Telecom sessions.
+     * whenever no wired headset is plugged in. All mutations are guarded so already-correct
+     * routes are never needlessly bounced on Xiaomi/POCO HyperOS AudioFlinger.
      */
-    private fun forceSpeakerForRingtone(audioManager: AudioManager?, player: MediaPlayer?): Boolean {
+    internal fun forceSpeakerForRingtone(audioManager: AudioManager?, player: MediaPlayer? = null): Boolean {
         if (audioManager == null) return false
         try {
             if (audioManager.mode != AudioManager.MODE_NORMAL) {
@@ -683,7 +722,9 @@ object LksIncomingRingtonePlayer {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
-                audioManager.clearCommunicationDevice()
+                if (audioManager.communicationDevice != null) {
+                    audioManager.clearCommunicationDevice()
+                }
             } catch (_: Exception) {}
         }
 
@@ -691,14 +732,17 @@ object LksIncomingRingtonePlayer {
         if (!hasWiredHeadset) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && player != null && speakerDevice != null) {
                 try {
-                    preferredSet = player.setPreferredDevice(speakerDevice)
+                    val alreadyPreferred = player.preferredDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    preferredSet = if (alreadyPreferred) true else player.setPreferredDevice(speakerDevice)
                 } catch (e: Exception) {
                     Log.w(TAG, "setPreferredDevice(BUILTIN_SPEAKER) failed: ${e.message}")
                 }
             }
             try {
                 @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = true
+                if (!audioManager.isSpeakerphoneOn) {
+                    audioManager.isSpeakerphoneOn = true
+                }
             } catch (_: Exception) {}
         }
         return preferredSet

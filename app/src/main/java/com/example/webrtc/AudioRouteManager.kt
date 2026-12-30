@@ -591,9 +591,18 @@ class AudioRouteManager(
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         if (!isSpeaker) {
             // Immediately clear any residual loudspeaker state left over from incoming ringtone playback
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    if (audioManager.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                        audioManager.clearCommunicationDevice()
+                    }
+                } catch (_: Exception) {}
+            }
             try {
                 @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = false
+                if (audioManager.isSpeakerphoneOn) {
+                    audioManager.isSpeakerphoneOn = false
+                }
             } catch (_: Exception) {}
         }
 
@@ -1001,7 +1010,9 @@ class AudioRouteManager(
             }
             @Suppress("DEPRECATION")
             try {
-                audioManager.isSpeakerphoneOn = true
+                if (!audioManager.isSpeakerphoneOn) {
+                    audioManager.isSpeakerphoneOn = true
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "Non-fatal isSpeakerphoneOn=true error: ${t.message}")
             }
@@ -1022,7 +1033,9 @@ class AudioRouteManager(
                                     Log.d(TAG, "Speaker retry (${delayMs}ms) setCommunicationDevice(SPEAKER): $r")
                                 }
                                 @Suppress("DEPRECATION")
-                                audioManager.isSpeakerphoneOn = true
+                                if (!audioManager.isSpeakerphoneOn) {
+                                    audioManager.isSpeakerphoneOn = true
+                                }
                             } catch (t: Throwable) {
                                 Log.w(TAG, "Non-fatal speaker retry (${delayMs}ms) error: ${t.message}")
                             }
@@ -1132,7 +1145,9 @@ class AudioRouteManager(
                 }
                 AudioDeviceType.EARPIECE -> {
                     @Suppress("DEPRECATION")
-                    audioManager.isSpeakerphoneOn = false
+                    if (audioManager.isSpeakerphoneOn) {
+                        audioManager.isSpeakerphoneOn = false
+                    }
                     @Suppress("DEPRECATION")
                     try {
                         if (audioManager.isBluetoothScoOn) {
@@ -1165,7 +1180,9 @@ class AudioRouteManager(
                 }
                 AudioDeviceType.BLUETOOTH -> {
                     @Suppress("DEPRECATION")
-                    audioManager.isSpeakerphoneOn = false
+                    if (audioManager.isSpeakerphoneOn) {
+                        audioManager.isSpeakerphoneOn = false
+                    }
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         val validCommBt = (device.rawDevice as? AudioDeviceInfo)?.takeIf { dev ->
@@ -1266,15 +1283,18 @@ class AudioRouteManager(
                 }
                 AudioDeviceType.WIRED_HEADSET -> {
                     @Suppress("DEPRECATION")
-                    audioManager.isSpeakerphoneOn = false
+                    if (audioManager.isSpeakerphoneOn) {
+                        audioManager.isSpeakerphoneOn = false
+                    }
                     @Suppress("DEPRECATION")
                     try {
-                        audioManager.stopBluetoothSco()
-                        audioManager.isBluetoothScoOn = false
+                        if (audioManager.isBluetoothScoOn) {
+                            audioManager.stopBluetoothSco()
+                            audioManager.isBluetoothScoOn = false
+                        }
                     } catch (_: Exception) {}
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        audioManager.clearCommunicationDevice()
                         val wired = if (device.rawDevice is AudioDeviceInfo) {
                             device.rawDevice as AudioDeviceInfo
                         } else {
@@ -1286,8 +1306,16 @@ class AudioRouteManager(
                             }
                         }
                         if (wired != null) {
-                            val res = audioManager.setCommunicationDevice(wired)
-                            Log.d(TAG, "setCommunicationDevice(WIRED - ${wired.productName}): $res")
+                            if (audioManager.communicationDevice?.id != wired.id) {
+                                val res = audioManager.setCommunicationDevice(wired)
+                                Log.d(TAG, "setCommunicationDevice(WIRED - ${wired.productName}): $res")
+                                if (!res) {
+                                    audioManager.clearCommunicationDevice()
+                                    audioManager.setCommunicationDevice(wired)
+                                }
+                            }
+                        } else {
+                            audioManager.clearCommunicationDevice()
                         }
                     }
                 }
@@ -1527,10 +1555,13 @@ class AudioRouteManager(
                     }
                     if (alreadyActiveOnHardware) {
                         try {
+                            val wantSpeaker = (selected == AudioDeviceType.SPEAKERPHONE)
                             @Suppress("DEPRECATION")
-                            audioManager.isSpeakerphoneOn = (selected == AudioDeviceType.SPEAKERPHONE)
+                            if (audioManager.isSpeakerphoneOn != wantSpeaker) {
+                                audioManager.isSpeakerphoneOn = wantSpeaker
+                            }
                             com.example.util.SamsungVoiceFocusManager.updateRoute(
-                                isSpeaker = (selected == AudioDeviceType.SPEAKERPHONE),
+                                isSpeaker = wantSpeaker,
                                 context = context
                             )
                         } catch (_: Exception) {}

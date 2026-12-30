@@ -309,7 +309,10 @@ class SignalingResilienceUnitTest {
             turnOnlyUrls
         )
         val defaultServers = com.example.webrtc.IceTurnConfigManager.buildDefaultGlobalIceServers()
-        assertEquals(3, defaultServers.size)
+        assertEquals(2, defaultServers.size)
+        org.junit.Assert.assertFalse(
+            defaultServers.flatMap { it.urls }.any { it.contains("relay.metered.ca", ignoreCase = true) }
+        )
     }
 
     @Test
@@ -385,13 +388,13 @@ class SignalingResilienceUnitTest {
         val tuned = com.example.webrtc.IceTurnConfigManager.preferOpusAndEnableFec(sampleSdp)
         assertTrue(tuned.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111 63 0 8 103"))
         assertTrue(tuned.contains("useinbandfec=1"))
-        assertTrue(tuned.contains("maxaveragebitrate=64000"))
-        assertTrue(tuned.contains("maxptime=40"))
+        assertTrue(tuned.contains("maxaveragebitrate=32000"))
+        assertTrue(tuned.contains("maxptime=20"))
         assertTrue(tuned.contains("maxplaybackrate=48000"))
-        assertTrue(tuned.contains("usedtx=0"))
+        assertTrue(tuned.contains("usedtx=1"))
 
-        val lowData = com.example.webrtc.IceTurnConfigManager.preferOpusAndEnableFec(sampleSdp, maxAverageBitrateBps = 20_000)
-        assertTrue(lowData.contains("maxaveragebitrate=20000"))
+        val lowData = com.example.webrtc.IceTurnConfigManager.preferOpusAndEnableFec(sampleSdp, maxAverageBitrateBps = 18_000)
+        assertTrue(lowData.contains("maxaveragebitrate=18000"))
     }
 
     @Test
@@ -458,11 +461,10 @@ class SignalingResilienceUnitTest {
         val turnServers = parsed!!.filter { server ->
             server.urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
         }
-        assertTrue("Expected at least 1 backup TURN relay server when worker returns STUN-only", turnServers.isNotEmpty())
-        val turnUrls = turnServers.flatMap { it.urls }
-        assertTrue(turnUrls.contains("turn:a.relay.metered.ca:80"))
-        assertTrue(turnUrls.contains("turn:a.relay.metered.ca:443?transport=tcp"))
-        assertTrue(turnUrls.contains("turns:a.relay.metered.ca:443?transport=tcp"))
+        assertTrue("Expected no dead openrelayproject TURN servers when worker returns STUN-only", turnServers.isEmpty())
+        org.junit.Assert.assertFalse(
+            parsed.flatMap { it.urls }.any { it.contains("relay.metered.ca", ignoreCase = true) }
+        )
     }
 
     @Test
@@ -1115,17 +1117,40 @@ class SignalingResilienceUnitTest {
     }
 
     @Test
-    fun iceTurnConfigManager_buildRtcConfigurationUsesCellularSafeJitterAndUnwritableThresholds() {
-        val rtcConfig = com.example.webrtc.IceTurnConfigManager.buildRtcConfiguration(
-            com.example.webrtc.IceTurnConfigManager.buildDefaultGlobalIceServers()
+    fun iceTurnConfigManager_buildRtcConfigurationUsesDirectP2pFirstLowLatencyDefaults() {
+        val defaultServers = com.example.webrtc.IceTurnConfigManager.buildDefaultGlobalIceServers()
+        org.junit.Assert.assertFalse(
+            "Default ICE servers must never include deprecated openrelayproject",
+            defaultServers.any { it.username.equals("openrelayproject", ignoreCase = true) }
         )
-        assertEquals(120, rtcConfig.audioJitterBufferMaxPackets)
-        org.junit.Assert.assertFalse(rtcConfig.audioJitterBufferFastAccelerate)
-        assertEquals(10_000, rtcConfig.iceUnwritableTimeMs)
-        assertEquals(5, rtcConfig.iceUnwritableMinChecks)
-        assertEquals(15_000, rtcConfig.iceBackupCandidatePairPingInterval)
-        assertTrue(rtcConfig.presumeWritableWhenFullyRelayed)
+        val rtcConfig = com.example.webrtc.IceTurnConfigManager.buildRtcConfiguration(defaultServers)
+        assertEquals(50, rtcConfig.audioJitterBufferMaxPackets)
+        assertTrue(rtcConfig.audioJitterBufferFastAccelerate)
+        assertEquals(5_000, rtcConfig.iceUnwritableTimeMs)
+        assertEquals(3, rtcConfig.iceUnwritableMinChecks)
+        assertEquals(25_000, rtcConfig.iceBackupCandidatePairPingInterval)
+        assertEquals(2, rtcConfig.iceCandidatePoolSize)
+        assertTrue(rtcConfig.pruneTurnPorts)
+        org.junit.Assert.assertFalse(rtcConfig.presumeWritableWhenFullyRelayed)
         org.junit.Assert.assertFalse(rtcConfig.suspendBelowMinBitrate)
+    }
+
+    @Test
+    fun iceTurnConfigManager_candidatePriorityRankPrefersDirectP2pOverRelayAndClassifiesPath() {
+        val hostCand = "0|0|candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host"
+        val srflxCand = "0|0|candidate:2 1 udp 1686052607 103.1.2.3 50001 typ srflx raddr 192.168.1.5"
+        val prflxCand = "0|0|candidate:3 1 udp 1853824767 103.1.2.4 50002 typ prflx raddr 192.168.1.5"
+        val relayCand = "0|0|candidate:4 1 udp 41885439 104.20.0.1 3478 typ relay raddr 103.1.2.3"
+
+        val sorted = listOf(relayCand, prflxCand, srflxCand, hostCand)
+            .sortedBy { com.example.webrtc.IceTurnConfigManager.candidatePriorityRank(it) }
+        assertEquals(listOf(hostCand, srflxCand, prflxCand, relayCand), sorted)
+
+        assertEquals("DIRECT_LAN", com.example.webrtc.IceTurnConfigManager.classifyIcePath("host", "host"))
+        assertEquals("DIRECT_P2P", com.example.webrtc.IceTurnConfigManager.classifyIcePath("srflx", "prflx"))
+        assertEquals("DIRECT_P2P", com.example.webrtc.IceTurnConfigManager.classifyIcePath("host", "srflx"))
+        assertEquals("RELAY_BACKUP", com.example.webrtc.IceTurnConfigManager.classifyIcePath("relay", "srflx"))
+        assertEquals("RELAY_BACKUP", com.example.webrtc.IceTurnConfigManager.classifyIcePath("srflx", "relay"))
     }
 
     @Test

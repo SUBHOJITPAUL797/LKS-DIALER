@@ -506,7 +506,7 @@ class GroupCallEngine(
     private fun prepareLocalMedia(enableVideo: Boolean) {
         val factory = ensureFactory() ?: return
         try {
-            audioRouteManager.configureAudio(com.example.data.model.CallType.VIDEO)
+            audioRouteManager.configureAudio(if (enableVideo) CallType.VIDEO else CallType.AUDIO)
 
             if (localAudioTrack == null) {
                 val audioConstraints = MediaConstraints().apply {
@@ -851,8 +851,10 @@ class GroupCallEngine(
         val session = peerSessions.remove(remotePhone)
         session?.stage = PeerLinkStage.DISPOSED
         session?.listener?.remove()
-        synchronized(session?.pendingCandidates ?: Any()) {
-            session?.pendingCandidates?.clear()
+        session?.let {
+            synchronized(it.pendingCandidates) {
+                it.pendingCandidates.clear()
+            }
         }
 
         // Detach remote video track from UI state first (0ms) so SurfaceViewRenderer removes sink safely

@@ -2099,12 +2099,17 @@ fun ActiveAudioCallScreen(
                             )
                         }
 
-                        // Hold Call Toggle
+                        // Hold Call Toggle (cannot cancel the other party's hold)
+                        val isRemoteHoldOnly = state.holdPhase == com.example.webrtc.CallHoldPhase.REMOTE_HOLD
                         InCallControlButton(
                             icon = if (state.isOnHold) Icons.Default.PlayArrow else Icons.Default.Pause,
-                            label = if (state.isOnHold) "Resume" else "Hold",
+                            label = when {
+                                isRemoteHoldOnly -> "On Hold"
+                                state.isOnHold -> "Resume"
+                                else -> "Hold"
+                            },
                             isActive = state.isOnHold,
-                            onClick = { webRtcEngine.toggleHold() }
+                            onClick = { if (!isRemoteHoldOnly) webRtcEngine.toggleHold() }
                         )
                     }
                 }
@@ -2339,11 +2344,16 @@ fun ActiveVideoCallScreen(
                         color = Color.White
                     )
                     Spacer(modifier = Modifier.height(8.dp))
+                    val remoteHoldName = if (state.isCaller) {
+                        activeCall.calleeName.ifBlank { activeCall.calleeNumber.ifBlank { "Other party" } }
+                    } else {
+                        activeCall.callerName.ifBlank { activeCall.callerNumber.ifBlank { "Other party" } }
+                    }
                     Text(
                         text = if (state.isHeldLocally)
                             "Microphone and camera are paused"
                         else
-                            "${activeCall.calleeName.ifBlank { activeCall.callerName }} placed the call on hold",
+                            "$remoteHoldName placed the call on hold",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.White.copy(alpha = 0.75f),
                         textAlign = TextAlign.Center
@@ -2897,13 +2907,24 @@ fun ActiveVideoCallScreen(
                                         lastInteractionTime = System.currentTimeMillis()
                                     }
                                 )
+                                val isRemoteHoldVideo = state.holdPhase == com.example.webrtc.CallHoldPhase.REMOTE_HOLD
                                 DropdownMenuItem(
-                                    text = { Text(if (state.isOnHold) "Resume Call" else "Put On Hold", color = Color.White) },
+                                    text = {
+                                        Text(
+                                            when {
+                                                isRemoteHoldVideo -> "On Hold (Other Party)"
+                                                state.isOnHold -> "Resume Call"
+                                                else -> "Put On Hold"
+                                            },
+                                            color = if (isRemoteHoldVideo) Color.White.copy(alpha = 0.55f) else Color.White
+                                        )
+                                    },
+                                    enabled = !isRemoteHoldVideo,
                                     leadingIcon = {
                                         Icon(
                                             if (state.isOnHold) Icons.Default.PlayArrow else Icons.Default.Pause,
                                             contentDescription = null,
-                                            tint = Color.White
+                                            tint = if (isRemoteHoldVideo) Color.White.copy(alpha = 0.55f) else Color.White
                                         )
                                     },
                                     onClick = {
