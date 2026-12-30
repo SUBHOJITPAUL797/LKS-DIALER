@@ -34,12 +34,14 @@ internal object ResilientDns : Dns {
     private const val UNHEALTHY_IP_TTL_MS = 120_000L
     private const val HOST_CIRCUIT_OPEN_MS = 20_000L
     private const val HOST_FAILURE_THRESHOLD = 4
+    private const val DOH_DEGRADED_RETRY_COOLDOWN_MS = 15_000L
     private const val MAX_RETURNED_IPS = 3
 
     private val cache = ConcurrentHashMap<String, CachedEntry>()
     private val unhealthyAddresses = ConcurrentHashMap<String, Long>()
     private val hostFailureCounts = ConcurrentHashMap<String, Int>()
     private val hostCircuitOpenUntil = ConcurrentHashMap<String, Long>()
+    private val lastDegradedDohAttemptMs = ConcurrentHashMap<String, Long>()
 
     // Direct-IP URLs require zero DNS resolution to reach Cloudflare / Google DoH endpoints
     private val dohHttpClient: OkHttpClient by lazy {
@@ -110,6 +112,7 @@ internal object ResilientDns : Dns {
         unhealthyAddresses.clear()
         hostFailureCounts.clear()
         hostCircuitOpenUntil.clear()
+        lastDegradedDohAttemptMs.clear()
         cache.clear()
     }
 
@@ -130,7 +133,14 @@ internal object ResilientDns : Dns {
                     resolved
                 } else {
                     // System DNS only gave degraded IPs: try DoH A + AAAA for fresh alternate edge IPs
-                    (resolved + resolveViaDoh(hostname)).distinctBy { it.hostAddress }
+                    // at most once per cooldown window so concurrent lookups do not amplify a carrier outage.
+                    val lastAttempt = lastDegradedDohAttemptMs[hostname] ?: 0L
+                    if ((now - lastAttempt) >= DOH_DEGRADED_RETRY_COOLDOWN_MS) {
+                        lastDegradedDohAttemptMs[hostname] = now
+                        (resolved + resolveViaDoh(hostname)).distinctBy { it.hostAddress }
+                    } else {
+                        resolved
+                    }
                 }
                 val ordered = sortHealthyFirst(hostname, combined, now)
                 cache[hostname] = CachedEntry(ordered, now)

@@ -65,6 +65,7 @@ internal class CallPushSender(
         .connectTimeout(1600, TimeUnit.MILLISECONDS)
         .readTimeout(4000, TimeUnit.MILLISECONDS)
         .writeTimeout(3200, TimeUnit.MILLISECONDS)
+        .callTimeout(3200, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 

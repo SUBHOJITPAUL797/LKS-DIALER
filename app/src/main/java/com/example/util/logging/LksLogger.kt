@@ -203,7 +203,18 @@ object LksLogger {
         appContext = context.applicationContext
         val pid = Process.myPid()
 
-        try {
+        val isUserUnlocked = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+            try {
+                val um = context.getSystemService(Context.USER_SERVICE) as? android.os.UserManager
+                um?.isUserUnlocked ?: true
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            true
+        }
+
+        if (isUserUnlocked) try {
             val logsDir = File(context.applicationContext.filesDir, "logs").apply { mkdirs() }
             val sessionFile = File(logsDir, "lks_persistent_session.log")
             persistentLogFile = sessionFile

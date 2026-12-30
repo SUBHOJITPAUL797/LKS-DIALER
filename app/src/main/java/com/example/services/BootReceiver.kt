@@ -21,6 +21,18 @@ class BootReceiver : BroadcastReceiver() {
         val isWatchdog = action == LksKeepAliveService.ACTION_WATCHDOG_HEARTBEAT
 
         if (isBoot || isUpdate || isUserPresent || isResurrect || isWatchdog) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val isUnlocked = try {
+                    val um = context.getSystemService(Context.USER_SERVICE) as? android.os.UserManager
+                    um?.isUserUnlocked ?: true
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!isUnlocked) {
+                    Log.i("BootReceiver", "Skipping credential-encrypted init on $action during Direct Boot; will run on BOOT_COMPLETED/USER_PRESENT")
+                    return
+                }
+            }
             Log.d("BootReceiver", "Waking up LKS Dialer ($action). Initializing Firebase and ensuring KeepAliveService is running.")
 
             // Acquire brief 10s wakelock to ensure CPU remains awake while foreground service starts

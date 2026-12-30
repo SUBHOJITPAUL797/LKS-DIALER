@@ -256,6 +256,11 @@ class WebRtcEngine private constructor(private val context: Context) {
      * AFTER the Callee has already answered the call, immediately re-send `call_answered`
      * (with answerSdp + prioritized TURN relay/srflx candidates) instead of sending a false `call_ringing`.
      */
+    @Volatile
+    private var lastResentAnsweredAckCallId: String? = null
+    @Volatile
+    private var lastResentAnsweredAckAtMs: Long = 0L
+
     fun resendAnsweredAckIfActive(
         callId: String,
         callerNumber: String? = null,
@@ -266,6 +271,13 @@ class WebRtcEngine private constructor(private val context: Context) {
         val cur = _state.value
         val active = cur.activeCall
         if (active?.callId == callId && cur.callStatus == CallStatus.ANSWERED && !isCallTerminated(callId)) {
+            val nowMs = System.currentTimeMillis()
+            if (lastResentAnsweredAckCallId == callId && (nowMs - lastResentAnsweredAckAtMs) < 1_500L) {
+                Log.d("WebRtcEngine", "Skipping duplicate resendAnsweredAck for $callId (cooldown ${nowMs - lastResentAnsweredAckAtMs}ms)")
+                return true
+            }
+            lastResentAnsweredAckCallId = callId
+            lastResentAnsweredAckAtMs = nowMs
             cacheIncomingCallMeta(
                 callId = callId,
                 callerNumber = callerNumber,
@@ -6974,8 +6986,8 @@ class WebRtcEngine private constructor(private val context: Context) {
                             else -> 16.0
                         }
                     }
-                    val measuredBitrateKbps = if (elapsedStatsMs in 200L..10_000L && activeBytesDelta > 0L) {
-                        ((activeBytesDelta * 8.0) / elapsedStatsMs.toDouble()).coerceIn(8.0, 256.0)
+                    val measuredBitrateKbps = if (elapsedStatsMs in 500L..10_000L && activeBytesDelta > 0L) {
+                        ((activeBytesDelta * 8.0) / elapsedStatsMs.toDouble()).coerceIn(8.0, 96.0)
                     } else if (callSession.smoothedAudioBitrateKbps > 0.0) {
                         callSession.smoothedAudioBitrateKbps
                     } else {
